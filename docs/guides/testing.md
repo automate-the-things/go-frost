@@ -132,7 +132,7 @@ Validates implementation against RFC 9591 test vectors.
 
 **Purpose**: Check the implementation against the vectors of RFC 9591 Appendix E
 
-**Example** (an outline of the test of this name in `test/testvectors/rfc9591_test.go`):
+**Example** (an outline of the test of this name in `test/testvectors/rfc9591_test.go`; it does not compile until the steps use `tv` and `suite`):
 ```go
 func TestRFC9591_Ristretto255SHA512_FullProtocol(t *testing.T) {
     // Validates all components against RFC test vectors
