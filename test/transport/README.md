@@ -60,7 +60,7 @@ The container compiles and runs the tests when it starts, and downloads the Go m
 ### Requirements
 
 - On the host: Go 1.27.2 or later, and cgo with a C compiler for the race detector.
-- In Docker: Docker only. The image is built from `golang:1.27.2-alpine` and installs the C compiler.
+- In Docker: Docker only. The image is built from `golang:1.27.5-alpine` and installs the C compiler.
 
 ### Ports
 
