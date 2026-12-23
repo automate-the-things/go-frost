@@ -22,6 +22,8 @@ encrypted volume, and encrypt every backup of it.
 
 This program creates a 2-of-3 group with a trusted dealer, stores it, and loads
 one key package. It keeps all three shares in one directory only to stay short.
+Run it as a user that can create `/var/lib/frost/keys`, or change the path to a
+directory you can write.
 
 ```go
 package main
