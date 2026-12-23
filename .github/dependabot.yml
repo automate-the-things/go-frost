@@ -41,7 +41,9 @@ updates:
 
   # Docker
   - package-ecosystem: "docker"
-    directory: "/test/integration"
+    directories:
+      - "/"
+      - "/test/transport"
     schedule:
       interval: "weekly"
       day: "monday"
