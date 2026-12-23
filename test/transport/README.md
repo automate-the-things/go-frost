@@ -1,133 +1,82 @@
-# FROST Distributed Network Transport Tests
+# FROST Transport Tests
 
-This directory contains comprehensive distributed network transport tests for the FROST threshold signature scheme. These tests verify that FROST works correctly in a real distributed environment with actual HTTP network communication between independent participant nodes.
+> **Status: REFERENCE** · Last verified: 2026-12-23
+> The tests in `test/transport`: what they cover, how to run them and the HTTP protocol they use.
 
-## Overview
+These tests run the two FROST signing rounds over HTTP. Each participant is an HTTP server with its own key package and its own loopback port. All servers and the coordinator run inside the one test process, so the tests exercise the protocol and its serialization over real connections, not separate machines.
 
-The transport tests prove that FROST works in production-like distributed scenarios by:
+Key generation does not go over the network: each test calls `GenerateKeys` (a trusted dealer) and hands every node its key package. All tests use the FROST(ristretto255, SHA-512) ciphersuite.
 
-- **Running multiple independent HTTP servers** - Each participant runs as a separate HTTP server on different ports
-- **Using actual network transport** - All communication happens over HTTP (not in-process)
-- **Simulating realistic distributed scenarios** - Including node failures, timeouts, and concurrent operations
-- **Testing complete end-to-end workflows** - From key generation through signing and verification
+## Files
 
-## Architecture
+| File | Holds |
+|---|---|
+| `node.go` | `Node`, the participant's HTTP server, and the request and response types |
+| `coordinator.go` | `NetworkCoordinator`, which collects commitments and signature shares, aggregates the signature, and asks a node to verify it |
+| `transport_test.go` | The tests |
+| `Dockerfile` | The image `make test-transport` builds and runs |
 
-### Components
+The Go files carry the `integration` build tag. Without `-tags=integration`, Go leaves them out of the build.
 
-1. **node.go** - HTTP server implementation for FROST participant nodes
-   - Exposes REST endpoints: `/round1`, `/round2`, `/verify`, `/health`
-   - Each node manages its own key package and signing sessions
-   - Stateful session management for multi-round signing protocols
+## Tests
 
-2. **coordinator.go** - Network coordinator for distributed signing
-   - Orchestrates distributed signing over HTTP
-   - Collects commitments from all participants (Round 1)
-   - Distributes commitment list and collects signature shares (Round 2)
-   - Aggregates final signature
+| Test | Covers |
+|---|---|
+| `TestDistributedSigning2of3` | 2-of-3 signing; the signature fails to verify for a different message |
+| `TestDistributedSigning3of5` | 3-of-5 signing |
+| `TestLargeScaleDistributed` | 5-of-7 signing |
+| `TestMultipleDistributedSessions` | Five concurrent signing sessions on the same nodes |
+| `TestSessionIsolation` | Two coordinators signing different messages in parallel |
+| `TestDifferentParticipantCombinations` | All six signer pairs of a 2-of-4 group |
+| `TestNodeFailureHandling` | Signing fails when a chosen signer is unreachable and succeeds with the available nodes |
+| `TestNetworkTimeout` | Signing works after an attempt with a one-nanosecond client timeout; the test logs, and does not fail, if that attempt succeeds |
 
-3. **transport_test.go** - Comprehensive distributed test suite
-   - Tests 2-of-3, 3-of-5, and larger threshold scenarios
-   - Tests network failures and timeout handling
-   - Tests concurrent distributed signatures
-   - Tests different participant combinations
+## Running the tests
 
-## Test Scenarios
+Run these from the repository root.
 
-### Basic Distributed Signing
-- `TestDistributedSigning2of3` - 2-of-3 threshold over network
-- `TestDistributedSigning3of5` - 3-of-5 threshold over network
+| Command | Runs |
+|---|---|
+| `make integration-test` | The suite on the host. CI runs this target. |
+| `make test-transport` | The suite in Docker, with `-v` |
 
-### Concurrent Operations
-- `TestMultipleDistributedSessions` - Multiple concurrent signing sessions
-- `TestSessionIsolation` - Verifies sessions don't interfere with each other
+Both use the race detector and a 300-second timeout.
 
-### Participant Combinations
-- `TestDifferentParticipantCombinations` - Tests all possible participant combinations
-
-### Failure Scenarios
-- `TestNodeFailureHandling` - Tests behavior when nodes are unavailable
-- `TestNetworkTimeout` - Tests timeout handling
-
-### Large Scale
-- `TestLargeScaleDistributed` - 5-of-7 threshold with multiple nodes
-
-## Running the Tests
-
-### Using Make (Recommended)
+To run one test on the host:
 
 ```bash
-# Run transport tests in Docker
-make test-transport
+go test -tags=integration -race -v -run TestSessionIsolation ./test/transport/
 ```
 
-### Manual Docker Build and Run
+`make test-transport` is the same as:
 
 ```bash
-# Build the Docker image
 docker build -t go-frost-transport:latest -f test/transport/Dockerfile .
-
-# Run the tests
 docker run --rm go-frost-transport:latest
 ```
 
-## Requirements
+The container compiles and runs the tests when it starts, and downloads the Go modules then, so `docker run` needs network access.
 
-- Docker (for containerized test execution)
-- Go 1.27.0 or later
-- CGO enabled (for race detector)
+### Requirements
 
-## Test Output
+- On the host: Go 1.27.2 or later, and cgo with a C compiler for the race detector.
+- In Docker: Docker only. The image is built from `golang:1.27.2-alpine` and installs the C compiler.
 
-All tests run with:
-- `-race` flag enabled to detect race conditions
-- `-v` flag for verbose output
-- 300-second timeout for long-running distributed operations
+### Ports
 
-Example successful output:
-```
-=== RUN   TestDistributedSigning2of3
---- PASS: TestDistributedSigning2of3 (0.16s)
-=== RUN   TestDistributedSigning3of5
---- PASS: TestDistributedSigning3of5 (0.03s)
-...
-PASS
-ok  	github.com/jeremyhahn/go-frost/test/transport	1.461s
-```
+No port is fixed. Nodes listen on `127.0.0.1:0`, the operating system picks a free port, and `Node.Addr` returns the address after `Start`. Several runs can share a machine.
 
-## Key Features Tested
+## HTTP protocol
 
-1. **Actual HTTP servers** - Each participant runs a real HTTP server
-2. **Network isolation** - Nodes communicate only via HTTP (no shared memory)
-3. **Port management** - Each test uses different port ranges to avoid conflicts
-4. **Session management** - Proper handling of concurrent signing sessions
-5. **Error handling** - Graceful handling of network failures and timeouts
-6. **Verification** - Both signing participants and non-participants can verify signatures
+Bodies are JSON. `/round1`, `/round2` and `/verify` accept only `POST` and answer any other method with status 405.
 
-## Network Protocol
+| Endpoint | Request | Response |
+|---|---|---|
+| `/round1` | Session ID | The node's identifier and its two nonce commitments |
+| `/round2` | Session ID, message, commitment list | The node's identifier and signature share |
+| `/verify` | Message, signature, group public key | `valid`, and `error` when verification fails |
+| `/health` | None | `OK` as plain text |
 
-### Round 1: Commitment Collection
-```
-Coordinator -> POST /round1 -> Participant Nodes
-            <- Commitments   <-
-```
+The coordinator contacts all signers of a round concurrently, and one failed request fails the signing. Its HTTP client times out after 30 seconds. Any node can answer `/verify`, whether or not it signed.
 
-### Round 2: Signature Share Collection
-```
-Coordinator -> POST /round2 (with commitment list) -> Participant Nodes
-            <- Signature Shares                     <-
-```
-
-### Verification
-```
-Coordinator -> POST /verify (with signature) -> Any Node
-            <- Valid/Invalid                 <-
-```
-
-## Notes
-
-- Tests run in Docker containers for isolation and reproducibility
-- Each test uses different port ranges to avoid conflicts
-- All tests verify complete end-to-end workflows
-- No "known issues" - all assertions pass
-- Race detector enabled to ensure thread safety
+The servers use plain HTTP with no authentication. They are test code: an application needs its own authenticated transport (see [participant authentication](../../docs/participant-authentication/user.md)). It must also use each nonce for one signature only, keep it private and discard it afterwards.

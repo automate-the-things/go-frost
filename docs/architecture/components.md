@@ -1,11 +1,11 @@
 # go-frost Architecture Design Summary
 
-> **Status: REFERENCE** · Last verified: 2026-10-09
+> **Status: REFERENCE** · Last verified: 2026-12-23
 > As-built component summary of go-frost. Package paths are relative to the repository root.
 
 ## Overview
 
-Architecture for the RFC 9591 FROST (Flexible Round-Optimized Schnorr Threshold) signature scheme in Go. The design uses layered abstractions, typed errors, and a service-oriented structure.
+go-frost implements RFC 9591 FROST (Flexible Round-Optimized Schnorr Threshold) signatures. The layers below are listed from the lowest up, and a layer imports only from layers listed before it and from supporting packages. An application can use the service layer, or call the key generation and signing packages directly.
 
 ## Architecture Layers
 
@@ -16,10 +16,10 @@ Architecture for the RFC 9591 FROST (Flexible Round-Optimized Schnorr Threshold)
 **Key Components**:
 - `Element` interface: Group element operations (add, negate, equality, copy)
 - `Scalar` interface: Scalar field operations (add, sub, mul, inv, compare, zeroize)
-- `Group` interface: Group operations (scalar mult, serialization, random generation, cofactor)
+- `Group` interface: Group operations (scalar multiplication, serialization, random generation, cofactor)
 
 **Design Decisions**:
-- Interface-based design allows multiple group implementations (Ed25519, ristretto255, P-256, etc.)
+- Interface-based design allows multiple group implementations (Ed25519, Ed448, ristretto255, P-256, secp256k1)
 - No `unsafe` in the library packages (only the `cmd/libfrost` C bindings use it)
 - Fixed-length serialization for each group
 
@@ -35,7 +35,8 @@ Architecture for the RFC 9591 FROST (Flexible Round-Optimized Schnorr Threshold)
 
 **Design Decisions**:
 - H1-H5 domain-separated hash functions as RFC 9591 requires, plus `HDKG` and `HID`
-- HashToCurve support for advanced operations
+- `HashToCurve` maps bytes to a group element. The signing protocol does not use it
+- `Hooks` and `GetHooks` define optional customization points. The library does not call them; an application that uses hooks calls them itself
 - The selectable set is closed to exactly the five RFC 9591 suites. An
   extensible registry would admit a suite the FIPS policy table knows nothing
   about, and `suites.Get` would then pass it. Code needing a non-standard suite
@@ -47,7 +48,7 @@ Architecture for the RFC 9591 FROST (Flexible Round-Optimized Schnorr Threshold)
 **Purpose**: Protocol helper functions
 
 **Key Components**:
-- `NonceGenerator`: Secure nonce generation with RNG hedging
+- `NonceGenerator`: Nonce generation (RFC 9591 Section 4.1)
 - `PolynomialHelper`: Polynomial operations (evaluate, interpolate)
 - `BindingFactorComputer`: Compute binding factors per RFC 9591
 - `GroupCommitmentComputer`: Aggregate participant commitments
@@ -55,23 +56,25 @@ Architecture for the RFC 9591 FROST (Flexible Round-Optimized Schnorr Threshold)
 - `CommitmentListEncoder`: Encode/validate commitment lists
 
 **Design Decisions**:
-- Each helper has dedicated interface for testability
-- Clear separation of concerns
+- Each helper has its own interface, so it can be tested alone
 
 ### Layer 4: Key Generation (`pkg/frost/keygen/`)
 
-**Purpose**: Trusted dealer key generation with VSS
+**Purpose**: Create, refresh and repair key shares
 
 **Key Components**:
-- `Dealer` interface: Generate and distribute shares
-- `VSS` interface: Verifiable Secret Sharing operations
-- Share verification and secret recovery
+- `TrustedDealerKeygen` and the `Dealer` interface: Trusted dealer key generation (RFC 9591 Appendix C)
+- `VSS` interface: Verifiable Secret Sharing (Appendix C.2)
+- `Reconstruct`: Recover the group secret from enough shares
+- `keygen/dkg`: Distributed key generation in three steps (`Part1`, `Part2`, `Part3`), with no dealer
+- `keygen/refresh`: Replace the shares and keep the group key (`ComputeRefreshingShares`, `ApplyRefreshShare`)
+- `keygen/repairable`: Rebuild a lost share with the help of other participants (`RepairShareStep1`, `RepairShareStep2`, `RepairShareStep3`)
 
 **Design Decisions**:
-- Implements RFC 9591 Appendix C (Trusted Dealer)
-- VSS for share verification
-- Polynomial-based secret sharing (Shamir)
-- DKG, key refresh and repairable threshold live in `keygen/dkg`, `keygen/refresh` and `keygen/repairable`
+- Shares are points on a Shamir polynomial of degree `minSigners - 1`
+- `minSigners` is at least 2
+- DKG, refresh and repair are extensions. RFC 9591 does not define them
+- The packages compute messages and do not send them. The application delivers secret shares over a private, authenticated channel
 
 ### Layer 5: Signing Protocol (`pkg/frost/signing/`)
 
@@ -83,25 +86,32 @@ Architecture for the RFC 9591 FROST (Flexible Round-Optimized Schnorr Threshold)
 - `Coordinator` interface: Optional protocol orchestration
 
 **Design Decisions**:
-- Clean separation: Participant = local operations, Coordinator = orchestration
-- Coordinator is optional (supports fully distributed signing)
-- Identifiable abort capability via share verification
-- Stateless participant operations
+- `Participant` performs one signer's local operations. `Coordinator` runs a set of `Participant` values in one process
+- `Coordinator` is optional. Signers on separate hosts use `Participant` and `Aggregator` with the application's own transport
+- Share checking depends on the call:
+  - `Aggregator.AggregateWithVerification` and `signing.Aggregate` check each share and name the first bad signer
+  - `AggregateWithStrategy` checks no shares, stops at the first bad one, or reports all of them, as the strategy says
+  - `Aggregator.Aggregate` and `Coordinator.Sign` do not check shares
+- No aggregation call verifies the finished signature. The caller does, with `Aggregator.Verify` or `signing.VerifySignature`
+- The caller uses each nonce for one signature, keeps it private, and discards it afterwards
+
+See [two-round signing](../two-round-signing/engineering.md) for the full contract.
 
 ### Layer 6: Service Layer (`pkg/frost/service/`)
 
-**Purpose**: Public API with business logic separation
+**Purpose**: Key generation, signing and verification for a process that holds every signer's key package
 
 **Key Components**:
-- `FrostService` interface: High-level API (keygen, sign, verify)
-- `SigningSession` interface: Stateful signing session management
-- `SessionManager` interface: Multi-session coordination
+- `FrostService` interface: `GenerateKeys`, `Sign`, `Verify`, `VerifyKeyShare`
+- `SigningSession` interface: Collects the commitments and shares of one signing
+- `SessionManager` interface: Creates, finds, lists and deletes sessions, in memory
 
 **Design Decisions**:
-- **Clean abstraction**: Applications NEVER directly call signing/keygen layers
-- Service layer enforces business rules and validates inputs
-- Session management for async/distributed signing scenarios
-- Single entry point for all FROST operations
+- The service layer is optional. Distributed signing calls the signing layer directly
+- `GenerateKeys` uses a trusted dealer. DKG, refresh and repair are called through their own packages
+- `Sign` does not check shares or verify the result. The caller calls `Verify` afterwards
+- A session does not check or aggregate shares. The caller does that with an `Aggregator`
+- Sessions have no timeout. The application sets its own deadlines
 
 ## Core Type Definitions (`pkg/frost/types.go`)
 
@@ -115,9 +125,7 @@ Architecture for the RFC 9591 FROST (Flexible Round-Optimized Schnorr Threshold)
 - `Polynomial`: Secret sharing polynomial
 - `Configuration`: FROST parameters (min/max signers, group)
 
-**Design Philosophy**:
-- Strongly typed (no generic interfaces or any types)
-- Self-documenting with clear naming
+`DeriveIdentifier` and `DeriveIdentifierFromString` in `pkg/frost/identifier.go` derive an `Identifier` from arbitrary bytes or a string.
 
 ## Error Handling (`pkg/frost/errors.go`)
 
@@ -126,93 +134,72 @@ Architecture for the RFC 9591 FROST (Flexible Round-Optimized Schnorr Threshold)
 - `ErrInvalidCommitment`, `ErrInvalidSignatureShare`
 - `ErrInvalidThreshold`, `ErrInsufficientParticipants`
 - `ErrDeserializationFailed`, `ErrIdentityElement`
-- And more...
+- `pkg/frost/errors.go` holds the full list
 
 **Wrapped Errors**:
 - `ParameterError`: Contextual parameter validation errors
 - `ParticipantError`: Participant-specific errors with ID
 - `VerificationError`: Verification failure context
+- `SignatureShareError`, `ProofOfKnowledgeError`, `SecretShareError`: Failures that name the participants at fault
 
-**Design Philosophy**:
-- Error wrapping with `Unwrap()` support
-- Rich context for debugging
-- Testable error conditions
+All wrappers support `errors.Is` and `errors.As`. `GetCulprits` returns the participants named by an error that implements `CulpritError`.
 
 ## Build System (Makefile)
 
 **Targets**:
-- `make test`: Run unit tests
-- `make integration-test`: Run integration tests
-- `make test-transport`: Run transport tests
-- `make test-rfc`: Run RFC test vectors
+- `make test`: Run unit tests on the host, for the `pkg/` packages that have in-package tests. `go test ./pkg/...` runs every package
+- `make integration-test`: Run the transport tests in `test/transport/`, on the host
+- `make test-transport`: Build `test/transport/Dockerfile` and run the same tests in a container
+- `make test-rfc`: Run the RFC 9591 tests in `test/rfc/`
+- `make test-rfc-full`: The same, with the timing tests
 - `make coverage`: Generate coverage reports
 - `make coverage-<package>`: Per-package coverage (frost, group, ciphersuite, helpers, signing, keygen, service, rfc)
 - `make bench`: Run benchmarks
 - `make lint`: Run golangci-lint
 - `make fmt`: Format code
-- `make docker-build`, `docker-test`, `docker-run`: Docker operations
+- `make docker-build`, `make docker-run`: Build and run a container image of the `frost` CLI
 
-## Design Principles Applied
+## Security
 
-### Clean Architecture
-- Service layer never exposes implementation details
-- Each layer has well-defined interfaces
-- Dependencies flow inward (service -> signing -> helpers -> group)
+- Random values come from `crypto/rand`
+- No `unsafe` in the library packages (only the `cmd/libfrost` C bindings use it)
+- `secmem.ZeroBytes` overwrites a byte slice. Go may keep other copies of the same value in memory. See [secure memory](../secure-memory/engineering.md)
+- The caller uses each nonce for one signature, keeps it private, and discards it afterwards
+- The caller authenticates commitments and shares that arrive over a network. See [participant authentication](../participant-authentication/user.md)
 
-### SOLID Principles
-- Single Responsibility: Each package has one clear purpose
-- Open/Closed: Interfaces allow extension without modification
-- Liskov Substitution: All implementations satisfy interface contracts
-- Interface Segregation: Focused interfaces (not monolithic)
-- Dependency Inversion: Depend on abstractions (interfaces), not concretions
+### Timing
 
-### Go Best Practices
-- Google Go Style Guide compliance
-- Clear, simple, concise code
-- Meaningful package names
-- Comprehensive godoc comments
+Timing behavior depends on the ciphersuite, because each group uses a different arithmetic library:
 
-### Performance
-- Benchmark suite for critical paths (`make bench`)
+| Group | Arithmetic | Known variable-time operations in the group package |
+|---|---|---|
+| Ed25519 | `filippo.io/edwards25519` | `Scalar.Compare` |
+| ristretto255 | `github.com/gtank/ristretto255` | `Scalar.Compare` |
+| Ed448 | `github.com/cloudflare/circl/ecc/goldilocks` | `Scalar.Compare`; `Scalar.Inv` and the range check in `DeserializeScalar`, which use `math/big`; element comparison |
+| P-256 | `crypto/elliptic` for points, `filippo.io/bigmod` for scalars | `Scalar.Compare`, `Scalar.Inv`; point coordinates are held in `math/big`; `ScalarMult` returns early for a zero scalar or the identity |
+| secp256k1 | `gitlab.com/yawning/secp256k1-voi` | `Scalar.Compare` |
 
-### Security
-- Constant-time operations (where feasible)
-- Secure random number generation
-- No `unsafe` in the library packages; secret zeroing is `secmem.ZeroBytes` on owned byte slices
-- Nonce reuse protection
-- Input validation at all layers
+The library calls `Inv` only on values computed from public participant identifiers, and does not call `Compare`. Do not call either with a secret scalar. The timing tests in `test/rfc/` are statistical and do not prove constant time.
 
 ## RFC 9591 Compliance
 
-The architecture implements all required components:
+Where each part of the RFC is implemented:
 
-- Prime-order group operations (Section 3.1)
-- Cryptographic hash functions (Section 3.2)
-- Helper functions (Section 4): nonce generation (4.1), polynomials (4.2), list operations (4.3), binding factors (4.4), group commitment (4.5), signature challenge (4.6)
-- Two-round signing protocol (Section 5)
-- Ciphersuite abstraction (Section 6)
-- Trusted dealer key generation (Appendix C)
-- VSS (Appendix C.2)
+| RFC 9591 | Package |
+|---|---|
+| Prime-order group (Section 3.1) | `pkg/frost/group/` |
+| Hash functions (Section 3.2), ciphersuites (Section 6) | `pkg/frost/ciphersuite/` |
+| Nonce generation (4.1), polynomials (4.2), list operations (4.3), binding factors (4.4), group commitment (4.5), signature challenge (4.6) | `pkg/frost/helpers/` |
+| Two-round signing protocol (Section 5) | `pkg/frost/signing/` |
+| Trusted dealer key generation (Appendix C), VSS (Appendix C.2) | `pkg/frost/keygen/` |
 
-## Testing Strategy
+## Tests
 
-### Unit Tests
-- Fast, in-memory tests
-- No host system modifications
-- Mock external dependencies
-
-### Integration Tests
-- Docker-based E2E tests
-- Real server resources
-- Complete protocol flows
-- Mock external APIs only
-
-### Benchmarks
-- Performance regression detection
-- Critical path optimization
-- Per-package benchmark targets
-
-All implementation phases (group interfaces, ciphersuites, helpers, key generation, signing protocol, service layer, and tests) are complete. DKG, key refresh, and repairable threshold have also been implemented.
+- Unit tests sit beside the code in `pkg/` and `cmd/`. They run in one process. The storage tests write to temporary directories
+- `test/rfc/` checks behavior against RFC 9591 section by section
+- `test/testvectors/` checks the RFC 9591 Appendix E vectors
+- `test/transport/` runs signers as separate HTTP nodes on loopback addresses. It needs the `integration` build tag
+- Benchmarks are in `_test.go` files under `pkg/` and `test/rfc/`
 
 ## File Structure
 
@@ -221,6 +208,7 @@ go-frost/
 ├── pkg/frost/               # Core FROST library
 │   ├── types.go
 │   ├── errors.go
+│   ├── identifier.go
 │   ├── group/              # Group abstraction + implementations
 │   │   ├── ed25519/
 │   │   ├── ed448/
@@ -232,23 +220,30 @@ go-frost/
 │   │   ├── ed448_shake256/
 │   │   ├── p256_sha256/
 │   │   ├── ristretto255_sha512/
-│   │   └── secp256k1_sha256/
+│   │   ├── secp256k1_sha256/
+│   │   └── suites/         # Ciphersuite selection by name
 │   ├── helpers/            # Protocol helpers
+│   │   └── testutil/       # Mock group and ciphersuite for tests
 │   ├── signing/            # Signing protocol
 │   ├── keygen/             # Key generation (dealer, DKG, refresh, repairable)
 │   │   ├── dkg/
 │   │   ├── refresh/
 │   │   └── repairable/
-│   ├── keystore/           # Key storage abstraction
-│   ├── security/           # Security utilities
-│   ├── serialization/      # Serialization support
+│   ├── keystore/           # Key package storage
+│   ├── security/           # Authentication, validation, reputation, error sanitization
+│   ├── serialization/      # Binary encoding of protocol messages
 │   └── service/            # Service layer
 ├── pkg/secmem/             # Secure memory (memguard enclaves, byte-slice zeroing)
 ├── pkg/signer/             # Signer abstraction
 ├── pkg/storage/            # Storage backends
+├── cmd/frost/              # Command-line tool
+├── cmd/libfrost/           # C bindings
+├── test/rfc/               # RFC 9591 section tests
+├── test/testvectors/       # RFC 9591 Appendix E vectors
+├── test/transport/         # Signing over HTTP
 ├── docs/                   # Documentation
+├── Dockerfile
 ├── Makefile
 ├── go.mod
 └── README.md
 ```
-

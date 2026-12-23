@@ -1,292 +1,340 @@
 # API Reference
 
-> **Status: NORMATIVE** · Scope: go-frost public API · Last verified: 2026-10-09
+> **Status: NORMATIVE** · Scope: go-frost public API · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
-Public API of go-frost. Core types live in `pkg/frost`, the service layer in `pkg/frost/service`, signing in `pkg/frost/signing`, key generation in `pkg/frost/keygen`, helpers in `pkg/frost/helpers`, ciphersuites in `pkg/frost/ciphersuite`, and groups in `pkg/frost/group`.
+The exported API of go-frost, grouped by package. Import paths start with
+`github.com/jeremyhahn/go-frost/`. The version is an alpha, so the API can
+change between releases.
+
+Go blocks that declare types or functions show signatures. Blocks marked as
+fragments leave out imports, setup or error handling.
 
 ## Table of Contents
 
-- [Core Types](#core-types)
-- [Service Layer](#service-layer)
-- [Ciphersuite](#ciphersuite)
-- [Group Interface](#group-interface)
-- [Signing Components](#signing-components)
-- [Key Generation](#key-generation)
-- [Helper Functions](#helper-functions)
-- [Errors](#errors)
+- [Core Types](#core-types): `pkg/frost`
+- [Errors](#errors): `pkg/frost`
+- [Service Layer](#service-layer): `pkg/frost/service`
+- [Ciphersuite](#ciphersuite): `pkg/frost/ciphersuite`
+- [Group](#group): `pkg/frost/group`
+- [Key Generation](#key-generation): `pkg/frost/keygen`
+- [Signing](#signing): `pkg/frost/signing`
+- [Helpers](#helpers): `pkg/frost/helpers`
+- [Serialization](#serialization): `pkg/frost/serialization`
+- [Keystore](#keystore): `pkg/frost/keystore`
+- [Security](#security): `pkg/frost/security`
+- [Secure Memory](#secure-memory): `pkg/secmem`
+- [Signer](#signer): `pkg/signer`
+- [Storage](#storage): `pkg/storage`
+- [C Library](#c-library): `cmd/libfrost`
+- [Concurrency](#concurrency)
+- [Constant Time](#constant-time)
 
 ## Core Types
+
+Package `pkg/frost`.
 
 ### Identifier
 
 ```go
 type Identifier uint32
+
+func (id Identifier) Serialize() []byte
+func (id Identifier) IsValid() bool
+func DeserializeIdentifier(data []byte) (Identifier, error)
 ```
 
-Represents a unique participant identifier. Must be non-zero.
+Names one participant. Valid values are `1` to `2^32 - 1`; zero is invalid.
+`Serialize` returns 4 bytes, big-endian.
+
+### DeriveIdentifier
+
+```go
+func DeriveIdentifier(data []byte, suite ciphersuite.Ciphersuite) (Identifier, error)
+func DeriveIdentifierFromString(s string, suite ciphersuite.Ciphersuite) (Identifier, error)
+func MustDeriveIdentifier(data []byte, suite ciphersuite.Ciphersuite) Identifier
+```
+
+Derive an identifier from bytes, such as a name or an email address, with the
+suite's `HID` hash. Empty input returns `ErrInvalidParameters`;
+`MustDeriveIdentifier` panics instead of returning an error.
+
+The result has 32 bits, so two inputs can give the same identifier. Check a group
+for duplicates before you generate keys.
 
 ### Configuration
 
 ```go
 type Configuration struct {
-    MinSigners uint32      // Minimum number of participants required to sign (threshold)
-    MaxSigners uint32      // Maximum number of participants in the group
-    Group      group.Group // Prime-order group implementation
+    MinSigners uint32      // Participants required to sign (threshold)
+    MaxSigners uint32      // Participants in the group
+    Group      group.Group // Prime-order group
 }
 ```
 
-Holds the FROST protocol configuration.
-
-**Requirements:**
-- `MinSigners >= 2`
-- `MinSigners <= MaxSigners`
-- `Group` must not be nil
+`MinSigners` is at least 2 and at most `MaxSigners`. `Group` must not be nil; use
+the group of the same ciphersuite.
 
 ### KeyPackage
 
 ```go
 type KeyPackage struct {
-    Identifier         Identifier          // Identifier of the participant
-    SecretShare        group.Scalar        // Participant's secret key share
-    GroupPublicKey     group.Element       // Group's public key
-    VerificationShares []VerificationShare // All participants' verification shares
+    Identifier         Identifier
+    SecretShare        group.Scalar        // Secret
+    GroupPublicKey     group.Element
+    VerificationShares []VerificationShare
     MinSigners         uint32              // Threshold
-    MaxSigners         uint32              // Number of participants in the group
+    MaxSigners         uint32              // Participants in the group
 }
 ```
 
-Contains all key material for a participant. Should be stored securely.
+The key material of one participant. Keep it private. To save it, see
+[Keystore](#keystore).
 
-### SigningCommitments
+### Signing Types
 
 ```go
 type SigningCommitments struct {
-    Identifier             Identifier    // Identifier of the participant
-    HidingNonceCommitment  group.Element // Commitment to the hiding nonce
-    BindingNonceCommitment group.Element // Commitment to the binding nonce
+    Identifier             Identifier
+    HidingNonceCommitment  group.Element
+    BindingNonceCommitment group.Element
 }
-```
 
-Commitments generated by a participant during round one of signing.
-
-### SigningNonces
-
-```go
 type SigningNonces struct {
-    HidingNonce  group.Scalar       // Secret hiding nonce
-    BindingNonce group.Scalar       // Secret binding nonce
-    Commitments  SigningCommitments // Corresponding public commitments
+    HidingNonce  group.Scalar       // Secret
+    BindingNonce group.Scalar       // Secret
+    Commitments  SigningCommitments // Matching public commitments
 }
-```
 
-Secret nonces generated by a participant during round one. Must never be reused.
-
-### SignatureShare
-
-```go
 type SignatureShare struct {
-    Identifier     Identifier   // Identifier of the participant
-    SignatureShare group.Scalar // Participant's signature share value
+    Identifier     Identifier
+    SignatureShare group.Scalar
 }
+
+type Signature struct {
+    R group.Element // Group commitment
+    Z group.Scalar  // Aggregated scalar
+}
+
+type CommitmentList []SigningCommitments // Sorted by ascending identifier
 ```
 
-A participant's signature share generated during round two.
+Use each `SigningNonces` value for one signature, keep it private, and discard it
+afterwards.
 
-### Signature
+### Other Types
+
+| Type | Fields |
+|---|---|
+| `PublicKeyShare` | `Identifier`, `PublicKey group.Element` |
+| `SecretKeyShare` | `Identifier`, `SecretShare group.Scalar` (secret) |
+| `VerificationShare` | `Identifier`, `VerificationKey group.Element` |
+| `BindingFactor` | `Identifier`, `BindingFactor group.Scalar` |
+| `BindingFactorList` | A slice of `BindingFactor` |
+| `Polynomial` | `Coefficients []group.Scalar`, constant term first (secret) |
+
+## Errors
+
+Package `pkg/frost`. Test for a sentinel with `errors.Is` and for a type with
+`errors.As`.
+
+### Sentinel Errors
+
+| Error | Meaning |
+|---|---|
+| `ErrInvalidParameters` | Invalid function parameters |
+| `ErrInvalidParticipant` | Invalid participant identifier |
+| `ErrInvalidCommitment` | Invalid commitment |
+| `ErrInvalidSignatureShare` | Invalid signature share |
+| `ErrInvalidSignature` | Signature verification failed |
+| `ErrInvalidThreshold` | Invalid threshold parameters |
+| `ErrInsufficientParticipants` | Not enough participants |
+| `ErrDuplicateParticipant` | Duplicate participant identifier |
+| `ErrInvalidKeyShare` | Invalid key share |
+| `ErrInvalidPolynomial` | Invalid polynomial |
+| `ErrDeserializationFailed` | Deserialization failed |
+| `ErrSerializationFailed` | Serialization failed |
+| `ErrIdentityElement` | Identity element not allowed |
+| `ErrZeroScalar` | Zero scalar not allowed |
+| `ErrInvalidNonce` | Invalid nonce |
+| `ErrInvalidBindingFactor` | Binding factor computation failed |
+| `ErrInvalidGroupCommitment` | Group commitment computation failed |
+| `ErrInvalidChallenge` | Challenge computation failed |
+| `ErrUnsortedCommitments` | Commitment list not sorted |
+| `ErrEmptyCommitmentList` | Commitment list is empty |
+| `ErrInvalidConfiguration` | Invalid FROST configuration |
+
+### Error Types
+
+Each type has an `Err` field with the underlying error, an `Unwrap` method and a
+constructor.
+
+| Type | Other fields | Constructor |
+|---|---|---|
+| `ParameterError` | `Parameter`, `Reason` | `NewParameterError(parameter, reason string, err error)` |
+| `ParticipantError` | `Identifier`, `Reason` | `NewParticipantError(identifier Identifier, reason string, err error)` |
+| `VerificationError` | `Operation`, `Reason` | `NewVerificationError(operation, reason string, err error)` |
+| `SignatureShareError` | `Reason` | `NewSignatureShareError(culprits []Identifier, reason string, err error)` |
+| `ProofOfKnowledgeError` | `Identifier`, `Reason` | `NewProofOfKnowledgeError(identifier Identifier, reason string, err error)` |
+| `SecretShareError` | `Identifier`, `Reason` | `NewSecretShareError(identifier Identifier, reason string, err error)` |
+
+`SignatureShareError` can name several participants. `AddCulprit(id Identifier)`
+adds one and returns the error.
+
+### CulpritError and GetCulprits
 
 ```go
-type Signature struct {
-    R group.Element // Group commitment point
-    Z group.Scalar  // Aggregated signature scalar
+type CulpritError interface {
+    error
+    Culprits() []Identifier
 }
+
+func GetCulprits(err error) []Identifier
 ```
 
-A complete FROST threshold signature.
+`GetCulprits` returns the participants an error names, also when the error is
+wrapped, and nil when it names none. `ParticipantError`, `SignatureShareError`,
+`ProofOfKnowledgeError` and `SecretShareError` implement `CulpritError`;
+`ParameterError` and `VerificationError` do not. See
+[Identifiable abort](../identifiable-abort/engineering.md).
+
+Fragment:
+
+```go
+var paramErr *frost.ParameterError
+if errors.As(err, &paramErr) {
+    log.Printf("invalid parameter %s: %s", paramErr.Parameter, paramErr.Reason)
+}
+if errors.Is(err, frost.ErrInsufficientParticipants) {
+    log.Println("need more participants")
+}
+for _, id := range frost.GetCulprits(err) {
+    log.Printf("participant %d is named in the error", id)
+}
+```
 
 ## Service Layer
 
-### FrostService Interface
+Package `pkg/frost/service`.
 
-The main service interface for FROST operations.
+### FrostService
 
 ```go
 type FrostService interface {
-    GenerateKeys(config Configuration, participantIDs []Identifier) ([]KeyPackage, group.Element, error)
-    Sign(keyPackages []KeyPackage, msg []byte) (Signature, error)
-    Verify(msg []byte, signature Signature, publicKey group.Element) error
-    VerifyKeyShare(keyPackage KeyPackage) error
+    GenerateKeys(config frost.Configuration, participantIDs []frost.Identifier) ([]frost.KeyPackage, group.Element, error)
+    Sign(keyPackages []frost.KeyPackage, msg []byte) (frost.Signature, error)
+    Verify(msg []byte, signature frost.Signature, publicKey group.Element) error
+    VerifyKeyShare(keyPackage frost.KeyPackage) error
     GetCiphersuite() ciphersuite.Ciphersuite
 }
-```
 
-#### NewFrostService
-
-```go
 func NewFrostService(suite ciphersuite.Ciphersuite) FrostService
 ```
 
-Creates a new FROST service with the specified ciphersuite.
+Runs a trusted dealer and all signers in one process. The process that calls it
+holds every secret share passed to it. To keep each share on its own machine, use
+the packages under [Signing](#signing); see
+[Two-round signing](../two-round-signing/user.md).
 
-**Example:**
+Fragment:
+
 ```go
 suite := ristretto255_sha512.New()
-service := service.NewFrostService(suite)
+svc := service.NewFrostService(suite)
+
+config := frost.Configuration{MinSigners: 2, MaxSigners: 3, Group: suite.Group()}
+keyPackages, groupPublicKey, err := svc.GenerateKeys(config, []frost.Identifier{1, 2, 3})
+if err != nil {
+    return err
+}
+signature, err := svc.Sign(keyPackages[:2], message)
+if err != nil {
+    return err
+}
+return svc.Verify(message, signature, groupPublicKey)
 ```
 
 #### GenerateKeys
 
-```go
-GenerateKeys(config Configuration, participantIDs []Identifier) ([]KeyPackage, group.Element, error)
-```
+Generates a random secret, splits it among `participantIDs`, and returns one key
+package per participant and the group public key.
 
-Generates key shares for participants using a trusted dealer.
-
-**Parameters:**
-- `config`: FROST configuration (min/max signers, group)
-- `participantIDs`: List of participant identifiers (length must equal MaxSigners)
-
-**Returns:**
-- `[]KeyPackage`: Key packages for each participant
-- `group.Element`: The group's public key
-- `error`: Error if key generation fails
-
-**Errors:**
-- `ErrInvalidThreshold`: Invalid threshold configuration
-- `ErrInvalidParameters`: Invalid participant IDs
-- `ErrDuplicateParticipant`: Duplicate participant IDs
-
-**Example:**
-```go
-config := frost.Configuration{
-    MinSigners: 2,
-    MaxSigners: 3,
-    Group:      suite.Group(),
-}
-participantIDs := []frost.Identifier{1, 2, 3}
-keyPackages, groupPubKey, err := service.GenerateKeys(config, participantIDs)
-```
+| Error | Cause |
+|---|---|
+| `ErrInvalidThreshold` | `MinSigners` is below 2 or above `MaxSigners` |
+| `ErrInvalidConfiguration` | `Group` is nil |
+| `ErrInvalidParameters` | `participantIDs` is nil, or its length is not `MaxSigners` |
+| `ErrInvalidParticipant` | An identifier is zero |
+| `ErrDuplicateParticipant` | An identifier appears twice |
 
 #### Sign
 
-```go
-Sign(keyPackages []KeyPackage, msg []byte) (Signature, error)
-```
+Runs both rounds and the aggregation for the given key packages. Pass packages
+that `GenerateKeys` returned, from at least the threshold of participants. `Sign`
+does not verify the finished signature; call `Verify`.
 
-Generates a FROST threshold signature. Orchestrates the complete two-round signing protocol.
+| Error | Cause |
+|---|---|
+| `ErrInvalidParameters` | `keyPackages` is nil |
+| `ErrInsufficientParticipants` | Too few key packages |
+| `ErrInvalidKeyShare` | The packages have different group public keys |
+| `ErrDuplicateParticipant` | A participant appears twice |
 
-**Parameters:**
-- `keyPackages`: Key packages for signing participants (at least 2, no duplicates, same group public key)
-- `msg`: The message to sign
-
-**Returns:**
-- `Signature`: The FROST threshold signature
-- `error`: Error if signing fails
-
-**Errors:**
-- `ErrInsufficientParticipants`: Not enough participants
-- `ErrInvalidKeyShare`: Invalid key package
-- `ErrDuplicateParticipant`: Duplicate participant in key packages
-- `ErrInvalidSignature`: Signature generation failed
-
-**Example:**
-```go
-signingParticipants := []frost.KeyPackage{keyPackages[0], keyPackages[1]}
-signature, err := service.Sign(signingParticipants, message)
-```
+A failure in a round arrives wrapped in a `*frost.ParticipantError`.
 
 #### Verify
 
-```go
-Verify(msg []byte, signature Signature, publicKey group.Element) error
-```
+Returns nil when the signature is valid for the message and the group public key.
 
-Verifies a FROST signature.
-
-**Parameters:**
-- `msg`: The message that was signed
-- `signature`: The signature to verify
-- `publicKey`: The group's public key
-
-**Returns:**
-- `error`: nil if verification succeeds, error otherwise
-
-**Errors:**
-- `ErrInvalidSignature`: Signature verification failed
-- `ErrInvalidParameters`: Invalid parameters
-
-**Example:**
-```go
-err := service.Verify(message, signature, groupPublicKey)
-if err != nil {
-    log.Fatal("Verification failed")
-}
-```
+| Error | Cause |
+|---|---|
+| `ErrInvalidSignature` | `R` or `Z` is nil, or the signature does not verify |
+| `ErrInvalidParameters` | `publicKey` is nil |
+| `ErrIdentityElement` | `R` or `publicKey` is the identity element |
 
 #### VerifyKeyShare
 
-```go
-VerifyKeyShare(keyPackage KeyPackage) error
-```
+Checks a key package that `GenerateKeys` returned. Returns `ErrInvalidKeyShare`
+when the check fails and `ErrInvalidParticipant` when the identifier is zero.
 
-Verifies a participant's key share using verification shares.
-
-**Parameters:**
-- `keyPackage`: The key package to verify
-
-**Returns:**
-- `error`: nil if verification succeeds, error otherwise
-
-**Errors:**
-- `ErrInvalidKeyShare`: Key share verification failed
-
-**Example:**
-```go
-for _, pkg := range keyPackages {
-    if err := service.VerifyKeyShare(pkg); err != nil {
-        log.Printf("Key share verification failed: %v", err)
-    }
-}
-```
-
-### SessionManager Interface
-
-Manages multiple signing sessions for asynchronous signing.
+### SessionManager
 
 ```go
 type SessionManager interface {
-    CreateSession(participantIDs []Identifier, msg []byte) (SigningSession, error)
+    CreateSession(participantIDs []frost.Identifier, msg []byte) (SigningSession, error)
     GetSession(sessionID string) (SigningSession, error)
     DeleteSession(sessionID string) error
     ListSessions() []string
 }
-```
 
-#### NewSessionManager
-
-```go
 func NewSessionManager(service FrostService) SessionManager
 ```
 
-Creates a new session manager.
+Keeps signing sessions in memory. `CreateSession` needs at least one participant
+and gives the session a random identifier.
 
-### SigningSession Interface
+### SigningSession
 
 ```go
 type SigningSession interface {
     ID() string
-    AddCommitment(commitment SigningCommitments) error
-    GetCommitmentList() (CommitmentList, error)
-    AddSignatureShare(share SignatureShare) error
-    GetSignature() (Signature, error)
+    AddCommitment(commitment frost.SigningCommitments) error
+    GetCommitmentList() (frost.CommitmentList, error)
+    AddSignatureShare(share frost.SignatureShare) error
+    GetSignature() (frost.Signature, error)
     IsComplete() bool
     Cancel() error
 }
 ```
 
-Manages state for a multi-round signing session.
+Collects the commitments and signature shares of one session.
+`GetCommitmentList` needs a commitment from every participant of the session and
+returns the list sorted by identifier. The session manager does not aggregate: to
+turn the shares into a signature, use an [Aggregator](#aggregator).
 
 ## Ciphersuite
+
+Package `pkg/frost/ciphersuite`.
 
 ### Ciphersuite Interface
 
@@ -309,82 +357,101 @@ type Ciphersuite interface {
 }
 ```
 
-Defines the cryptographic primitives for a FROST instantiation.
+| Method | Used for | Returns |
+|---|---|---|
+| `H1` | Binding factors | Scalar |
+| `H2` | Signature challenge | Scalar |
+| `H3` | Nonce generation | Scalar |
+| `H4` | Message hash | Bytes |
+| `H5` | Commitment list hash | Bytes |
+| `HDKG` | Challenge of the DKG proof of knowledge | Scalar |
+| `HID` | Identifiers derived from bytes | Scalar |
+| `Hash` | The hash function without domain separation | Bytes |
+| `HashToCurve` | Mapping bytes to a group element | Element |
 
-### Hash Functions
+### Suite Packages
 
-- **H1**: Domain-separated hash for binding factor computation (maps to Scalar)
-- **H2**: Domain-separated hash for signature challenge (maps to Scalar)
-- **H3**: Domain-separated hash for nonce generation (maps to Scalar)
-- **H4**: Domain-separated hash for message hashing (maps to bytes)
-- **H5**: Domain-separated hash for commitment list hashing (maps to bytes)
-- **HDKG**: Domain-separated hash for the DKG proof-of-knowledge challenge (maps to Scalar)
-- **HID**: Domain-separated hash for deriving identifiers from byte strings (maps to Scalar)
-- **Hash**: Underlying cryptographic hash function
-- **HashToCurve**: Maps byte strings to group elements
+Each package below `pkg/frost/ciphersuite` has a `New()` constructor.
 
-### Supported Ciphersuites
+| Package | `ID()` and `ContextString()` | `CiphersuiteID` constant | RFC 9591 |
+|---|---|---|---|
+| `ed25519_sha512` | `FROST-ED25519-SHA512-v1` | `Ed25519SHA512` | Section 6.1 |
+| `ristretto255_sha512` | `FROST-RISTRETTO255-SHA512-v1` | `Ristretto255SHA512` | Section 6.2 |
+| `ed448_shake256` | `FROST-ED448-SHAKE256-v1` | `Ed448SHAKE256` | Section 6.3 |
+| `p256_sha256` | `FROST-P256-SHA256-v1` | `P256SHA256` | Section 6.4 |
+| `secp256k1_sha256` | `FROST-secp256k1-SHA256-v1` | `Secp256k1SHA256` | Section 6.5 |
 
-All 5 RFC 9591 ciphersuites are fully supported.
+The constants have type `CiphersuiteID`, a string. See
+[RFC compliance](../rfc-compliance/README.md).
 
-#### FROST(ristretto255, SHA-512) - RFC 6.2
+### Selecting a Suite by Name
 
-```go
-import "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
+Package `pkg/frost/ciphersuite/suites`.
 
-suite := ristretto255_sha512.New()
-```
+| Function | Description |
+|---|---|
+| `Parse(name string) (ciphersuite.CiphersuiteID, error)` | Accepts the identifier, the short name or `<group>-<hash>`, in any case. An empty name gives `Default()` |
+| `Get(id ciphersuite.CiphersuiteID) (ciphersuite.Ciphersuite, error)` | Returns the suite |
+| `ByName(name string) (ciphersuite.Ciphersuite, error)` | `Parse`, then `Get` |
+| `List() []ciphersuite.CiphersuiteID` | All suites |
+| `ShortName(id ciphersuite.CiphersuiteID) string` | For example `ristretto255` |
+| `Default() ciphersuite.CiphersuiteID` | ristretto255, or P-256 when the Go FIPS 140-3 module is active |
+| `FIPSSelectable(id ciphersuite.CiphersuiteID) bool` | True for P-256 only |
 
-**Ciphersuite ID:** `FROST-RISTRETTO255-SHA512-v1`
-**Security:** 128-bit | **Group:** ristretto255 | **Hash:** SHA-512
+With `GODEBUG=fips140=only`, `Get` returns `ErrNotFIPSSelectable` for every suite
+except P-256. This is a selection rule of go-frost. FROST itself is not a
+FIPS-approved scheme.
 
-#### FROST(Ed25519, SHA-512) - RFC 6.1
-
-```go
-import "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ed25519_sha512"
-
-suite := ed25519_sha512.New()
-```
-
-**Ciphersuite ID:** `FROST-ED25519-SHA512-v1`
-**Security:** 128-bit | **Group:** Ed25519 (edwards25519) | **Hash:** SHA-512
-
-#### FROST(P-256, SHA-256) - RFC 6.4
-
-```go
-import "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/p256_sha256"
-
-suite := p256_sha256.New()
-```
-
-**Ciphersuite ID:** `FROST-P256-SHA256-v1`
-**Security:** 128-bit | **Group:** P-256 (NIST secp256r1) | **Hash:** SHA-256
-
-#### FROST(secp256k1, SHA-256) - RFC 6.5
+Fragment:
 
 ```go
-import "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/secp256k1_sha256"
-
-suite := secp256k1_sha256.New()
+suite, err := suites.ByName("ed25519")
+if errors.Is(err, ciphersuite.ErrUnknownCiphersuite) {
+    return fmt.Errorf("choose one of %v", suites.List())
+}
 ```
 
-**Ciphersuite ID:** `FROST-secp256k1-SHA256-v1`
-**Security:** 128-bit | **Group:** secp256k1 (Bitcoin curve) | **Hash:** SHA-256
+`ErrUnknownCiphersuite` and `ErrNotFIPSSelectable` arrive in a
+`*ciphersuite.LookupError` with the fields `ID` and `Err`, built by
+`NewLookupError(id string, err error)`.
 
-#### FROST(Ed448, SHAKE256) - RFC 6.3
+### Registry
 
 ```go
-import "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ed448_shake256"
-
-suite := ed448_shake256.New()
+type Registry interface {
+    Get(id CiphersuiteID) (Ciphersuite, error)
+    Register(suite Ciphersuite) error
+    List() []CiphersuiteID
+}
 ```
 
-**Ciphersuite ID:** `FROST-ED448-SHAKE256-v1`
-**Security:** 224-bit (highest) | **Group:** Ed448 (edwards448) | **Hash:** SHAKE256
+An interface for an application that keeps its own set of suites. go-frost ships
+no implementation, and the `suites` package has a fixed set.
 
-## Group Interface
+### Hooks
 
-### Group Interface
+```go
+type Hooks interface {
+    PreSign(msg []byte) ([]byte, error)
+    PreAggregate(msg []byte, groupCommitment group.Element) ([]byte, group.Element, error)
+    PreVerify(msg []byte, r group.Element, z group.Scalar, publicKey group.Element) ([]byte, group.Element, group.Scalar, group.Element, error)
+    PostDKG(secretShare group.Scalar, groupPublicKey group.Element) (group.Scalar, group.Element, error)
+    PostGenerate(secretShare group.Scalar, groupPublicKey group.Element) (group.Scalar, group.Element, error)
+}
+
+type DefaultHooks struct{}
+
+func GetHooks(suite Ciphersuite) Hooks
+```
+
+Extension points for a custom ciphersuite. `DefaultHooks` returns its inputs
+unchanged. `GetHooks` returns the suite itself when it implements `Hooks`, and
+`DefaultHooks` otherwise. The signing and key generation functions do not call
+hooks; an application that uses them calls them itself.
+
+## Group
+
+Package `pkg/frost/group`.
 
 ```go
 type Group interface {
@@ -406,13 +473,7 @@ type Group interface {
     DeserializeScalar(data []byte) (Scalar, error)
     ByteOrder() ByteOrder
 }
-```
 
-Defines operations on a prime-order group.
-
-### Scalar Interface
-
-```go
 type Scalar interface {
     Add(other Scalar) Scalar
     Sub(other Scalar) Scalar
@@ -426,13 +487,7 @@ type Scalar interface {
     Compare(other Scalar) int
     Zeroize()
 }
-```
 
-Represents a scalar in the group's field.
-
-### Element Interface
-
-```go
 type Element interface {
     Add(other Element) Element
     Negate() Element
@@ -443,13 +498,193 @@ type Element interface {
 }
 ```
 
-Represents an element in the prime-order group. Scalar multiplication is `Group.ScalarMult`.
+Scalar multiplication is `Group.ScalarMult`. Compare secret scalars with `Equal`,
+not with `Compare`.
 
-## Signing Components
+Each implementation package has a `NewGroup()` constructor and the constants
+`ScalarSize` and `ElementSize`, in bytes.
+
+| Package | `ScalarSize` | `ElementSize` | `ByteOrder()` |
+|---|---|---|---|
+| `pkg/frost/group/ed25519` | 32 | 32 | `LittleEndian` |
+| `pkg/frost/group/ristretto255` | 32 | 32 | `LittleEndian` |
+| `pkg/frost/group/ed448` | 57 | 57 | `LittleEndian` |
+| `pkg/frost/group/p256` | 32 | 33 | `BigEndian` |
+| `pkg/frost/group/secp256k1` | 32 | 33 | `BigEndian` |
+
+## Key Generation
+
+Package `pkg/frost/keygen`. The threshold and the group size change places
+between functions: check the parameter names.
+
+### Dealer
+
+```go
+type Dealer interface {
+    GenerateShares(secret group.Scalar, minSigners, maxSigners uint32, participantIDs []frost.Identifier) ([]frost.KeyPackage, group.Element, error)
+    VerifyShare(identifier frost.Identifier, secretShare group.Scalar, verificationShares []frost.VerificationShare) error
+    RecoverSecret(shares map[frost.Identifier]group.Scalar) (group.Scalar, error)
+}
+
+func NewDealer(suite ciphersuite.Ciphersuite) Dealer
+```
+
+Splits a secret into shares. A nil `secret` makes `GenerateShares` generate a
+random one. `RecoverSecret` rebuilds the secret; pass at least the threshold of
+shares. `FrostService.GenerateKeys` uses this dealer.
+
+### TrustedDealerKeygen
+
+```go
+type PublicKeyPackage struct {
+    GroupPublicKey     group.Element
+    VerificationShares []frost.VerificationShare
+}
+
+func TrustedDealerKeygen(maxSigners, minSigners uint32, identifiers []frost.Identifier, suite ciphersuite.Ciphersuite) ([]*frost.KeyPackage, *PublicKeyPackage, error)
+```
+
+Generates key packages with a trusted dealer and returns the verification key
+`sᵢ·G` of each participant, which
+[`AggregateWithVerification`](#aggregator) needs. The dealer knows every secret
+share: send each package over a confidential, authenticated channel.
+
+### Reconstruction
+
+```go
+type ShareInput struct {
+    Identifier frost.Identifier
+    Share      group.Scalar
+}
+
+func Reconstruct(shares []ShareInput, suite ciphersuite.Ciphersuite) (group.Scalar, error)
+func VerifyReconstruction(secret group.Scalar, groupPublicKey group.Element, grp group.Group) error
+```
+
+`Reconstruct` rebuilds the group secret. Pass at least the threshold of shares,
+then check the result with `VerifyReconstruction`. Whoever holds the secret can
+sign alone.
+
+### VSS
+
+```go
+type VSS interface {
+    CreateCommitments(polynomial frost.Polynomial) ([]frost.VerificationShare, error)
+    VerifyShare(identifier frost.Identifier, share group.Scalar, commitments []frost.VerificationShare) error
+    CombineShares(shares []group.Scalar) (group.Scalar, error)
+}
+
+func NewVSS(grp group.Group) VSS
+```
+
+Feldman verifiable secret sharing, for code that builds its own key generation.
+
+### Distributed Key Generation
+
+Package `pkg/frost/keygen/dkg`. Participants generate a group key without a
+dealer, so no one learns the group secret.
+
+```go
+func Part1(identifier frost.Identifier, maxSigners, minSigners uint32, suite ciphersuite.Ciphersuite) (*Round1SecretPackage, *Round1Package, error)
+func Part2(secretPackage *Round1SecretPackage, round1Packages map[frost.Identifier]*Round1Package, suite ciphersuite.Ciphersuite) (*Round2SecretPackage, map[frost.Identifier]*Round2Package, error)
+func Part3(round2SecretPackage *Round2SecretPackage, round1Packages map[frost.Identifier]*Round1Package, round2Packages map[frost.Identifier]*Round2Package, suite ciphersuite.Ciphersuite) (*frost.KeyPackage, *PublicKeyPackage, error)
+```
+
+1. Each participant calls `Part1`, keeps the `Round1SecretPackage`, and
+   broadcasts the `Round1Package`.
+2. Each participant calls `Part2` with the round 1 packages of all the others. It
+   returns one `Round2Package` for each of them.
+3. Each participant sends every `Round2Package` to its recipient only, then calls
+   `Part3` with the packages it received.
+
+| Type | Fields | Handling |
+|---|---|---|
+| `Round1Package` | `Commitment`, `ProofOfKnowledge` | Broadcast |
+| `Round1SecretPackage` | `Identifier`, `Coefficients`, `Commitment`, `MinSigners`, `MaxSigners` | Secret, never sent |
+| `Round2Package` | `SigningShare` | Secret, for one recipient |
+| `Round2SecretPackage` | `Identifier`, `Commitment`, `SecretShare`, `MinSigners`, `MaxSigners` | Secret, never sent |
+| `PublicKeyPackage` | `VerifyingShares map[frost.Identifier]group.Element`, `VerifyingKey` | Public |
+| `Signature` | `R`, `Z` | The proof of knowledge |
+
+The caller must:
+
+- use a broadcast channel that gives every participant the same round 1 packages;
+- take the key of each map from the authenticated sender, not from the message;
+- use a confidential, authenticated channel for round 2.
+
+| Error | Cause |
+|---|---|
+| `ErrInvalidThreshold`, `ErrInvalidParticipant` | Bad input to `Part1` |
+| `ErrInsufficientParticipants` | `Part2` did not get one package from each other participant |
+| `ErrInvalidCommitment` | A commitment has the wrong length |
+| `*frost.ProofOfKnowledgeError` | A proof of knowledge failed; names the sender |
+| `*frost.SecretShareError` | A round 2 share failed; names the sender |
+
+`VerifyProofOfKnowledge(identifier, pkg, suite)` and
+`VerifyShare(identifier, share, commitment, suite)` run the two checks separately.
+
+### Refreshing Shares
+
+Package `pkg/frost/keygen/refresh`. A trusted dealer replaces all secret shares
+and keeps the group public key.
+
+```go
+type RefreshShare struct {
+    Identifier frost.Identifier
+    Share      group.Scalar // Secret
+    Commitment []group.Element
+}
+
+func ComputeRefreshingShares(currentPublicKeyPackage *dkg.PublicKeyPackage, maxSigners, minSigners uint32, identifiers []frost.Identifier, suite ciphersuite.Ciphersuite) ([]RefreshShare, *dkg.PublicKeyPackage, error)
+func ApplyRefreshShare(refreshShare RefreshShare, currentKeyPackage *frost.KeyPackage, suite ciphersuite.Ciphersuite) (*frost.KeyPackage, error)
+```
+
+The dealer calls `ComputeRefreshingShares` with distinct identifiers, exactly
+`maxSigners` of them, and the group's own threshold. It sends each `RefreshShare`
+to its participant over a confidential, authenticated channel, and each
+participant calls `ApplyRefreshShare`.
+
+Take the new verification keys of all participants from the returned
+`dkg.PublicKeyPackage`. Old and new shares do not work together: switch every
+participant, then delete the old shares.
+
+### Repairing a Share
+
+Package `pkg/frost/keygen/repairable`. Helpers rebuild the lost share of one
+participant without learning it.
+
+```go
+type Step1Result struct {
+    Deltas map[frost.Identifier]group.Scalar // Secret
+}
+
+func RepairShareStep1(helperIdentifiers []frost.Identifier, myKeyPackage *frost.KeyPackage, participantToRecover frost.Identifier, suite ciphersuite.Ciphersuite) (*Step1Result, error)
+func RepairShareStep2(deltas []group.Scalar) group.Scalar
+func RepairShareStep3(sigmas []group.Scalar, identifier frost.Identifier, groupPublicKey group.Element, commitment []group.Element, suite ciphersuite.Ciphersuite) (*frost.KeyPackage, error)
+```
+
+1. Each helper calls `RepairShareStep1` and sends each delta to the helper it is
+   keyed by.
+2. Each helper sums the deltas it holds with `RepairShareStep2` and sends the
+   result, sigma, to the recovering participant.
+3. The recovering participant calls `RepairShareStep3` with all sigmas.
+
+The caller must:
+
+- use at least the group's threshold of helpers, without the recovering participant;
+- send deltas and sigmas over confidential, authenticated channels;
+- pass the group's `commitment` to step 3, which checks the share against it;
+- set `VerificationShares`, `MinSigners` and `MaxSigners` on the returned package.
+
+## Signing
+
+Package `pkg/frost/signing`. See the two-round signing
+[user guide](../two-round-signing/user.md),
+[engineering page](../two-round-signing/engineering.md) and
+[architecture](../two-round-signing/architecture.md). To sign a hash instead of a
+long message, see [Pre-hashing](../pre-hashing/user.md).
 
 ### Participant
-
-Package `pkg/frost/signing`.
 
 ```go
 type Participant interface {
@@ -459,19 +694,15 @@ type Participant interface {
     RoundTwo(nonces frost.SigningNonces, msg []byte, commitmentList frost.CommitmentList) (frost.SignatureShare, error)
     VerifySignatureShare(share frost.SignatureShare, msg []byte, commitmentList frost.CommitmentList) error
 }
-```
 
-#### NewParticipant
-
-```go
 func NewParticipant(keyPackage frost.KeyPackage, suite ciphersuite.Ciphersuite) Participant
 ```
 
-Creates a new signing participant.
+One signer. Before `RoundTwo`, the signer must check that its own entry in the
+commitment list equals the commitments it sent, and that it agrees to sign the
+message.
 
 ### Aggregator
-
-Package `pkg/frost/signing`.
 
 ```go
 type Aggregator interface {
@@ -479,219 +710,625 @@ type Aggregator interface {
     AggregateWithVerification(groupPublicKey group.Element, commitmentList frost.CommitmentList, msg []byte, signatureShares []frost.SignatureShare, verificationShares []frost.VerificationShare) (frost.Signature, error)
     Verify(msg []byte, signature frost.Signature, publicKey group.Element) error
 }
-```
 
-`AggregateWithVerification` checks each share before aggregating, so an invalid share identifies its participant.
-
-#### NewAggregator
-
-```go
 func NewAggregator(suite ciphersuite.Ciphersuite, minSigners uint32) Aggregator
 ```
 
-Creates a new signature aggregator.
+Combines signature shares. Pass one share from each participant in the commitment
+list. `Aggregate` does not check the shares, so call `Verify` on its result.
 
-## Key Generation
+`AggregateWithVerification` checks each share first, and its error names the
+participant of an invalid one. It needs the verification key `sᵢ·G` of each
+signer; `TrustedDealerKeygen` and distributed key generation return them.
 
-### Dealer
-
-Package `pkg/frost/keygen`.
+### AggregateWithStrategy
 
 ```go
-type Dealer interface {
-    GenerateShares(secret group.Scalar, minSigners, maxSigners uint32, participantIDs []frost.Identifier) ([]frost.KeyPackage, group.Element, error)
-    VerifyShare(identifier frost.Identifier, secretShare group.Scalar, verificationShares []frost.VerificationShare) error
-    RecoverSecret(shares map[frost.Identifier]group.Scalar) (group.Scalar, error)
+func AggregateWithStrategy(
+    groupPublicKey group.Element,
+    commitmentList frost.CommitmentList,
+    msg []byte,
+    signatureShares []frost.SignatureShare,
+    verificationShares []frost.VerificationShare,
+    strategy CheaterDetectionStrategy,
+    suite ciphersuite.Ciphersuite,
+    minSigners uint32,
+) (frost.Signature, error)
+```
+
+| `CheaterDetectionStrategy` | Behavior |
+|---|---|
+| `CheaterDetectionDisabled` | Does not check shares; call `Verify` on the result |
+| `CheaterDetectionFirstCheater` | Stops at the first invalid share |
+| `CheaterDetectionAllCheaters` | Checks every share and names all that fail |
+
+An invalid share gives a `*frost.SignatureShareError`. The verification keys are
+the same as for `AggregateWithVerification`. See
+[Identifiable abort](../identifiable-abort/engineering.md).
+
+### Coordinator
+
+```go
+type Coordinator interface {
+    RequestCommitments(participantIDs []frost.Identifier, msg []byte) (frost.CommitmentList, error)
+    RequestSignatureShares(commitmentList frost.CommitmentList, msg []byte) ([]frost.SignatureShare, error)
+    Sign(participantIDs []frost.Identifier, msg []byte) (frost.Signature, error)
 }
+
+func NewCoordinator(suite ciphersuite.Ciphersuite, participants map[frost.Identifier]Participant, aggregator Aggregator) Coordinator
+func NewCoordinatorWithPublicKey(suite ciphersuite.Ciphersuite, participants map[frost.Identifier]Participant, aggregator Aggregator, groupPublicKey group.Element) Coordinator
+func NewCoordinatorWithAuthenticator(suite ciphersuite.Ciphersuite, participants map[frost.Identifier]Participant, aggregator Aggregator, groupPublicKey group.Element, authenticator security.ParticipantAuthenticator) Coordinator
+func NewCoordinatorWithSecurity(suite ciphersuite.Ciphersuite, participants map[frost.Identifier]Participant, aggregator Aggregator, groupPublicKey group.Element, authenticator security.ParticipantAuthenticator, reputationTracker security.ReputationTracker) Coordinator
 ```
 
-#### NewDealer
+Drives both rounds over `Participant` values in one process. Run one signing
+session at a time per coordinator. `Sign` needs a group public key, so a
+coordinator from `NewCoordinator` returns `ErrInvalidParameters`. `Sign` uses
+`Aggregator.Aggregate`: verify its result.
+
+With a reputation tracker, a request that includes an excluded participant returns
+`security.ErrParticipantExcluded`. `Sign` does not authenticate messages; the
+application does that when it receives them. See
+[Participant authentication](../participant-authentication/user.md) and
+[Misbehavior tracking](../misbehavior-tracking/user.md).
+
+### Signing Functions
+
+The same protocol as functions, with maps keyed by identifier.
 
 ```go
-func NewDealer(suite ciphersuite.Ciphersuite) Dealer
+type NoncePackage struct {
+    Nonces      frost.SigningNonces // Secret
+    Commitments *frost.SigningCommitments
+}
+
+type SignatureShare = frost.SignatureShare
+
+func GenerateNonces(identifier frost.Identifier, secretShare group.Scalar, suite ciphersuite.Ciphersuite) (*NoncePackage, error)
+
+func Sign(
+    message []byte,
+    keyPackage *frost.KeyPackage,
+    noncePackage *NoncePackage,
+    allCommitments map[frost.Identifier]*frost.SigningCommitments,
+    suite ciphersuite.Ciphersuite,
+) (*SignatureShare, error)
+
+func Aggregate(
+    message []byte,
+    commitments map[frost.Identifier]*frost.SigningCommitments,
+    signatureShares map[frost.Identifier]*SignatureShare,
+    verificationShares map[frost.Identifier]frost.VerificationShare,
+    groupPublicKey group.Element,
+    suite ciphersuite.Ciphersuite,
+) (frost.Signature, error)
+
+func VerifySignature(message []byte, signature frost.Signature, groupPublicKey group.Element, suite ciphersuite.Ciphersuite) error
 ```
 
-Creates a new trusted dealer for key generation.
+This `Aggregate` checks each share and needs the verification key `sᵢ·G` of each
+signer. Make sure that at least the threshold of participants signed before you
+call it. The duties listed for `Participant` apply to `Sign` too.
 
-**Example:**
+### SigningPackage
+
 ```go
-dealer := keygen.NewDealer(suite)
-keyPackages, groupPubKey, err := dealer.GenerateShares(
-    nil,  // nil to generate random secret
-    2,    // minSigners
-    3,    // maxSigners
-    []frost.Identifier{1, 2, 3},
-)
+type SigningPackage struct {
+    Message        []byte
+    CommitmentList frost.CommitmentList
+    GroupPublicKey group.Element
+}
+
+func NewSigningPackage(message []byte, commitmentList frost.CommitmentList, groupPublicKey group.Element) (*SigningPackage, error)
+func NewSigningPackageBuilder() *SigningPackageBuilder
 ```
 
-## Helper Functions
+What a coordinator sends to each signer before round two. `NewSigningPackage`
+needs a non-empty list sorted by identifier. The builder sorts for you and rejects
+duplicates: chain `WithMessage`, `WithGroupPublicKey`, `AddCommitment` or
+`AddCommitments`, then call `Build`.
 
-These live in `pkg/frost/helpers`.
+Methods: `GetCommitment`, `GetParticipants`, `ContainsParticipant` and `Len`.
 
-### Nonce Generation
+### Preprocessing
+
+```go
+func Preprocess(count int, identifier frost.Identifier, secretShare group.Scalar, suite ciphersuite.Ciphersuite) (*PreprocessedNonces, error)
+func PreprocessDeterministic(count int, identifier frost.Identifier, seed []byte, suite ciphersuite.Ciphersuite) (*PreprocessedNonces, error)
+
+func (p *PreprocessedNonces) Next() (frost.SigningNonces, frost.SigningCommitments, bool)
+func (p *PreprocessedNonces) Len() int
+```
+
+Generate nonces and commitments for several signatures ahead of time, so that
+signing needs one round trip. `Next` returns one pair, and false when none is left.
+
+The caller must use each nonce for one signature, keep it private, and discard it
+afterwards. For `PreprocessDeterministic`, the seed must be secret and random, used
+by one participant, and used for one call.
+
+### Batch Verification
+
+```go
+func NewBatchVerifier(suite ciphersuite.Ciphersuite) *BatchVerifier
+
+func (bv *BatchVerifier) Add(verifyingKey group.Element, signature frost.Signature, message []byte) error
+func (bv *BatchVerifier) Verify() error
+func (bv *BatchVerifier) Size() int
+func (bv *BatchVerifier) Clear()
+
+func VerifyAll(verifyingKeys []group.Element, signatures []frost.Signature, messages [][]byte, suite ciphersuite.Ciphersuite) error
+```
+
+Verifies many signatures of one ciphersuite in one check. An error does not say
+which signature is invalid: verify them one at a time to find it. Verifying an
+empty batch is an error. `BatchItem` holds one entry: `VerifyingKey`, `Signature`
+and `Challenge`.
+
+### Rerandomized Signing
+
+Signs under a randomized form of the group key, so that a signature does not show
+which group key made it.
+
+```go
+type RandomizedParams struct {
+    Randomizer             group.Scalar
+    RandomizerElement      group.Element
+    RandomizedVerifyingKey group.Element
+}
+
+func NewRandomizedParams(randomizer group.Scalar, groupPublicKey group.Element, suite ciphersuite.Ciphersuite) (*RandomizedParams, error)
+func ComputeRandomizer(msg []byte, commitmentList frost.CommitmentList, randomness group.Scalar, groupPublicKey group.Element, suite ciphersuite.Ciphersuite) (*RandomizedParams, error)
+```
+
+| Function | Counterpart |
+|---|---|
+| `NewRerandomizedParticipant(keyPackage, params, suite)` | `NewParticipant`; has `RoundOne` and `RoundTwo` |
+| `NewRerandomizedAggregator(suite, minSigners, params)` | `NewAggregator`; has `Aggregate`, `Verify` and `GetRandomizedPublicKey` |
+| `RerandomizedSign` | `Sign` |
+| `RerandomizedAggregate` | `Aggregate` |
+| `RerandomizedVerify(msg, signature, params, suite)` | `VerifySignature` |
+| `RandomizeKeyPackage(keyPackage, params, suite)` | Returns the randomized key package |
+
+All signers need the same `RandomizedParams`. Pass the original key packages and
+verification keys to the functions that take `params`; they apply the randomizer.
+The signature verifies against `RandomizedVerifyingKey`, not against the group
+public key. Generate a fresh random scalar for each signature, and send it to the
+signers over a confidential channel.
+
+## Helpers
+
+Package `pkg/frost/helpers`. The building blocks of the protocol. Most
+applications do not need them.
 
 ```go
 type NonceGenerator interface {
     Generate(secret group.Scalar) (group.Scalar, error)
 }
 
-func NewNonceGenerator(suite ciphersuite.Ciphersuite) NonceGenerator
-```
-
-### Polynomial Operations
-
-```go
 type PolynomialHelper interface {
     Evaluate(poly frost.Polynomial, x group.Scalar) group.Scalar
     DeriveInterpolatingValue(xCoords []group.Scalar, xi group.Scalar) (group.Scalar, error)
     Generate(constantTerm group.Scalar, degree uint32) (frost.Polynomial, error)
 }
 
-func NewPolynomialHelper(grp group.Group) PolynomialHelper
-```
-
-### Commitment Computation
-
-```go
 type GroupCommitmentComputer interface {
     Compute(commitmentList frost.CommitmentList, bindingFactors frost.BindingFactorList) (group.Element, error)
 }
 
-func NewGroupCommitmentComputer(grp group.Group) GroupCommitmentComputer
-```
-
-### Binding Factor Computation
-
-```go
 type BindingFactorComputer interface {
-    Compute(groupPublicKey group.Element, commitments CommitmentList, msg []byte) (BindingFactorList, error)
+    Compute(groupPublicKey group.Element, commitmentList frost.CommitmentList, msg []byte) (frost.BindingFactorList, error)
+    GetBindingFactor(bindingFactors frost.BindingFactorList, identifier frost.Identifier) (group.Scalar, error)
 }
 
-func NewBindingFactorComputer(suite ciphersuite.Ciphersuite) BindingFactorComputer
-```
-
-### Challenge Computation
-
-```go
 type ChallengeComputer interface {
     Compute(groupCommitment group.Element, groupPublicKey group.Element, msg []byte) (group.Scalar, error)
 }
 
-func NewChallengeComputer(suite ciphersuite.Ciphersuite) ChallengeComputer
+type CommitmentListEncoder interface {
+    Encode(commitmentList frost.CommitmentList) ([]byte, error)
+    GetParticipants(commitmentList frost.CommitmentList) []frost.Identifier
+    ValidateCommitmentList(commitmentList frost.CommitmentList) error
+}
 ```
 
-## Errors
+| Constructor or function | Returns |
+|---|---|
+| `NewNonceGenerator(suite ciphersuite.Ciphersuite)` | `NonceGenerator` |
+| `NewPolynomialHelper(grp group.Group)` | `PolynomialHelper` |
+| `NewGroupCommitmentComputer(grp group.Group)` | `GroupCommitmentComputer` |
+| `NewBindingFactorComputer(suite ciphersuite.Ciphersuite)` | `BindingFactorComputer` |
+| `NewChallengeComputer(suite ciphersuite.Ciphersuite)` | `ChallengeComputer` |
+| `NewCommitmentListEncoder(grp group.Group)` | `CommitmentListEncoder` |
+| `IdentifierToScalar(grp group.Group, id frost.Identifier)` | `(group.Scalar, error)` |
 
-### Base Errors
+`RandomBytesSize` is 32, the number of random bytes that go into a nonce.
+
+## Serialization
+
+Package `pkg/frost/serialization`. A versioned byte format for values that travel
+between machines.
 
 ```go
-var (
-    ErrInvalidParameters        error // Invalid function parameters
-    ErrInvalidParticipant       error // Invalid participant identifier
-    ErrInvalidCommitment        error // Invalid commitment
-    ErrInvalidSignatureShare    error // Invalid signature share
-    ErrInvalidSignature         error // Signature verification failed
-    ErrInvalidThreshold         error // Invalid threshold parameters
-    ErrInsufficientParticipants error // Not enough participants
-    ErrDuplicateParticipant     error // Duplicate participant IDs
-    ErrInvalidKeyShare          error // Invalid key share
-    ErrInvalidPolynomial        error // Invalid polynomial
-    ErrDeserializationFailed    error // Deserialization failed
-    ErrSerializationFailed      error // Serialization failed
-    ErrIdentityElement          error // Identity element not allowed
-    ErrZeroScalar               error // Zero scalar not allowed
-    ErrInvalidNonce             error // Invalid or reused nonce
-    ErrInvalidBindingFactor     error // Binding factor computation failed
-    ErrInvalidGroupCommitment   error // Group commitment computation failed
-    ErrInvalidChallenge         error // Challenge computation failed
-    ErrUnsortedCommitments      error // Commitment list not sorted
-    ErrEmptyCommitmentList      error // Commitment list is empty
-    ErrInvalidConfiguration     error // Invalid FROST configuration
-)
+func NewSerializer(suite ciphersuite.Ciphersuite) *Serializer
 ```
 
-### Typed Errors
+| Value | Methods |
+|---|---|
+| `frost.Signature` | `SerializeSignature`, `DeserializeSignature` |
+| `frost.SigningCommitments` | `SerializeSigningCommitments`, `DeserializeSigningCommitments` |
+| `frost.SignatureShare` | `SerializeSignatureShare`, `DeserializeSignatureShare` |
+| Public key (`group.Element`) | `SerializePublicKey`, `DeserializePublicKey` |
+| Secret share (`group.Scalar`) | `SerializeSecretShare`, `DeserializeSecretShare` |
 
-#### ParameterError
+`SerializeSecretShare` returns the share in the clear. The caller must protect the
+bytes. To save a key package, use the [keystore](#keystore).
+
+Every value starts with a header of `HeaderSize` (8) bytes:
+
+| Bytes | Field |
+|---|---|
+| 0 | Version, `CurrentVersion` (1) |
+| 1 to 4 | Ciphersuite number, big-endian, from `CiphersuiteIDFromString` |
+| 5 | `DataType` |
+| 6 to 7 | Reserved |
+
+`NewHeader`, `Header.Serialize`, `Header.Validate` and `DeserializeHeader` work on
+the header alone. The `DataType` constants are `DataTypeUnknown`,
+`DataTypeSigningNonces`, `DataTypeSigningCommitments`, `DataTypeKeyPackage`,
+`DataTypeSignature`, `DataTypePublicKey`, `DataTypeSecretShare` and
+`DataTypeSignatureShare`.
+
+Errors: `ErrInvalidHeader`, `ErrVersionMismatch`, `ErrCiphersuiteMismatch`,
+`ErrDataTypeMismatch` and `ErrInvalidData`.
+
+## Keystore
+
+Package `pkg/frost/keystore`. Saves key packages and group public keys. The
+[keystore guide](../keystore/user.md) covers setup, backends and errors.
 
 ```go
-type ParameterError struct {
-    Parameter string // Name of the invalid parameter
-    Reason    string // Reason why parameter is invalid
-    Err       error  // Underlying error
+type KeyStore interface {
+    StoreKeyPackage(keyID, groupID string, kp *frost.KeyPackage, minSigners, maxSigners uint32) error
+    GetKeyPackage(keyID string) (*frost.KeyPackage, *KeyMetadata, error)
+    DeleteKeyPackage(keyID string) error
+    ListKeyPackages(groupID string) ([]*KeyMetadata, error)
+    KeyPackageExists(keyID string) (bool, error)
+    StoreGroupPublicKey(groupID string, publicKey group.Element, minSigners, maxSigners uint32) error
+    GetGroupPublicKey(groupID string) (group.Element, error)
+    DeleteGroupPublicKey(groupID string) error
+    ListGroups() ([]*GroupPublicKeyEntry, error)
+    GroupExists(groupID string) (bool, error)
+    UpdateMetadata(keyID string, metadata *KeyMetadata) error
+    Close() error
 }
 
-func NewParameterError(parameter, reason string, err error) *ParameterError
+func NewKeychainStore(config *Config) (KeyStore, error)
+func NewFileStorage(storagePath string) (StorageBackend, error)
+func NewMemoryStorage() StorageBackend
 ```
 
-#### ParticipantError
+The file backend does not encrypt. Put its directory on an encrypted volume. After
+`GetKeyPackage`, read the threshold and the group size from the returned
+`KeyMetadata`.
+
+| Type | Description |
+|---|---|
+| `Config` | `Group`, `Storage` and `Tags` for `NewKeychainStore` |
+| `StorageBackend` | `Put`, `Get`, `Delete`, `Exists`, `List`, `Close`, and `PutSecret` and `GetSecret` for `*secmem.SecretBytes` |
+| `PutOptions` | `Permissions`, `Metadata`, `TTL`; `DefaultPutOptions()` uses mode `0600` |
+| `KeyMetadata` | `KeyID`, `GroupID`, `MinSigners`, `MaxSigners`, `CreatedAt`, `UpdatedAt`, `Tags` |
+| `GroupPublicKeyEntry` | `GroupID`, `PublicKey`, `MinSigners`, `MaxSigners`, `CreatedAt` |
+| `StoredKeyPackage` | The stored form of a key package, from `FromKeyPackage`; `Seal`, `OpenStoredKeyPackage` and `ToKeyPackage` convert it |
+| `StoredVerificationShare` | `Identifier`, `VerificationKey` as bytes |
+
+`StoredKeyPackage` cannot be marshalled with `encoding/json`: that returns
+`ErrPlaintextSerialization`. Use `Seal`.
+
+Test for a missing or existing entry with `IsNotFoundError` and
+`IsAlreadyExistsError`. A `*KeystoreError` has the fields `Op` and `Err`. The
+sentinels are `ErrNotFound`, `ErrAlreadyExists`, `ErrInvalidIdentifier`,
+`ErrInvalidGroupID`, `ErrInvalidKeyID`, `ErrSerializeScalar`,
+`ErrDeserializeScalar`, `ErrSerializeElement`, `ErrDeserializeElement`,
+`ErrMarshalJSON`, `ErrUnmarshalJSON`, `ErrStorageBackend`, `ErrInvalidKeyPackage`,
+`ErrInvalidMetadata`, `ErrMissingSecretShare`, `ErrProtectedMemory` and
+`ErrPlaintextSerialization`.
+
+## Security
+
+Package `pkg/frost/security`. Tools that the application applies to its own
+message handling. Only the coordinator takes some of them, as listed under
+[Coordinator](#coordinator).
+
+### Authentication
 
 ```go
-type ParticipantError struct {
-    Identifier Identifier // Identifier of the participant
-    Reason     string     // Reason for the error
-    Err        error      // Underlying error
+type ParticipantAuthenticator interface {
+    AuthenticateCommitment(participantID frost.Identifier, commitment frost.SigningCommitments, proof []byte) error
+    AuthenticateSignatureShare(participantID frost.Identifier, share frost.SignatureShare, proof []byte) error
 }
 
-func NewParticipantError(identifier Identifier, reason string, err error) *ParticipantError
+func NewEd25519Authenticator(publicKeys map[frost.Identifier]ed25519.PublicKey) *Ed25519Authenticator
+func NewNoOpAuthenticator() *NoOpAuthenticator // Accepts everything
+
+func SignCommitment(participantID frost.Identifier, commitment frost.SigningCommitments, privateKey ed25519.PrivateKey) ([]byte, error)
+func SignSignatureShare(participantID frost.Identifier, share frost.SignatureShare, privateKey ed25519.PrivateKey) ([]byte, error)
 ```
 
-Also in `pkg/frost/errors.go`: `SignatureShareError` (`NewSignatureShareError`), `ProofOfKnowledgeError` (`NewProofOfKnowledgeError`), `SecretShareError` (`NewSecretShareError`) and the `CulpritError` interface.
+`SignCommitmentWithSigner` and `SignSignatureShareWithSigner` take a
+`crypto.Signer` instead of a private key. `Ed25519Authenticator` also has
+`AddPublicKey`, `RemovePublicKey`, `GetPublicKey` and `ParticipantCount`.
+`SerializeCommitment` and `SerializeSignatureShare` return the bytes of a value,
+and `AuthenticationProof` holds `ParticipantID`, `Signature` and `Timestamp`.
 
-#### VerificationError
+A proof covers the participant identifier and the commitment or share. The caller
+must bind it to a session. See
+[Participant authentication](../participant-authentication/user.md).
+
+### Reputation
 
 ```go
-type VerificationError struct {
-    Operation string // Operation that failed verification
-    Reason    string // Reason for verification failure
-    Err       error  // Underlying error
+type ReputationTracker interface {
+    RecordMisbehavior(participantID frost.Identifier, misbehaviorType MisbehaviorType, details string) error
+    GetReputation(participantID frost.Identifier) (ParticipantReputation, error)
+    IsExcluded(participantID frost.Identifier) (bool, error)
+    ExcludeParticipant(participantID frost.Identifier, reason string) error
+    ReinstateParticipant(participantID frost.Identifier) error
+    GetMisbehaviorHistory(participantID frost.Identifier, limit int) ([]MisbehaviorRecord, error)
+    CleanupOldRecords(maxAge time.Duration) (int, error)
 }
 
-func NewVerificationError(operation, reason string, err error) *VerificationError
+func NewInMemoryReputationTracker(config ReputationConfig) *InMemoryReputationTracker
+func DefaultReputationConfig() ReputationConfig
 ```
 
-### Error Handling Examples
+Counts misbehavior and excludes a participant at a threshold.
+
+| `MisbehaviorType` | `ReputationConfig` field | Default |
+|---|---|---|
+| `MisbehaviorAuthenticationFailure` | `MaxAuthenticationFailures` | 3 |
+| `MisbehaviorInvalidShare` | `MaxInvalidShares` | 2 |
+| `MisbehaviorTimeout` | `MaxTimeouts` | 5 |
+| `MisbehaviorNonceReuse` | `MaxNonceReuses` | 1 |
+| `MisbehaviorInvalidCommitment` | `MaxInvalidCommitments` | 3 |
+
+`RecordRetention` is 30 days by default. See
+[Misbehavior tracking](../misbehavior-tracking/user.md).
+
+### Commitment Tracking
 
 ```go
-import "errors"
-
-// Check for specific error types
-var paramErr *frost.ParameterError
-if errors.As(err, &paramErr) {
-    log.Printf("Invalid parameter %s: %s", paramErr.Parameter, paramErr.Reason)
+type CommitmentTracker interface {
+    RecordCommitment(ctx context.Context, commitment CommitmentIdentifier) error
+    CheckCommitment(ctx context.Context, commitment CommitmentIdentifier) error
+    ClearSession(ctx context.Context, sessionID string) error
+    ClearExpired(ctx context.Context, ttl time.Duration) (int, error)
+    Count(ctx context.Context) (int, error)
+    CountSession(ctx context.Context, sessionID string) (int, error)
 }
 
-// Check for specific error conditions
-if errors.Is(err, frost.ErrInsufficientParticipants) {
-    log.Println("Need more participants")
-}
-
-// Unwrap error chains
-baseErr := errors.Unwrap(err)
+func NewInMemoryCommitmentTracker() *InMemoryCommitmentTracker
+func NewFrostNonceTracker(tracker CommitmentTracker) *FrostNonceTracker
+func NewDefaultFrostNonceTracker() *FrostNonceTracker
 ```
 
-## Constants
+A record of the commitments that the application passes to it.
+`CommitmentIdentifier` has the fields `SessionID`, `ParticipantID`,
+`CommitmentData`, `Timestamp` and `Metadata`.
 
-### Identifier Constraints
+`FrostNonceTracker` takes `frost.SigningCommitments` instead. Its methods are
+`RecordSigningCommitments`, `CheckSigningCommitments`, `ClearSession`,
+`ClearParticipant`, `ClearExpired`, `SessionCommitmentCount` and
+`TotalCommitmentCount`. Trackers are for the application to call.
 
-- Minimum identifier value: `1` (zero is invalid)
-- Maximum identifier value: `2^32 - 1`
+### Message Validation
 
-### Threshold Constraints
+```go
+type MessageValidator interface {
+    ValidateStructure(msg []byte) error
+    ValidateSize(msg []byte) error
+    ValidatePolicy(msg []byte) error
+    Validate(msg []byte) error
+}
 
-- Minimum MinSigners: `2`
-- MinSigners must be <= MaxSigners
+func NewSizeValidator(maxSize int) *SizeValidator
+func NewCompositeValidator(validators ...MessageValidator) *CompositeValidator
+func NewNoOpValidator() *NoOpValidator // Accepts everything
+```
 
-## Thread Safety
+Each signer calls a validator before it signs. See
+[Error sanitization](../error-sanitization/user.md#validate-a-message-before-signing).
 
-`SessionManager` guards its session state with a `sync.RWMutex` (`pkg/frost/service/session_manager.go`). Individual components (Participant, Aggregator) are designed for single-threaded use within a signing session.
+### Error Sanitization
 
-## Performance Considerations
+```go
+func NewErrorSanitizer(config ErrorSanitizerConfig) *ErrorSanitizer
+func DefaultProductionErrorConfig() ErrorSanitizerConfig
+func DefaultDevelopmentErrorConfig() ErrorSanitizerConfig
+func SetGlobalSanitizer(sanitizer *ErrorSanitizer)
+func SanitizeError(err error) error
+```
 
-- **Key Generation**: O(n) where n is MaxSigners
-- **Round One**: O(1) per participant
-- **Round Two**: O(n) where n is number of signers
-- **Aggregation**: O(n) where n is number of signature shares
-- **Verification**: O(1)
+Removes details from an error before it leaves the process. `ErrorSanitizer` has
+`Sanitize`, `SanitizeCommitmentError` and `SanitizeVerificationError`.
+`ErrorSanitizerConfig` has `Mode`, `AllowParticipantID` and `AllowSessionID`; the
+modes are `ErrorSanitizationProduction`, `ErrorSanitizationDevelopment` and
+`ErrorSanitizationDisabled`. Call `frost.GetCulprits` on the original error first.
+See [Error sanitization](../error-sanitization/user.md).
 
-For benchmarks, see [Testing Guide](../guides/testing.md).
+### SecurityConfig
+
+```go
+func DefaultProductionConfig() SecurityConfig
+func DefaultDevelopmentConfig() SecurityConfig
+func InsecureConfig() SecurityConfig
+
+func (c *SecurityConfig) Validate() error
+func (c *SecurityConfig) GetOrCreateNonceTracker() *FrostNonceTracker
+```
+
+A struct for the application's settings. Setting a field changes nothing by
+itself: the application reads the values and applies them.
+
+Fields: `IdentifiableAbortEnabled`, `NonceReuseProtection`, `NonceTracker`,
+`SessionTimeout`, `CommitmentExpiration`, `MaxSignersPerSession`,
+`RequireCommitmentsSorted`, `MessageValidator`, `MaxMessageSize`,
+`ParticipantAuthenticator`, `ReputationTracker` and `ReputationConfig`.
+`DefaultProductionConfig` sets no authenticator; supply one.
+
+### Security Errors
+
+`ErrCommitmentReused`, `ErrInvalidSession`, `ErrSessionExpired`,
+`ErrParticipantNotFound`, `ErrInvalidCommitmentData`, `ErrMessageTooLarge`,
+`ErrMessageValidationFailed`, `ErrAuthenticationFailed` and
+`ErrParticipantExcluded`.
+
+## Secure Memory
+
+Package `pkg/secmem`. Holds secret bytes in encrypted memory while they are not in
+use. It holds byte slices; it cannot hold a `group.Scalar`. See
+[Secure memory](../secure-memory/engineering.md).
+
+| Function or method | Description |
+|---|---|
+| `Init()`, `Purge()` | Call at the start and the end of the process |
+| `NewSecretBytes(data []byte) *SecretBytes` | Seals `data` and overwrites the slice; nil for empty input |
+| `NewSecret(size int, fill func(dst []byte) (int, error)) (*SecretBytes, error)` | Lets `fill` write the secret directly into protected memory |
+| `WithSecret(secret *SecretBytes, fn func([]byte) error) error` | Opens the secret for the duration of `fn` |
+| `Clone(s *SecretBytes) (*SecretBytes, error)` | Copies a secret |
+| `ZeroBytes(b []byte)` | Overwrites a slice with zeros |
+| `Open`, `Reseal`, `Destroy`, `Size` | Methods of `SecretBytes` |
+
+Errors: `ErrDestroyed`, `ErrNilSecret` and `ErrEmptySecret`.
+
+## Signer
+
+Package `pkg/signer`. Ed25519 signatures of single participants, for
+authentication. It does not make FROST signatures.
+
+```go
+type Signer interface {
+    crypto.Signer
+    PublicKeyBytes() []byte
+    SignBytes(message []byte) ([]byte, error)
+}
+
+func GenerateEd25519Signer() (Signer, error)
+func NewEd25519Signer(privateKey ed25519.PrivateKey) (Signer, error)
+func FromCryptoSigner(cryptoSigner crypto.Signer) (Signer, error)
+func VerifySignature(publicKey ed25519.PublicKey, message, signature []byte) bool
+func NewMultiSigner() *MultiSigner
+```
+
+`FromCryptoSigner` wraps a key held elsewhere, for example in an HSM.
+`Ed25519Signer` is the type behind the first two constructors; call its `Destroy`
+method when you are finished. Its `PrivateKey` method is deprecated.
+
+`MultiSigner` maps participant numbers to signers: `AddSigner`, `GetSigner`,
+`HasSigner`, `RemoveSigner`, `PublicKeys` and `Ed25519PublicKeys`.
+
+## Storage
+
+Package `pkg/storage`. A key-value store for bytes, in files or in
+memory. It does not encrypt: the caller protects secret data before storing it.
+
+```go
+type Backend interface {
+    Put(key string, data []byte, opts *Options) error
+    Get(key string) ([]byte, error)
+    Delete(key string) error
+    Exists(key string) (bool, error)
+    List(prefix string) ([]string, error)
+    Close() error
+}
+
+func NewFileBackend(basePath string) (Backend, error)
+func NewMemoryBackend() Backend
+func DefaultOptions() *Options
+```
+
+`Options` has `Permissions`, `Metadata` and `TTL` in seconds. Errors:
+`ErrNotFound`, `ErrAlreadyExists`, `ErrInvalidKey`, `ErrPermissionDenied` and
+`ErrStorageClosed`.
+
+A `storage.Backend` is not a `keystore.StorageBackend`: it has no `PutSecret` or
+`GetSecret`. For a keystore, use the constructors under [Keystore](#keystore).
+
+## C Library
+
+`cmd/libfrost` builds a C library and its header. `make build-lib-shared` builds
+`libfrost.so` and `make build-lib-static` builds `libfrost.a`. Both need cgo and a
+C compiler.
+
+```c
+char* frost_version(void);
+void  frost_free_string(char* s);
+void  frost_free_bytes(uint8_t* b);
+
+frost_error_t frost_generate_keys(
+    frost_ciphersuite_t cs, uint32_t minSigners, uint32_t maxSigners,
+    char** keysOut, size_t* keysOutLen,
+    uint8_t** publicKeyOut, size_t* publicKeyOutLen);
+
+frost_error_t frost_sign(
+    frost_ciphersuite_t cs,
+    char* keysJSON, size_t keysJSONLen,
+    uint32_t* signerIndices, size_t signerIndicesLen,
+    uint8_t* message, size_t messageLen,
+    uint8_t** signatureOut, size_t* signatureOutLen);
+
+frost_error_t frost_verify(
+    frost_ciphersuite_t cs,
+    uint8_t* message, size_t messageLen,
+    uint8_t* signature, size_t signatureLen,
+    uint8_t* publicKey, size_t publicKeyLen);
+```
+
+- `frost_generate_keys` uses a trusted dealer and the identifiers 1 to
+  `maxSigners`. `keysOut` is a JSON array of all key packages: treat it as secret.
+- `signerIndices` holds zero-based positions in that array, not identifiers. Pass
+  at least two.
+- A signature is the serialized `R` followed by the serialized `Z`.
+- The caller must pass valid pointers for every input and output.
+- Free every returned string, `keysOut` included, with `frost_free_string`, and
+  every returned byte buffer with `frost_free_bytes`.
+
+| `frost_ciphersuite_t` | Value |
+|---|---|
+| `FROST_CIPHERSUITE_RISTRETTO255_SHA512` | 0 |
+| `FROST_CIPHERSUITE_ED25519_SHA512` | 1 |
+| `FROST_CIPHERSUITE_ED448_SHAKE256` | 2 |
+| `FROST_CIPHERSUITE_P256_SHA256` | 3 |
+| `FROST_CIPHERSUITE_SECP256K1_SHA256` | 4 |
+
+| `frost_error_t` | Value | Meaning |
+|---|---|---|
+| `FROST_OK` | 0 | Success |
+| `FROST_ERR_INVALID_PARAMS` | 1 | Invalid parameters |
+| `FROST_ERR_KEYGEN_FAILED` | 2 | Key generation failed |
+| `FROST_ERR_SIGN_FAILED` | 3 | Signing failed |
+| `FROST_ERR_VERIFY_FAILED` | 4 | Verification failed |
+| `FROST_ERR_SERIALIZE_FAILED` | 5 | Serialization failed |
+| `FROST_ERR_DESERIALIZE_FAILED` | 6 | Deserialization failed |
+| `FROST_ERR_CIPHERSUITE_NOT_ALLOWED` | 7 | Suite refused in FIPS-only mode |
+| `FROST_ERR_INTERNAL` | 99 | Internal error |
+
+For the command-line tool, see [frost CLI](../frost-cli/cli.md).
+
+## Concurrency
+
+`SessionManager` and each `SigningSession` guard their state with a
+`sync.RWMutex`. `MultiSigner` and `Ed25519Authenticator` have no lock: guard them
+yourself. Run one session at a time on a `Coordinator`.
+
+## Constant Time
+
+Timing behavior differs between ciphersuites. Read
+[Constant-time arithmetic](../secure-memory/engineering.md#constant-time-arithmetic)
+before you choose one.
+
+## See Also
+
+- [RFC 9591 and other references](../reference/)
+- [Testing guide](../guides/testing.md)
+- [Timing tests](../secure-memory/testing.md)
