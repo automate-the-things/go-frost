@@ -72,7 +72,7 @@ Bodies are JSON. `/round1`, `/round2` and `/verify` accept only `POST` and answe
 
 | Endpoint | Request | Response |
 |---|---|---|
-| `/round1` | Session ID | The node's identifier and its two nonce commitments |
+| `/round1` | Session ID | The session ID, the node's identifier and its two nonce commitments |
 | `/round2` | Session ID, message, commitment list | The node's identifier and signature share |
 | `/verify` | Message, signature, group public key | `valid`, and `error` when verification fails |
 | `/health` | None | `OK` as plain text |

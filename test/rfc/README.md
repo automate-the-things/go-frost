@@ -23,12 +23,12 @@ These tests follow the section structure of RFC 9591, so the tests for one part 
 | `section7_1_sidechannel_test.go` | Statistical timing tests and benchmarks (Section 7.1) |
 | `section7_2_authentication_test.go` | Authenticated commitments and signature shares |
 | `section7_3_nonce_reuse_test.go` | The commitment tracker in `pkg/frost/security` (Section 7.3) |
-| `section7_4_abort_test.go` | Misbehavior records, exclusion and reinstatement of participants (Section 7.4) |
+| `section7_4_abort_test.go` | Misbehavior records, exclusion and reinstatement of participants |
 | `section7_5_error_handling_test.go` | Error sanitization modes |
 | `section7_6_input_message_hashing_test.go` | Signing the full message; domain separation for a caller's pre-hash (Section 7.6) |
 | `section7_7_validation_test.go` | Message validators (Section 7.7) |
 
-The numbers in two of these file names do not match the RFC: its Section 7.2 is "Optimizations" and its Section 7.5 is "Removing the Coordinator Role". Those two files test go-frost features, not requirements of the sections they are numbered after.
+The numbers in three of these file names do not match the RFC: its Section 7.2 is "Optimizations", its Section 7.4 is "Protocol Failures" and its Section 7.5 is "Removing the Coordinator Role". Those three files test go-frost features, not requirements of the sections they are numbered after.
 
 ### Appendices
 

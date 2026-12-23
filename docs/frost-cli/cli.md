@@ -38,9 +38,9 @@ the verb's flags.
 |---|---|
 | 0 | Success, or `--help` |
 | 1 | No verb, an unknown verb, a missing required flag, or a failed operation, including a signature that does not verify |
-| 2 | An unknown flag, or a value that does not parse as the flag's type |
+| 2 | An unknown flag, a value that does not parse as the flag's type, or an `--id` or `--signers` identifier outside the 16-bit range (the command stops with a Go panic) |
 
-Results go to standard output as text and errors to standard error.
+Results go to standard output as text and errors to standard error. Usage text goes to standard output, except the list of flags, which goes to standard error.
 
 ### Output files
 

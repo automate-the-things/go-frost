@@ -219,10 +219,10 @@ Match errors with `errors.Is`.
 | Symptom | Cause | What to do |
 |---|---|---|
 | The signature fails under the group key | Expected: it belongs to the randomized key | Verify with the randomized public key |
-| `frost.ErrInvalidSignatureShare` from aggregation | A signer used another randomizer, message or commitment list, or sent a bad share | `frost.GetCulprits(err)` names the first signer whose share failed; later shares were not checked. Compare the inputs before you blame a signer. |
+| `frost.ErrInvalidSignatureShare` from aggregation | A signer used another randomizer, message or commitment list, or sent a bad share | `frost.GetCulprits(err)` names one signer whose share failed; other shares may not have been checked. Compare the inputs before you blame a signer. |
 | `frost.ErrInsufficientParticipants` | Fewer signers than the threshold | Collect more commitments and shares |
 | `frost.ErrUnsortedCommitments` or `frost.ErrDuplicateParticipant` | The commitment list is not in ascending order, or names a signer twice | Sort by identifier, one entry per signer |
-| `frost.ErrInvalidParameters` from `NewRandomizedParams` or `ComputeRandomizer` | The group key or the randomizer is nil | Supply both |
+| `frost.ErrInvalidParameters` from `NewRandomizedParams` or `ComputeRandomizer` | The group key is nil, or the randomizer given to `NewRandomizedParams` is nil. `ComputeRandomizer` does not check `randomness`: a nil value panics | Supply both |
 | `frost.ErrIdentityElement` from `NewRandomizedParams` or `ComputeRandomizer` | The randomizer cancels the group key | Draw a new random scalar |
 
 For the two signing rounds themselves, see [Two-round signing](../two-round-signing/user.md). For what a list of culprits proves, see [Identifiable abort](../identifiable-abort/engineering.md).

@@ -23,13 +23,17 @@ This guide will help you get started with go-frost, a FROST threshold signature 
 
 ### Install the Package
 
+In your own module, or in a new one:
+
 ```bash
+mkdir frost-demo && cd frost-demo
+go mod init example.com/frost-demo
 go get github.com/jeremyhahn/go-frost
 ```
 
 ### Verify Installation
 
-Create a simple test file:
+Create `main.go`:
 
 ```go
 package main
@@ -45,9 +49,10 @@ func main() {
 }
 ```
 
-Run it:
+Add the packages it imports to `go.mod` and `go.sum`, then run it:
 
 ```bash
+go mod tidy
 go run main.go
 ```
 

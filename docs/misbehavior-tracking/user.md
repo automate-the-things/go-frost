@@ -41,20 +41,25 @@ coordinator := signing.NewCoordinatorWithSecurity(
 
 - **Exclusion before round two.** Only `RequestCommitments` checks it. Call `IsExcluded` before `RequestSignatureShares` if a participant can be excluded between rounds.
 - **A commitment list that fails validation.** The coordinator returns the error and records nothing.
-- **An invalid signature share.** `Coordinator.Sign` does not verify shares. Aggregate with `signing.Aggregate`, which does, and record the participants that `frost.GetCulprits` returns.
+- **An invalid signature share.** `Coordinator.Sign` does not verify shares. Aggregate with `signing.Aggregate`, which does. When `errors.Is(err, frost.ErrInvalidSignatureShare)` is true, record the participants that `frost.GetCulprits` returns. Other errors can name a participant too, for example when you did not supply that participant's verification share.
 - **Authentication failures and timeouts.** Your transport sees these; the coordinator does not.
 
 ```go
 package tracking
 
 import (
+	"errors"
+
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/security"
 )
 
 // RecordCulprits records every participant that err blames for an invalid
-// signature share.
+// signature share. It ignores every other error.
 func RecordCulprits(tracker security.ReputationTracker, err error) error {
+	if !errors.Is(err, frost.ErrInvalidSignatureShare) {
+		return nil
+	}
 	for _, id := range frost.GetCulprits(err) {
 		if recErr := tracker.RecordMisbehavior(id, security.MisbehaviorInvalidShare, "share verification failed"); recErr != nil {
 			return recErr

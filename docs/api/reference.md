@@ -1285,8 +1285,9 @@ frost_error_t frost_verify(
 ```
 
 - `frost_generate_keys` uses a trusted dealer and the identifiers 1 to
-  `maxSigners`. `keysOut` is a JSON array of all key packages: treat it as secret.
-- `signerIndices` holds zero-based positions in that array, not identifiers. Pass
+  `maxSigners`. `keysOut` is a JSON array with one entry per key package: treat it as
+  secret.
+- `signerIndices` holds zero-based positions in `keysJSON`, not identifiers. Pass
   at least two.
 - A signature is the serialized `R` followed by the serialized `Z`.
 - The caller must pass valid pointers for every input and output.

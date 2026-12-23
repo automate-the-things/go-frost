@@ -60,7 +60,7 @@ func WriteError(w http.ResponseWriter, err error) {
 | Mode | Text | Use |
 |---|---|---|
 | `ErrorSanitizationProduction` | Replaces matches with `[REDACTED]` | Default |
-| `ErrorSanitizationDevelopment` | Shows the length instead, for example `[HEX:34]`; keeps session identifiers | Development |
+| `ErrorSanitizationDevelopment` | Shows the length of a bare value, for example `[HEX:34]`; a value after a sensitive field name still becomes `[REDACTED]`; keeps session identifiers | Development |
 | `ErrorSanitizationDisabled` | Returns the error unchanged | Tests |
 
 Both redacting modes match text patterns:
@@ -85,7 +85,7 @@ To avoid the global, create a sanitizer with `security.NewErrorSanitizer` and ca
 | Method | Result |
 |---|---|
 | `Sanitize(err)` | As `SanitizeError` |
-| `SanitizeCommitmentError(sessionID, participantID, err)` | Adds a "commitment validation failed" prefix; `AllowParticipantID` and `AllowSessionID` decide which identifiers appear in it |
+| `SanitizeCommitmentError(sessionID, participantID, err)` | Adds a "commitment validation failed" prefix. `AllowParticipantID` adds the participant; the session appears only when `AllowSessionID` is set as well |
 | `SanitizeVerificationError(operation, err)` | Adds a "verification failed for" prefix with the operation name |
 
 `DefaultProductionErrorConfig` allows participant identifiers and not session identifiers. `DefaultDevelopmentErrorConfig` allows both.

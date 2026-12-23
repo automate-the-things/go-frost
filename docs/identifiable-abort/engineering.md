@@ -17,7 +17,7 @@ A signing session either yields a valid signature or aborts. The abort is identi
 | `signing.AggregateWithStrategy`, `CheaterDetectionFirstCheater` | Yes | The first participant whose share fails |
 | `signing.AggregateWithStrategy`, `CheaterDetectionAllCheaters` | Yes | Every participant whose share fails |
 | `signing.AggregateWithStrategy`, `CheaterDetectionDisabled` | No | Nothing |
-| `signing.Aggregate` (package function, takes maps) | Yes | The first participant whose share fails |
+| `signing.Aggregate` (package function, takes maps) | Yes | One participant whose share fails; with several bad shares, which one is not fixed |
 | `Aggregator.Aggregate` | No | Nothing |
 | `Coordinator.Sign` | No | Nothing about invalid shares |
 | `FrostService.Sign` | No | Nothing about invalid shares |
