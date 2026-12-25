@@ -54,11 +54,12 @@ Verified aggregation returns:
 | No verification keys at all | `*frost.ParameterError`, wrapping `frost.ErrInvalidParameters` |
 | Fewer shares than the threshold | `frost.ErrInsufficientParticipants` |
 | Commitment list empty, unsorted or with a repeated identifier | `frost.ErrEmptyCommitmentList`, `frost.ErrUnsortedCommitments` or `frost.ErrDuplicateParticipant` |
+| A participant's commitment is the identity | `*frost.ParticipantError`, wrapping `frost.ErrIdentityElement` |
 | Group commitment is the identity | `*frost.VerificationError`, wrapping `frost.ErrIdentityElement` |
 
 Read the participants with `frost.GetCulprits(err)`, which returns the identifiers of any error implementing `frost.CulpritError` and nil for the rest. Do not match on `*frost.ParticipantError` alone: an invalid share is not one.
 
-`*frost.ParticipantError` also implements `frost.CulpritError`, and it names a participant when the caller left out that participant's key. Therefore:
+`*frost.ParticipantError` also implements `frost.CulpritError`. It names a participant when the caller left out that participant's key, and when that participant's commitment is the identity. Therefore:
 
 - Blame a participant only when `errors.Is(err, frost.ErrInvalidSignatureShare)` is true.
 - Pass a key for every signer. With `CheaterDetectionAllCheaters`, a signer without a key is listed among the culprits under that same error.

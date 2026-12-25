@@ -597,7 +597,7 @@ prefix := "pre-hash"
 suite.Hash(contextString || prefix || message)
 ```
 
-The repository's own test of this property is `TestSection7_6_PreHashDomainSeparation` in `test/rfc/section7_6_input_message_hashing_test.go`. It checks only that a prefixed SHA-512 differs from an unprefixed one; it does not exercise a go-frost pre-hash API, because there is none.
+The repository's own test of this property is `TestSection7_6_PreHashDomainSeparation` in `test/rfc/section7_6_input_message_hashing_test.go`. It checks that a SHA-512 with the prefix `FROST-PREHASH-V1` differs from an unprefixed one and from one with a different prefix. It does not exercise a go-frost pre-hash API, because there is none.
 
 ### Ciphersuite Hash Functions
 

@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   buffer, so the secret never passes through a string
 - ci: Go 1.27.5 in CI and the container images (directive stays 1.27.2); golangci-lint, gosec and govulncheck installed at their pins on GitHub runners
 
+## [0.3.1-alpha] - 2026-11-07
+
+No code change: `v0.3.1-alpha` tags the same commit as `v0.3.0-alpha`.
+
 ## [0.3.0-alpha] - 2026-08-22
 
 Minor rather than patch: the change is additive for library consumers (the new
@@ -36,7 +40,7 @@ where breakage lives.
   identifier or a name, which the library previously had no exported way to do.
   Every consumer had grown its own name-to-suite switch, and they had drifted
   - `Get(CiphersuiteID)`, `ByName(string)`, `Parse(string)`, `List()`,
-    `ShortName(CiphersuiteID)`, `UsesApprovedAlgorithms(CiphersuiteID)`, `Default()`
+    `ShortName(CiphersuiteID)`, `FIPSSelectable(CiphersuiteID)`, `Default()`
   - Names match case-insensitively and accept the short name (`p256`), the long
     name (`p256-sha256`) and the RFC 9591 context string
     (`FROST-P256-SHA256-v1`). RFC 9591 spells the secp256k1 context string in
@@ -65,7 +69,7 @@ where breakage lives.
     project rather than a standard), and go-frost is not a validated module
     (P-256 point arithmetic is `crypto/elliptic`, but scalar arithmetic runs
     through `filippo.io/bigmod`, outside the boundary). Whether the library
-    should run under `fips140=only` at all is open as **#14**
+    should run under `fips140=only` at all is open as **#27**
   - Coverage runs in the `fips` CI job: the RFC 9591 Appendix E.4 known-answer
     check and a full P-256 keygen/sign/verify through the selection API
 

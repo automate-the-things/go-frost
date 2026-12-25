@@ -5,17 +5,21 @@
 
 go-frost is a Go implementation of FROST (Flexible Round-Optimized Schnorr Threshold signatures), as specified in [RFC 9591](https://www.rfc-editor.org/rfc/rfc9591.html).
 
-**This is an alpha version** (see [VERSION](VERSION)), and no security audit of it is recorded in this repository. Assess it yourself before you protect anything of value with it.
-
 [![Go Version](https://img.shields.io/badge/go-%3E%3D1.27.2-blue.svg)](https://golang.org/dl/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![RFC 9591](https://img.shields.io/badge/RFC-9591-green.svg)](https://www.rfc-editor.org/rfc/rfc9591.html)
 
-## Overview
+## Status
+
+**This is an alpha version** (see [VERSION](VERSION)), and no security audit of it is recorded in this repository. Assess it yourself before you protect anything of value with it.
+
+- **In the code today**: two-round signing with 5 ciphersuites, key generation by a trusted dealer or by DKG, share refresh and share repair, a service layer, a command-line tool and C bindings.
+- **Not in the code**: a network transport. Your application carries the messages between the participants.
+- **Not stable yet**: the API can change in any release before 1.0. The [CHANGELOG](CHANGELOG.md) lists the changes.
+
+## Features
 
 FROST is a threshold signature scheme that enables a threshold number of participants to cooperatively generate a signature, providing improved distribution of trust and redundancy with respect to secret keys.
-
-### Key Features
 
 - Two-round signing from RFC 9591, with its 5 ciphersuites
 - Key generation by a trusted dealer or by distributed key generation (DKG)
@@ -73,10 +77,9 @@ name (`p256`), the long name (`p256-sha256`), and the RFC 9591 context string
 
 What the library offers is a selection *policy*, `suites.FIPSSelectable`:
 while FIPS enforcement is active it hands out only FROST(P-256, SHA-256),
-because P-256 and SHA-256 are the only underlying primitives FIPS approves at
-all — the other four suites are built on Curve25519, Ed448 or secp256k1, which
-are not approved curves in any scheme. That is a comparative choice among
-non-approved options, not an approval.
+because P-256 with SHA-256 is the suite closest to what FIPS approves. FIPS
+186-5 also approves Ed25519 and Ed448, but only as EdDSA. The policy does not
+select them. That is a choice among non-approved options, not an approval.
 
 Selection follows the runtime:
 
@@ -92,12 +95,24 @@ defensible of two non-approved options. ristretto255 remains the default
 everywhere else, so existing shares are unaffected.
 
 Whether this library should run under `fips140=only` at all is open; see
-issue #14.
+issue [#27](https://github.com/automate-the-things/go-frost/issues/27).
 
 Import a ciphersuite package directly to bypass this policy — the gate is on
 selection by name, not on the implementations.
 
-## Quick Start
+## Install
+
+```bash
+go get github.com/jeremyhahn/go-frost
+```
+
+### Requirements
+
+- Go 1.27.2 or higher
+- The Go modules listed in [go.mod](go.mod), which `go get` downloads
+- Optional: your own storage backend or `crypto.Signer`, for example for an HSM or a TPM
+
+## Quick start
 
 This program holds every share in one process, so it shows the API and gives no
 threshold protection. To keep the shares apart, see the
@@ -252,17 +267,23 @@ If you pass `--ciphersuite` to `keygen`, pass the same value to `commit`,
 
 See the [CLI reference](docs/frost-cli/cli.md) for every command and flag.
 
-## Installation
+## Key generation
 
-```bash
-go get github.com/jeremyhahn/go-frost
-```
+- **Trusted dealer**: `FrostService.GenerateKeys` and `frost keygen`. The dealer sees the whole key.
+- **DKG**: `Part1`, `Part2` and `Part3` in `pkg/frost/keygen/dkg`. No single party sees the whole key. Your application carries the messages: broadcast the round 1 packages so that everyone sees the same ones, and send each round 2 package over a confidential and authenticated channel.
 
-### Requirements
+## Security
 
-- Go 1.27.2 or higher
-- The Go modules listed in [go.mod](go.mod), which `go get` downloads
-- Optional: your own storage backend or `crypto.Signer`, for example for an HSM or a TPM
+What the library gives you, and what you must do:
+
+- **Nonces**: use each nonce for one signature, keep it private, and discard it afterwards.
+- **Shares**: give each participant only its own share, over a confidential and authenticated channel.
+- **Timing**: not every operation is constant time, and it differs by ciphersuite. Read the comments of the package you use under `pkg/frost/group/`.
+- **Invalid shares**: `AggregateWithVerification` checks each signature share and names the participant whose share fails. Give it one verification key per signer: that signer's secret share times the group generator. `Aggregate` does not check shares, so verify the signature it returns.
+- **Errors**: errors carry detail. Pass them through `security.SanitizeError` before you send them to another party.
+- **Protected memory**: `pkg/secmem` keeps the secret bytes you give it encrypted in memory, and opens them in locked memory with guard pages.
+
+**IMPORTANT**: Before deploying to production, read the [Security Documentation](docs/security/README.md), especially [Error Sanitization](docs/error-sanitization/user.md) before you return errors to another party. To prevent signing oracle attacks, [validate a message before signing](docs/error-sanitization/user.md#validate-a-message-before-signing).
 
 ## Documentation
 
@@ -276,7 +297,7 @@ Documentation is in the [docs/](docs/) directory:
 - **[Architecture](docs/architecture/README.md)** - System design and architecture
 - **[RFC Compliance](docs/rfc-compliance/README.md)** - RFC 9591 compliance status
 
-## Building and Testing
+## Development
 
 ```bash
 # Clone the repository
@@ -299,128 +320,17 @@ make bench
 make lint
 ```
 
-## Architecture
-
-The implementation follows a clean, layered architecture:
-
-```
-pkg/
-├── frost/
-│   ├── types.go              # Core type definitions
-│   ├── errors.go             # Typed error definitions
-│   ├── group/                # Prime-order group interface and implementations
-│   ├── ciphersuite/          # Ciphersuite implementations
-│   ├── helpers/              # Protocol helper functions
-│   ├── signing/              # Two-round signing protocol
-│   │   ├── participant.go    # Participant implementation
-│   │   ├── aggregator.go     # Signature aggregation
-│   │   └── coordinator.go    # Optional coordinator
-│   ├── keygen/               # Key generation (trusted dealer, DKG, refresh, repair)
-│   ├── keystore/             # Key package storage
-│   ├── security/             # Authentication and security
-│   └── service/              # High-level service API
-├── secmem/                   # Protected memory for secret bytes
-├── storage/                  # Storage backends (file, memory)
-└── signer/                   # Signer interface over crypto.Signer
-```
-
-See [Architecture Documentation](docs/architecture/README.md) for details.
-
-### Storage and Key Management
-
-**Key store** (`pkg/frost/keystore/`) saves key packages and group public keys
-through a `keystore.StorageBackend`:
-
-- `keystore.NewFileStorage` keeps them in files. Put the directory on an encrypted file system that only this participant can read.
-- `keystore.NewMemoryStorage` keeps them in memory, for tests and development.
-- For any other store, implement `keystore.StorageBackend`.
-
-`pkg/storage` has the general file and memory backends under these two. Its
-`storage.Backend` is a different interface, so you cannot pass one to the key
-store directly.
-
-```go
-package main
-
-import (
-    "log"
-
-    "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
-    "github.com/jeremyhahn/go-frost/pkg/frost/keystore"
-)
-
-func main() {
-    backend, err := keystore.NewFileStorage("frost-keystore")
-    if err != nil {
-        log.Fatal(err)
-    }
-
-    store, err := keystore.NewKeychainStore(&keystore.Config{
-        Group:   ristretto255_sha512.New().Group(),
-        Storage: backend,
-    })
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer store.Close()
-
-    // Use store.StoreKeyPackage and store.GetKeyPackage from here.
-}
-```
-
-**Signers** (`pkg/signer/`) sign protocol messages, so that others can check
-which participant sent them. They do not hold FROST key shares.
-
-- `signer.GenerateEd25519Signer` makes an Ed25519 key in software.
-- `signer.FromCryptoSigner` wraps any `crypto.Signer`, such as one from an HSM library.
-
-```go
-// Fragment. participantID is a frost.Identifier and commitment is the
-// frost.SigningCommitments from round one.
-frostSigner, err := signer.GenerateEd25519Signer()
-if err != nil {
-    return err
-}
-
-proof, err := security.SignCommitmentWithSigner(participantID, commitment, frostSigner)
-```
-
-## Key Generation
-
-- **Trusted dealer**: `FrostService.GenerateKeys` and `frost keygen`. The dealer sees the whole key.
-- **DKG**: `Part1`, `Part2` and `Part3` in `pkg/frost/keygen/dkg`. No single party sees the whole key. Your application carries the messages: broadcast the round 1 packages so that everyone sees the same ones, and send each round 2 package over a confidential and authenticated channel.
-
-## Security
-
-What the library gives you, and what you must do:
-
-- **Nonces**: use each nonce for one signature, keep it private, and discard it afterwards.
-- **Shares**: give each participant only its own share, over a confidential and authenticated channel.
-- **Timing**: not every operation is constant time, and it differs by ciphersuite. Read the comments of the package you use under `pkg/frost/group/`.
-- **Invalid shares**: `AggregateWithVerification` checks each signature share and names the participant whose share fails. Give it one verification key per signer: that signer's secret share times the group generator. `Aggregate` does not check shares, so verify the signature it returns.
-- **Errors**: errors carry detail. Pass them through `security.SanitizeError` before you send them to another party.
-- **Protected memory**: `pkg/secmem` keeps the secret bytes you give it encrypted in memory, and opens them in locked memory with guard pages.
-
-**IMPORTANT**: Before deploying to production, read the [Security Documentation](docs/security/README.md), especially [Error Sanitization](docs/error-sanitization/user.md) to prevent signing oracle attacks.
-
-## Testing
-
-- **Unit tests**: `make test` runs the tests under `pkg/`.
+- **Unit tests**: `make test` runs the tests under `pkg/`, except two packages whose tests are all external; see the [Testing Guide](docs/guides/testing.md).
 - **RFC tests**: `make test-rfc` runs the tests under `test/rfc/`. `make test-rfc-full` adds the long timing tests.
 - **RFC test vectors**: `go test ./test/testvectors/` compares all 5 ciphersuites with the RFC 9591 vectors.
 - **Integration tests**: `make integration-test` signs over HTTP between nodes on this host. `make test-transport` runs them in Docker.
 - **Coverage**: `make coverage` measures it and writes a report to `coverage/`.
 - **Benchmarks**: `make bench` runs the benchmarks under `pkg/`.
 
-## License
-
-This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENSE) file for details.
-
-## Related Projects
+## Related projects
 
 - [go-frostdkg](https://github.com/jeremyhahn/go-frostdkg) - FROST Distributed Key Generation for trustless key setup
 - [go-xkms](https://github.com/jeremyhahn/go-xkms) - Key management and storage
-- [go-trusted-ca](https://github.com/jeremyhahn/go-trusted-ca) - Certificate Authority
 - [go-trusted-platform](https://github.com/jeremyhahn/go-trusted-platform) - Trusted Computing Platform
 
 ## References
@@ -428,11 +338,6 @@ This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENS
 - [RFC 9591: The FROST Protocol for Two-Round Schnorr Signatures](https://www.rfc-editor.org/rfc/rfc9591.html)
 - [FROST20: Flexible Round-Optimized Schnorr Threshold Signatures](https://eprint.iacr.org/2020/852)
 
-## Acknowledgments
+## License
 
-This implementation is based on the FROST protocol as specified in RFC 9591 and the original FROST20 paper by Komlo and Goldberg.
-
-## Support
-
-- **Documentation**: [docs/](docs/)
-- **Issues**: [GitHub Issues](https://github.com/jeremyhahn/go-frost/issues)
+This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENSE) file for details.

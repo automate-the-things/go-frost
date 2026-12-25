@@ -1,6 +1,6 @@
 # FROST Transport Tests
 
-> **Status: REFERENCE** · Last verified: 2026-12-23
+> **Status: REFERENCE** · Last verified: 2026-12-24
 > The tests in `test/transport`: what they cover, how to run them and the HTTP protocol they use.
 
 These tests run the two FROST signing rounds over HTTP. Each participant is an HTTP server with its own key package and its own loopback port. All servers and the coordinator run inside the one test process, so the tests exercise the protocol and its serialization over real connections, not separate machines.
@@ -56,6 +56,15 @@ docker run --rm go-frost-transport:latest
 ```
 
 The container compiles and runs the tests when it starts, and downloads the Go modules then, so `docker run` needs network access.
+
+### Adding a test
+
+1. Write the test in `transport_test.go`. The file already has the `integration` build tag.
+2. Create the key packages with `GenerateKeys`, and one `NewNode` for each participant on `127.0.0.1:0`, so that the system picks a free port.
+3. Call `Start` on each node and defer its `Stop`.
+4. Create the coordinator with `NewNetworkCoordinator`. Take the addresses from `addrsOf`, after `Start`: only then is the port known. For a peer that must be unreachable, use `unusedAddr`.
+5. Call `Sign`, then `VerifySignature` on a node, and check both results.
+6. Add the test to the table above.
 
 ### Requirements
 

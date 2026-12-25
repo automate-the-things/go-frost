@@ -2,11 +2,11 @@
 //
 // P-256 is based on the NIST secp256r1 curve, providing:
 // - 128-bit security level
-// - FIPS 186-4 compliant operations
-// - Compatible with ECDSA P-256 signatures
+// - Curve parameters as FIPS 186-4 and SP 800-186 define them
+// - Schnorr signatures as RFC 9591 defines them, not ECDSA signatures
 //
-// This implementation uses crypto/ecdsa and crypto/elliptic for the underlying
-// cryptographic primitives.
+// This implementation uses crypto/elliptic for point arithmetic and
+// filippo.io/bigmod for scalar arithmetic.
 //
 // # Security Considerations
 //

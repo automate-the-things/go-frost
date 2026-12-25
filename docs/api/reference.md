@@ -133,6 +133,17 @@ afterwards.
 | `BindingFactorList` | A slice of `BindingFactor` |
 | `Polynomial` | `Coefficients []group.Scalar`, constant term first (secret) |
 
+### Zeroize Methods
+
+```go
+func (n *SigningNonces) Zeroize()
+func (s *SecretKeyShare) Zeroize()
+func (kp *KeyPackage) Zeroize()
+func (p *Polynomial) Zeroize()
+```
+
+Call `Zeroize` when you discard the value; do not use the value afterwards.
+
 ## Errors
 
 Package `pkg/frost`. Test for a sentinel with `errors.Is` and for a type with
@@ -512,6 +523,43 @@ Each implementation package has a `NewGroup()` constructor and the constants
 | `pkg/frost/group/p256` | 32 | 33 | `BigEndian` |
 | `pkg/frost/group/secp256k1` | 32 | 33 | `BigEndian` |
 
+Each package also has functions that build its own `*Element` and `*Scalar`
+types from values of the underlying library:
+
+```go
+// ed25519
+func NewElement(point *edwards25519.Point) *Element
+func NewScalar(scalar *edwards25519.Scalar) *Scalar
+
+// ristretto255
+func NewElement(elem *ristretto255.Element) *Element
+func NewScalar(scalar *ristretto255.Scalar) *Scalar
+
+// ed448
+func NewElement(point *goldilocks.Point) *Element
+func NewScalar(value *big.Int) *Scalar
+func NewScalarFromBytes(data []byte) *Scalar
+
+// p256
+func NewElement(x, y *big.Int) *Element
+func NewScalarFromBigInt(value *big.Int) *Scalar
+func NewScalarFromNat(nat *bigmod.Nat) *Scalar
+
+// secp256k1
+func NewElement(point *secp.Point) *Element
+func NewScalar(value *secp.Scalar) *Scalar
+```
+
+Pass a valid point of the group to `NewElement`. For bytes from another party,
+use `Group.DeserializeElement` and `Group.DeserializeScalar` instead.
+
+In `ed448`, `NewScalar` reduces the value modulo the group order, and
+`NewScalarFromBytes` does the same with little-endian bytes. In `p256`,
+`NewScalarFromBigInt` reduces a non-negative value of at most 256 bits; do not
+pass any other value. `NewScalarFromNat` uses the `Nat` as it is, so it must
+already be reduced modulo the group order. `secp` is
+`gitlab.com/yawning/secp256k1-voi`.
+
 ## Key Generation
 
 Package `pkg/frost/keygen`. The threshold and the group size change places
@@ -606,6 +654,14 @@ func Part3(round2SecretPackage *Round2SecretPackage, round1Packages map[frost.Id
 | `PublicKeyPackage` | `VerifyingShares map[frost.Identifier]group.Element`, `VerifyingKey` | Public |
 | `Signature` | `R`, `Z` | The proof of knowledge |
 
+```go
+func (sp *Round1SecretPackage) Zeroize()
+func (p *Round2Package) Zeroize()
+func (sp *Round2SecretPackage) Zeroize()
+```
+
+Call `Zeroize` when you discard the value; do not use the value afterwards.
+
 The caller must:
 
 - use a broadcast channel that gives every participant the same round 1 packages;
@@ -637,7 +693,11 @@ type RefreshShare struct {
 
 func ComputeRefreshingShares(currentPublicKeyPackage *dkg.PublicKeyPackage, maxSigners, minSigners uint32, identifiers []frost.Identifier, suite ciphersuite.Ciphersuite) ([]RefreshShare, *dkg.PublicKeyPackage, error)
 func ApplyRefreshShare(refreshShare RefreshShare, currentKeyPackage *frost.KeyPackage, suite ciphersuite.Ciphersuite) (*frost.KeyPackage, error)
+
+func (rs *RefreshShare) Zeroize()
 ```
+
+Call `Zeroize` when you discard the value; do not use the value afterwards.
 
 The dealer calls `ComputeRefreshingShares` with distinct identifiers, exactly
 `maxSigners` of them, and the group's own threshold. It sends each `RefreshShare`
@@ -661,7 +721,11 @@ type Step1Result struct {
 func RepairShareStep1(helperIdentifiers []frost.Identifier, myKeyPackage *frost.KeyPackage, participantToRecover frost.Identifier, suite ciphersuite.Ciphersuite) (*Step1Result, error)
 func RepairShareStep2(deltas []group.Scalar) group.Scalar
 func RepairShareStep3(sigmas []group.Scalar, identifier frost.Identifier, groupPublicKey group.Element, commitment []group.Element, suite ciphersuite.Ciphersuite) (*frost.KeyPackage, error)
+
+func (r *Step1Result) Zeroize()
 ```
+
+Call `Zeroize` when you discard the value; do not use the value afterwards.
 
 1. Each helper calls `RepairShareStep1` and sends each delta to the helper it is
    keyed by.
@@ -741,6 +805,9 @@ func AggregateWithStrategy(
 | `CheaterDetectionDisabled` | Does not check shares; call `Verify` on the result |
 | `CheaterDetectionFirstCheater` | Stops at the first invalid share |
 | `CheaterDetectionAllCheaters` | Checks every share and names all that fail |
+
+`func (s CheaterDetectionStrategy) String() string` returns `Disabled`,
+`FirstCheater` or `AllCheaters`, and `Unknown` for any other value.
 
 An invalid share gives a `*frost.SignatureShareError`. The verification keys are
 the same as for `AggregateWithVerification`. See
@@ -833,12 +900,20 @@ Methods: `GetCommitment`, `GetParticipants`, `ContainsParticipant` and `Len`.
 ### Preprocessing
 
 ```go
+type PreprocessedNonces struct {
+    Nonces      []frost.SigningNonces      // Secret
+    Commitments []frost.SigningCommitments // Matching public commitments
+}
+
 func Preprocess(count int, identifier frost.Identifier, secretShare group.Scalar, suite ciphersuite.Ciphersuite) (*PreprocessedNonces, error)
 func PreprocessDeterministic(count int, identifier frost.Identifier, seed []byte, suite ciphersuite.Ciphersuite) (*PreprocessedNonces, error)
 
 func (p *PreprocessedNonces) Next() (frost.SigningNonces, frost.SigningCommitments, bool)
 func (p *PreprocessedNonces) Len() int
+func (p *PreprocessedNonces) Zeroize()
 ```
+
+Call `Zeroize` when you discard the value; do not use the value afterwards.
 
 Generate nonces and commitments for several signatures ahead of time, so that
 signing needs one round trip. `Next` returns one pair, and false when none is left.
@@ -879,6 +954,24 @@ type RandomizedParams struct {
 
 func NewRandomizedParams(randomizer group.Scalar, groupPublicKey group.Element, suite ciphersuite.Ciphersuite) (*RandomizedParams, error)
 func ComputeRandomizer(msg []byte, commitmentList frost.CommitmentList, randomness group.Scalar, groupPublicKey group.Element, suite ciphersuite.Ciphersuite) (*RandomizedParams, error)
+
+func RerandomizedSign(
+    msg []byte,
+    keyPackage *frost.KeyPackage,
+    noncePkg *NoncePackage,
+    commitments map[frost.Identifier]*frost.SigningCommitments,
+    params *RandomizedParams,
+    suite ciphersuite.Ciphersuite,
+) (*SignatureShare, error)
+
+func RerandomizedAggregate(
+    msg []byte,
+    commitments map[frost.Identifier]*frost.SigningCommitments,
+    signatureShares map[frost.Identifier]*SignatureShare,
+    verificationShares map[frost.Identifier]frost.VerificationShare,
+    params *RandomizedParams,
+    suite ciphersuite.Ciphersuite,
+) (frost.Signature, error)
 ```
 
 | Function | Counterpart |
@@ -973,6 +1066,22 @@ Every value starts with a header of `HeaderSize` (8) bytes:
 | 5 | `DataType` |
 | 6 to 7 | Reserved |
 
+```go
+type Header struct {
+    Version       uint8
+    CiphersuiteID uint32
+    DataType      DataType
+    Reserved      uint16
+}
+
+type DataType uint8
+
+func (dt DataType) String() string
+```
+
+`String` returns the constant's name without the `DataType` prefix, and `Unknown`
+for `DataTypeUnknown` and any other value.
+
 `NewHeader`, `Header.Serialize`, `Header.Validate` and `DeserializeHeader` work on
 the header alone. The `DataType` constants are `DataTypeUnknown`,
 `DataTypeSigningNonces`, `DataTypeSigningCommitments`, `DataTypeKeyPackage`,
@@ -1014,6 +1123,9 @@ The file backend does not encrypt. Put its directory on an encrypted volume. Aft
 
 | Type | Description |
 |---|---|
+| `KeychainStore` | The `KeyStore` that `NewKeychainStore` returns |
+| `FileStorage` | The file `StorageBackend` that `NewFileStorage` returns |
+| `MemoryStorage` | The in-memory `StorageBackend` that `NewMemoryStorage` returns; its data is lost when the process ends |
 | `Config` | `Group`, `Storage` and `Tags` for `NewKeychainStore` |
 | `StorageBackend` | `Put`, `Get`, `Delete`, `Exists`, `List`, `Close`, and `PutSecret` and `GetSecret` for `*secmem.SecretBytes` |
 | `PutOptions` | `Permissions`, `Metadata`, `TTL`; `DefaultPutOptions()` uses mode `0600` |
@@ -1024,6 +1136,14 @@ The file backend does not encrypt. Put its directory on an encrypted volume. Aft
 
 `StoredKeyPackage` cannot be marshalled with `encoding/json`: that returns
 `ErrPlaintextSerialization`. Use `Seal`.
+
+```go
+func (s *StoredKeyPackage) Zeroize()
+func (e *KeystoreError) Wrap(err error) error
+```
+
+Call `Zeroize` when you discard the value; do not use the value afterwards.
+`Wrap` returns a new `*KeystoreError` with the same `Op` and `err` as its `Err`.
 
 Test for a missing or existing entry with `IsNotFoundError` and
 `IsAlreadyExistsError`. A `*KeystoreError` has the fields `Op` and `Err`. The
@@ -1095,6 +1215,33 @@ Counts misbehavior and excludes a participant at a threshold.
 `RecordRetention` is 30 days by default. See
 [Misbehavior tracking](../misbehavior-tracking/user.md).
 
+```go
+type MisbehaviorRecord struct {
+    ParticipantID frost.Identifier
+    Type          MisbehaviorType
+    Timestamp     time.Time
+    Details       string
+}
+
+type ParticipantReputation struct {
+    ParticipantID          frost.Identifier
+    AuthenticationFailures int
+    InvalidShares          int
+    Timeouts               int
+    NonceReuses            int
+    InvalidCommitments     int
+    FirstSeen              time.Time
+    LastSeen               time.Time
+    Excluded               bool
+    ExcludedAt             time.Time
+    ExclusionReason        string
+}
+
+func (r *ParticipantReputation) TotalViolations() int
+```
+
+`TotalViolations` returns the sum of the five counts.
+
 ### Commitment Tracking
 
 ```go
@@ -1115,6 +1262,8 @@ func NewDefaultFrostNonceTracker() *FrostNonceTracker
 A record of the commitments that the application passes to it.
 `CommitmentIdentifier` has the fields `SessionID`, `ParticipantID`,
 `CommitmentData`, `Timestamp` and `Metadata`.
+`func (c *CommitmentIdentifier) Hash() string` returns the SHA-256 hash of
+`SessionID`, `ParticipantID` and `CommitmentData` in hexadecimal.
 
 `FrostNonceTracker` takes `frost.SigningCommitments` instead. Its methods are
 `RecordSigningCommitments`, `CheckSigningCommitments`, `ClearSession`,
@@ -1134,7 +1283,13 @@ type MessageValidator interface {
 func NewSizeValidator(maxSize int) *SizeValidator
 func NewCompositeValidator(validators ...MessageValidator) *CompositeValidator
 func NewNoOpValidator() *NoOpValidator // Accepts everything
+
+func (v *SizeValidator) MaxSize() int
+func (v *CompositeValidator) Add(validator MessageValidator)
 ```
+
+`MaxSize` returns the size limit in bytes. `Add` appends a validator; a composite
+runs its validators in order and stops at the first error.
 
 Each signer calls a validator before it signs. See
 [Error sanitization](../error-sanitization/user.md#validate-a-message-before-signing).
@@ -1249,6 +1404,20 @@ func DefaultOptions() *Options
 
 `Options` has `Permissions`, `Metadata` and `TTL` in seconds. Errors:
 `ErrNotFound`, `ErrAlreadyExists`, `ErrInvalidKey`, `ErrPermissionDenied` and
+`ErrStorageClosed`.
+
+`NewFileBackend` returns a `*FileBackend` and `NewMemoryBackend` a
+`*MemoryBackend`, both as a `Backend`. `MemoryBackend` has one more method, which
+needs a type assertion:
+
+```go
+func (m *MemoryBackend) Take(key string) ([]byte, time.Time, error)
+```
+
+`Take` removes an entry and returns its data without copying it, with the time the
+entry expires. The zero time means it does not expire. An entry with no data stays
+in place and returns an empty slice. A missing or expired key gives
+`ErrNotFound`, an empty key `ErrInvalidKey`, and a closed backend
 `ErrStorageClosed`.
 
 A `storage.Backend` is not a `keystore.StorageBackend`: it has no `PutSecret` or

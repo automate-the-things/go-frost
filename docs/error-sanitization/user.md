@@ -67,7 +67,7 @@ Both redacting modes match text patterns:
 
 - hexadecimal values: `0x` and at least 8 digits, or at least 16 digits without a prefix
 - runs of 16 or more Base64 characters
-- byte slices printed as numbers in brackets
+- byte slices printed as numbers in brackets, with at least 16 characters between the brackets
 - values after a sensitive field name and `=` or `:`, such as `scalar=`, `key=` or `share:`
 
 Patterns have limits. A secret in another format passes through, and a long ordinary word or file path can be redacted. Do not put secrets in error text in the first place. Participant identifiers are not removed.
