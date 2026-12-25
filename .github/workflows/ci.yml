@@ -12,6 +12,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The merge queue waits for CI Gate on each queue entry's own commit
+  # (github.sha here), so every job runs on it as on a pull request.
+  merge_group:
+    types: [checks_requested]
   # Re-run by hand without an empty commit. Jobs here occasionally fail on
   # transient infrastructure rather than on the tree — the Trivy installer
   # resolves its version through the unauthenticated GitHub API, which is
@@ -83,6 +87,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GOLANGCI_LINT_VERSION: 'v2.14.0'
+      # Same version as ACTIONLINT_VERSION in the Makefile.
+      ACTIONLINT_VERSION: 'v1.7.12'
 
     steps:
     - name: Checkout code
@@ -132,6 +138,12 @@ jobs:
     - name: Test release-alpha recipe
       run: make test-release-alpha
 
+    - name: Test GO_BUILD_TAGS handling
+      run: make test-build-tags
+
+    - name: Test that lint and security fail closed
+      run: make test-gates
+
     - name: Install golangci-lint (GitHub)
       if: github.server_url == 'https://github.com'
       run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@"$GOLANGCI_LINT_VERSION"
@@ -141,6 +153,11 @@ jobs:
 
     - name: Run golangci-lint
       run: golangci-lint run --timeout=5m
+
+    - name: Run actionlint
+      run: |
+        go install github.com/rhysd/actionlint/cmd/actionlint@"$ACTIONLINT_VERSION"
+        "$(go env GOPATH)/bin/actionlint"
 
     - name: Install and run staticcheck
       run: |
