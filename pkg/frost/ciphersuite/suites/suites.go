@@ -91,7 +91,7 @@ var longNames = map[ciphersuite.CiphersuiteID]string{
 	ciphersuite.Secp256k1SHA256:    "secp256k1-sha256",
 }
 
-// fipsSelectable lists the suites handed out under FIPS enforcement: only P-256/SHA-256, whose primitives are approved; FROST itself is not.
+// fipsSelectable lists the suites handed out under FIPS enforcement: only P-256/SHA-256. This is a local policy, not an approval.
 var fipsSelectable = map[ciphersuite.CiphersuiteID]struct{}{
 	ciphersuite.P256SHA256: {},
 }
@@ -180,8 +180,8 @@ func ShortName(id ciphersuite.CiphersuiteID) string {
 
 // FIPSSelectable reports whether this library will hand out a ciphersuite
 // while FIPS enforcement is active, independent of whether it currently is.
-// Only FROST(P-256, SHA-256) is, because only its underlying primitives are
-// FIPS-approved ones.
+// Only FROST(P-256, SHA-256) is: this library treats it as the suite closest
+// to what FIPS approves.
 //
 // The name is deliberately about selection rather than approval. FROST is not
 // a FIPS-approved signature scheme and go-frost is not a validated module, so

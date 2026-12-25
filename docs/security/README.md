@@ -1,63 +1,70 @@
-# Security Documentation
+# Security
 
-> **Status: NORMATIVE** · Scope: go-frost deployments · Last verified: 2026-10-09
+> **Status: NORMATIVE** · Scope: applications that use go-frost · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
-Security guidance for go-frost deployments. The sibling documents in this folder carry their own status banners; this index is verified against `pkg/frost/security` and `pkg/secmem`.
+This page lists what an application must do to use go-frost safely, and links to the page that explains each point. go-frost is an alpha version, and no security audit of it is recorded in this repository.
 
-## Critical Security Considerations
+## What you must do
 
-### Essential Reading
+### Every signer
 
-1. [error-sanitization.md](error-sanitization.md) - Signing oracle prevention through message validation. Required reading before production deployment.
-2. [channel-security.md](channel-security.md) - TLS configuration, participant authentication, and secure channel establishment.
-3. [misbehavior-tracking.md](misbehavior-tracking.md) - Detecting malicious participants, reputation systems, banning, and recovery from failures.
-4. [side-channel-protection.md](side-channel-protection.md) - Constant-time operations, memory safety, and ciphersuite verification.
-5. [testing.md](testing.md) - Side-channel testing, security test coverage, and fuzzing procedures.
+- **Nonces.** Use each nonce for one signature, keep it private, and discard it afterwards. See [Handle nonces](../two-round-signing/user.md#handle-nonces).
+- **Message.** Decide whether to sign the message before round two. The library signs the bytes it is given. See [Validate a message before signing](../error-sanitization/user.md#validate-a-message-before-signing).
+- **Commitment list.** Before round two, check that the list holds your own identifier with the commitments you sent, and only participants you know. See [Run a signer](../two-round-signing/user.md#run-a-signer).
+- **Key share.** Keep it encrypted at rest. The keystore's file backend does not encrypt. See [Keystore](../keystore/user.md).
 
-## Security Principles
+### The coordinator
 
-This implementation follows cryptographic best practices:
+- **Senders.** Authenticate every commitment and share before you use it. The signing calls do not. See [Participant authentication](../participant-authentication/user.md).
+- **Result.** Verify the signature before you release it. See [Verify the result](../two-round-signing/user.md#verify-the-result).
+- **Bad shares.** Aggregate with verification to learn which signer sent an invalid share. See [Identifiable abort](../identifiable-abort/engineering.md).
 
-- **Constant-time operations** where applicable to prevent timing attacks
-- **Secure random number generation** using crypto/rand
-- **Nonce reuse prevention** with comprehensive tracking
-- **Input validation** at all API boundaries
-- **Typed errors** for proper error handling without information leakage
-- **Secure memory management** via memguard in the `pkg/secmem` package: mlock'd memory protected from swap, encrypted-at-rest storage via Enclave (XSalsa20-Poly1305), guard pages for sensitive byte slices, constant-time zeroing of byte slices, and automatic cleanup on process termination signals
+### Key generation
 
-## Production Deployment Checklist
+- **Trusted dealer.** The dealer sees the whole key. Send each share over a confidential, mutually authenticated channel, and keep no copy.
+- **Distributed key generation.** With `pkg/frost/keygen/dkg` no single party sees the whole key. Make sure that every participant receives the same round one packages, and send each round two package over a confidential, authenticated channel.
 
-Before deploying to production, ensure you have:
+### The process and the host
 
-- [ ] Read and implemented [error-sanitization.md](error-sanitization.md) guidance
-- [ ] Configured TLS as described in [channel-security.md](channel-security.md)
-- [ ] Implemented participant authentication
-- [ ] Set up misbehavior tracking per [misbehavior-tracking.md](misbehavior-tracking.md)
-- [ ] Reviewed and tested against [side-channel-protection.md](side-channel-protection.md)
-- [ ] Run security tests from [testing.md](testing.md)
-- [ ] Established key backup and recovery procedures
-- [ ] Set up monitoring and alerting for security events
+- **Errors.** Sanitize an error before it leaves the process. The library does not do it for you. See [Error sanitization](../error-sanitization/user.md).
+- **Memory.** `pkg/secmem` protects byte slices, not scalars. Your application calls `secmem.Init` and `secmem.Purge`. See [Secure memory](../secure-memory/engineering.md).
+- **Timing.** Not every operation is constant-time, and it differs by ciphersuite. See [Timing](../architecture/components.md#timing) and [Host hardening](../secure-memory/engineering.md#host-hardening).
 
-## Threat Model
+## Optional tools
 
-### In-Scope Threats
+The package `pkg/frost/security` supplies authenticators, message validators, an error sanitizer and a [reputation tracker](../misbehavior-tracking/user.md). Creating one does not connect it to signing: your application calls it. The one exception is a reputation tracker passed to `signing.NewCoordinatorWithSecurity`, which that coordinator consults.
 
-- **Signing Oracle Attacks**: Application must validate messages before signing
-- **Nonce Reuse**: Implementation prevents reuse through tracking
-- **Network Attacks**: Requires TLS and authentication
-- **Malicious Participants**: Tracked and identifiable abort protocol
-- **Side-Channel Attacks**: Mitigated through constant-time operations
+`security.SecurityConfig` holds settings for your application to apply.
 
-### Out-of-Scope Threats
+## Threats
 
-- **Physical Access**: Key material must be protected by the application
-- **Memory Extraction**: The memguard-based secmem package provides mlock and encrypted-at-rest protection, but physical memory access remains out of scope
-- **DDoS**: Requires application-level rate limiting
-- **Social Engineering**: Operational security is application responsibility
+| Threat | Who handles it |
+|---|---|
+| A signer is made to sign an unwanted message | Application: message validation |
+| A participant is impersonated | Application: authenticated channel |
+| A participant sends an invalid share | Library names the signer when you aggregate with verification; the application decides what follows |
+| A participant does not answer | Application: deadlines and another set of signers |
+| Remote or local timing attack | Library in part, with the limits linked above; host hardening |
+| Theft of stored shares | Application: encryption, access control, protected backups |
+| Power analysis, electromagnetic analysis, fault injection | Not addressed |
+| Flooding with requests | Application: rate limits |
 
-## Additional Resources
+FROST does not hide who signed from the coordinator.
 
-- [RFC 9591 Section 7: Security Considerations](../rfc-compliance/README.md)
-- [Architecture Overview](../architecture/README.md)
-- [Implementation Guide](../guides/implementation.md)
+## Checklist before deployment
+
+- [ ] Each participant holds only its own share
+- [ ] Shares and their backups are encrypted
+- [ ] Commitments and shares travel over an authenticated channel that rejects replays
+- [ ] Every signer validates the message and its own entry in the commitment list
+- [ ] Each nonce is used for one signature, kept private and discarded afterwards
+- [ ] The coordinator verifies the signature before releasing it
+- [ ] Errors are sanitized before they leave the process
+- [ ] Every round has a deadline
+- [ ] A lost share can be replaced or tolerated without falling below the threshold
+
+## Related
+
+- [RFC 9591 compliance](../rfc-compliance/README.md): what the RFC leaves to the application
+- [Timing tests](../secure-memory/testing.md)

@@ -82,7 +82,7 @@ build-lib-static:
 .PHONY: build-fips
 ## build-fips: Build CLI binary with FIPS 140 mode enabled (Go 1.24+)
 build-fips:
-	@echo "Building FIPS-compliant CLI binary..."
+	@echo "Building CLI binary with FIPS 140 mode..."
 	@mkdir -p $(DIST_DIR)/fips
 	GOFIPS140=latest CGO_ENABLED=0 $(GOBUILD) -ldflags="$(LDFLAGS)" -o $(DIST_DIR)/fips/$(BINARY_NAME)-fips $(BINARY_PATH)
 	@echo "Built $(DIST_DIR)/fips/$(BINARY_NAME)-fips"
@@ -90,7 +90,7 @@ build-fips:
 .PHONY: build-lib-fips
 ## build-lib-fips: Build libraries with FIPS 140 mode enabled (Go 1.24+)
 build-lib-fips:
-	@echo "Building FIPS-compliant libraries..."
+	@echo "Building libraries with FIPS 140 mode..."
 	@mkdir -p $(DIST_DIR)/fips
 	GOFIPS140=latest CGO_ENABLED=1 $(GOBUILD) -buildmode=c-shared -ldflags="$(LDFLAGS)" -o $(DIST_DIR)/fips/$(LIB_NAME)-fips.so $(LIB_PATH)
 	GOFIPS140=latest CGO_ENABLED=1 $(GOBUILD) -buildmode=c-archive -ldflags="$(LDFLAGS)" -o $(DIST_DIR)/fips/$(LIB_NAME)-fips.a $(LIB_PATH)

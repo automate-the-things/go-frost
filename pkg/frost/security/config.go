@@ -7,17 +7,15 @@ package security
 
 import "time"
 
-// SecurityConfig configures security features for FROST protocol operations.
+// SecurityConfig holds settings for the application to apply. Creating one does
+// not change how signing behaves.
 //
-// This configuration enables various security hardening features to prevent
-// common attacks and vulnerabilities in threshold signature schemes.
-//
-// Production deployments should use DefaultProductionConfig() which enables
-// all security features by default (secure by default principle).
+// DefaultProductionConfig returns the default settings for production.
 type SecurityConfig struct {
-	// IdentifiableAbortEnabled enables signature share verification before aggregation.
-	// When enabled, malicious participants can be identified if they produce invalid shares.
-	// RECOMMENDED: true (RFC 9591 Section 7.6)
+	// IdentifiableAbortEnabled records whether the application verifies signature
+	// shares before aggregation (RFC 9591 Section 5.4). The library does not read
+	// this field: call AggregateWithVerification to verify shares.
+	// RECOMMENDED: true
 	// Default: true
 	IdentifiableAbortEnabled bool
 
@@ -34,8 +32,7 @@ type SecurityConfig struct {
 	NonceTracker CommitmentTracker
 
 	// SessionTimeout is the maximum time a signing session can remain active.
-	// After this timeout, session data is automatically cleared.
-	// This prevents unbounded memory growth in long-running systems.
+	// The library does not read this field: the application clears expired sessions.
 	// Default: 1 hour
 	SessionTimeout time.Duration
 
@@ -69,7 +66,8 @@ type SecurityConfig struct {
 	MaxMessageSize int
 
 	// ParticipantAuthenticator authenticates participants' messages.
-	// This prevents impersonation attacks as required by RFC 9591 Section 7.2.
+	// RFC 9591 Section 5 assumes an authenticated channel, in order to identify
+	// misbehaving participants.
 	// If nil, no authentication is performed (not recommended for production).
 	// RECOMMENDED: Set to Ed25519Authenticator for production
 	// Default: nil (no authentication)
@@ -89,7 +87,7 @@ type SecurityConfig struct {
 }
 
 // DefaultProductionConfig returns security configuration for production deployments.
-// This enables all security features with secure defaults.
+// The application applies them; see SecurityConfig.
 //
 // Production recommendations:
 //   - Provide a persistent NonceTracker (not in-memory)

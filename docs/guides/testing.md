@@ -1,9 +1,9 @@
 # Testing Guide
 
-> **Status: REFERENCE** · Last verified: 2026-10-09
+> **Status: REFERENCE** · Last verified: 2026-12-23
 > How go-frost is tested.
 
-Testing guide for go-frost. The `make` targets named here are the ones in the repository `Makefile` (`make help` lists them). Snippets are illustrative unless they point at a file.
+Testing guide for go-frost. The `make` targets named here are the ones in the repository `Makefile` (`make help` lists them). Go snippets are illustrative fragments: they leave out the package clause and imports, and the names in them are not tests in the repository unless the text says so.
 
 ## Table of Contents
 
@@ -44,7 +44,7 @@ All features follow TDD workflow:
 
 - **Goal**: 90% code coverage per package (not enforced by CI)
 - **Edge Cases**: All error paths tested
-- **No Skip Guards**: unit tests should not hide behind `-short`. The one exception is `test/rfc`, whose side-channel timing tests call `testing.Short()` and are skipped by `make test-rfc` (see [RFC Compliance Tests](#rfc-compliance-tests)).
+- **No Skip Guards**: unit tests should not hide behind `-short`. The exceptions are timing measurements: five side-channel tests in `test/rfc` (see [RFC Compliance Tests](#rfc-compliance-tests)) and `TestTimingConstancy` in `pkg/frost/group/p256`. `make test` does not pass `-short`, so it runs the second one.
 
 ### Test Pyramid
 
@@ -54,18 +54,17 @@ Most tests are fast unit tests next to the code; a small number of end-to-end te
 
 ### Unit Tests
 
-Fast, in-memory tests for individual functions and components.
+Fast tests for individual functions and components.
 
 **Characteristics**:
-- Run in memory
 - No network I/O
-- No file system modifications
+- Tests that need files (`pkg/storage`, `pkg/frost/keystore`) write under the system temporary directory
 - No Docker required
-- `make test` gives each package a 60 second timeout (30 seconds for `internal/`)
+- `make test` gives each package a 60 second timeout
 
 **Location**: Alongside source files (`*_test.go`)
 
-**Example**:
+**Example** (illustrative; the repository's own test is `TestParticipant_RoundOne_Success`; `createTestKeyPackage` is shown under [Test Helpers](#test-helpers)):
 ```go
 func TestParticipant_RoundOne(t *testing.T) {
     // Setup
@@ -131,9 +130,9 @@ Validates implementation against RFC 9591 test vectors.
 
 **Location**: `test/testvectors/`
 
-**Purpose**: Ensure RFC compliance
+**Purpose**: Check the implementation against the vectors of RFC 9591 Appendix E
 
-**Example**:
+**Example** (an outline of the test of this name in `test/testvectors/rfc9591_test.go`; it does not compile until the steps use `tv` and `suite`):
 ```go
 func TestRFC9591_Ristretto255SHA512_FullProtocol(t *testing.T) {
     // Validates all components against RFC test vectors
@@ -153,13 +152,13 @@ func TestRFC9591_Ristretto255SHA512_FullProtocol(t *testing.T) {
 
 ### RFC Compliance Tests
 
-`test/rfc/` holds per-section RFC 9591 tests (`section3_test.go` through `appendixe_test.go`; see `test/rfc/README.md`).
+`test/rfc/` holds RFC 9591 tests by section (`section3_test.go` through `appendixe_test.go`; see `test/rfc/README.md`) and `endianness_consistency_test.go`. The numbers in three file names are not the RFC's section titles: `section7_2_authentication_test.go` tests participant authentication (RFC 7.2 is Optimizations), `section7_4_abort_test.go` tests misbehavior tracking (RFC 7.4 is Protocol Failures) and `section7_5_error_handling_test.go` tests error sanitization (RFC 7.5 is Removing the Coordinator Role). Identifiable abort is RFC 5.4 and is tested in `section5_test.go`.
 
-- `make test-rfc` runs them with `-short`, which skips the timing-based side-channel tests in `section7_1_sidechannel_test.go`
+- `make test-rfc` runs them with `-short`, which skips the five intensive timing tests in `section7_1_sidechannel_test.go`. Two shorter timing tests in that file still run
 - `make test-rfc-full` runs everything, including those timing tests
-- `make coverage-rfc` generates coverage for the suite
+- `make coverage-rfc` also runs everything. Its figure covers the `test/rfc` package itself, not the library code under `pkg/`
 
-The side-channel tests measure nanosecond timing differences and can flake on a CPU-capped shared runner, so no CI workflow runs `test/rfc` or `test/testvectors`; run them locally.
+The timing tests measure nanosecond timing differences and can flake on a CPU-capped shared runner, so no CI workflow runs `test/rfc` or `test/testvectors`; run them locally.
 
 ### Benchmark Tests
 
@@ -190,9 +189,14 @@ func BenchmarkSign_2of3(b *testing.B) {
 ### All Tests
 
 ```bash
-# Run all unit tests (./pkg/..., verbose, with the race detector)
+# Run the unit tests under ./pkg/... (verbose, with the race detector)
 make test
+
+# Run every unit test, including cmd/, as CI does
+go test -v -race -timeout 5m ./pkg/... ./cmd/...
 ```
+
+`make test` does not cover `cmd/`. It also leaves out packages whose tests are all in an external `_test` package: `pkg/frost/ciphersuite` and `pkg/frost/ciphersuite/suites`. The second command runs those too.
 
 ### Package-Specific Tests
 
@@ -238,7 +242,7 @@ go test -v ./test/testvectors/ -run TestRFC9591_Ristretto255SHA512_FullProtocol
 ### Specific Tests
 
 ```bash
-# Run specific test by name
+# Run the tests whose names contain TestParticipant_RoundOne
 go test -v ./pkg/frost/signing/ -run TestParticipant_RoundOne
 
 # Run tests matching pattern
@@ -256,6 +260,8 @@ make test
 # Manually enable race detection
 go test -race ./...
 ```
+
+`go test ./...` also runs the timing tests in `test/rfc`. Use `./pkg/... ./cmd/...` to leave them out.
 
 ## Code Coverage
 
@@ -293,7 +299,7 @@ make coverage-ciphersuite
 # Service layer
 make coverage-service
 
-# RFC compliance tests
+# RFC compliance tests (coverage of test/rfc itself)
 make coverage-rfc
 ```
 
@@ -312,7 +318,7 @@ Each package should aim for:
 ### Run Benchmarks
 
 ```bash
-# Run all benchmarks under ./pkg/... (go test -bench=. -benchmem)
+# Run all benchmarks under ./pkg/... (go test -bench=. -benchmem; the unit tests run first)
 make bench
 
 # One package
@@ -327,7 +333,7 @@ go-frost defines no performance targets and publishes no benchmark results. Timi
 
 ### Test Structure
 
-Follow the AAA pattern:
+Follow the AAA pattern (Arrange, Act, Assert):
 
 ```go
 func TestFeature_Scenario(t *testing.T) {
@@ -340,7 +346,7 @@ func TestFeature_Scenario(t *testing.T) {
     }
 
     // Act: Execute the operation
-    keyPackages, pubKey, err := service.GenerateKeys(config, []frost.Identifier{1, 2, 3})
+    keyPackages, pubKey, err := service.NewFrostService(suite).GenerateKeys(config, []frost.Identifier{1, 2, 3})
 
     // Assert: Verify expectations
     require.NoError(t, err)
@@ -351,6 +357,8 @@ func TestFeature_Scenario(t *testing.T) {
 
 ### Test Naming
 
+Illustrative names; the first and third exist in `pkg/frost/signing`:
+
 ```go
 // Pattern: Test{Component}_{Scenario}
 func TestParticipant_RoundOne_Success(t *testing.T) {}
@@ -360,7 +368,7 @@ func TestAggregator_Aggregate_InsufficientShares(t *testing.T) {}
 
 ### Error Testing
 
-Always test error paths:
+Always test error paths (illustrative):
 
 ```go
 func TestGenerateKeys_InvalidThreshold(t *testing.T) {
@@ -384,7 +392,7 @@ func TestGenerateKeys_InvalidThreshold(t *testing.T) {
 
 ### Table-Driven Tests
 
-Use table-driven tests for multiple scenarios:
+Use table-driven tests for multiple scenarios (illustrative):
 
 ```go
 func TestLagrangeCoefficient(t *testing.T) {
@@ -435,7 +443,7 @@ func (m *mockGroup) Name() string { return m.name }
 
 ### Test Helpers
 
-Create helper functions for common test setup:
+Create helper functions for common test setup (illustrative):
 
 ```go
 func createTestKeyPackage(id frost.Identifier, suite ciphersuite.Ciphersuite) frost.KeyPackage {
@@ -467,6 +475,8 @@ pkg/frost/signing/
 test/
 ├── rfc/                     # RFC 9591 section-by-section tests
 │   ├── section3_test.go ... appendixe_test.go
+│   ├── endianness_consistency_test.go
+│   ├── helper.go
 │   └── README.md
 ├── testvectors/             # RFC 9591 test vectors
 │   ├── vectors.go
@@ -481,7 +491,7 @@ test/
 
 ### Test Dependencies
 
-`github.com/stretchr/testify` is a dependency (see `go.mod`) and is used by some tests (for example `pkg/secmem` and `pkg/frost/keygen`); many packages, including `pkg/frost/signing` and `test/rfc`, use only the standard `testing` package. Either style is fine; match the package you are editing.
+`github.com/stretchr/testify` is a dependency (see `go.mod`) and is used by the tests in `pkg/secmem` and `pkg/frost/keygen`; the other packages, including `pkg/frost/signing` and `test/rfc`, use only the standard `testing` package. Either style is fine; match the package you are editing.
 
 ```go
 import (
@@ -517,15 +527,17 @@ make fmt
 
 ### CI Pipeline
 
-The workflow is `.github/workflows/ci.yml`; `make ci` runs a similar set of checks locally.
+The workflow is `.github/workflows/ci.yml`; `make ci` runs part of it locally: `tidy`, `vet`, `lint`, `staticcheck`, `security`, `test`, `build` and `build-lib`. It does not run the integration suite or the FIPS job.
 
 **Checks** (see the workflow for the exact trigger rules):
 1. Unit tests pass (`go test -race ./pkg/... ./cmd/...`)
 2. Integration suite passes (`make integration-test`)
 3. Coverage is generated and uploaded to Codecov (no threshold gate)
 4. Linters and static analysis pass (`go vet`, golangci-lint, staticcheck)
-5. Security scans pass (gosec, govulncheck, `go mod verify`, trivy)
+5. Security scans pass (gosec, govulncheck, `go mod verify`, trivy on the repository and on the container image)
 6. The CLI and the C libraries build
+7. The build and the unit tests pass in FIPS mode (`GOFIPS140=latest`, `GODEBUG=fips140=only`)
+8. The release recipe's own tests pass (`make test-release-alpha`)
 
 Benchmarks are not run or compared in CI, and neither are `test/rfc` or `test/testvectors`.
 
@@ -544,7 +556,7 @@ go test -v ./... | grep -E '(PASS|FAIL)'
 ### Debug Specific Test
 
 ```bash
-# Run single test with verbose output
+# Run the matching tests with verbose output
 go test -v ./pkg/frost/signing/ -run TestParticipant_RoundOne
 
 # Without the test cache
@@ -600,10 +612,10 @@ When tests fail:
 
 ```bash
 # Add timeout
-go test -timeout 30s ./...
+go test -timeout 30s ./pkg/...
 
-# Check for deadlocks
-go test -race -timeout 30s ./...
+# The same, with the race detector
+go test -race -timeout 30s ./pkg/...
 ```
 
 ### Flaky Tests
@@ -639,4 +651,3 @@ make test-transport
 - [Go Testing Documentation](https://pkg.go.dev/testing)
 - [Testify Framework](https://github.com/stretchr/testify)
 - [Table-Driven Tests](https://go.dev/wiki/TableDrivenTests)
-- [CLAUDE.md Testing Requirements](../../CLAUDE.md)

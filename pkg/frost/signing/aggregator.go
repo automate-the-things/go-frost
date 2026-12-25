@@ -33,7 +33,7 @@ type Aggregator interface {
 	//
 	// This method verifies each signature share before aggregation, enabling
 	// identification of malicious participants who provide invalid shares.
-	// This implements RFC 9591 Section 7.4 (Identifiable Abort).
+	// This implements RFC 9591 Section 5.4 (Identifiable Abort).
 	//
 	// Inputs:
 	// - groupPublicKey: The group's public key (needed for binding factor computation)
@@ -154,7 +154,7 @@ func (a *aggregator) Aggregate(groupPublicKey group.Element, commitmentList fros
 // AggregateWithVerification implements Aggregator.AggregateWithVerification
 //
 // Combines signature shares with identifiable abort protection by verifying
-// each share before aggregation. This implements RFC 9591 Section 7.4.
+// each share before aggregation. This implements RFC 9591 Section 5.4.
 //
 // Algorithm:
 // 1-4. Same as Aggregate (validate, compute binding factors, group commitment)

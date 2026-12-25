@@ -1,4 +1,4 @@
-// RFC 9591 Section 7.1 side-channel tests: Welch's t-test, |t| < 4.5 over 1000+ samples, on scalar multiplication, nonce generation, share verification and hashing.
+// RFC 9591 Section 7.1 side-channel tests: Welch's t-test, |t| < 5.0 over 2000 samples, on scalar multiplication, nonce generation, share verification and hashing.
 package rfc_test
 
 import (

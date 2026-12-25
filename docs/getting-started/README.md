@@ -1,85 +1,50 @@
 # Getting Started
 
-> **Status: REFERENCE** · Last verified: 2026-10-09
-> Quick start for the go-frost service layer. The contract lives in [API Reference](../api/reference.md).
+> **Status: REFERENCE** · Last verified: 2026-12-23
+> Choose an entry point and a ciphersuite. The contract lives in [API Reference](../api/reference.md).
 
-Quick start guide for using go-frost in your application.
+Install the library and run a complete program with [Installation and first signature](installation.md).
 
-## Installation
+## Choose an entry point
 
-See [installation.md](installation.md) for detailed installation instructions.
+| Your situation | Use |
+|---|---|
+| Each signer runs on its own machine | `signing.Participant` and `signing.Aggregator`: see [Two-round signing](../two-round-signing/user.md) |
+| One process holds every signer's key package, as in a test | `service.FrostService`: see [Your first FROST signature](installation.md#your-first-frost-signature) |
+| You sign from a shell | The [`frost` command](../frost-cli/cli.md) |
 
-## Quick Start Example
+One process that holds enough shares to sign has no threshold protection.
+
+## Choose a ciphersuite
+
+go-frost implements the five ciphersuites of RFC 9591. Each is a package under `pkg/frost/ciphersuite/` with a `New` function.
+
+| Ciphersuite | RFC 9591 | Package | Name for `suites.ByName` |
+|---|---|---|---|
+| FROST(Ed25519, SHA-512) | 6.1 | `ed25519_sha512` | `ed25519` |
+| FROST(ristretto255, SHA-512) | 6.2 | `ristretto255_sha512` | `ristretto255` |
+| FROST(Ed448, SHAKE256) | 6.3 | `ed448_shake256` | `ed448` |
+| FROST(P-256, SHA-256) | 6.4 | `p256_sha256` | `p256` |
+| FROST(secp256k1, SHA-256) | 6.5 | `secp256k1_sha256` | `secp256k1` |
+
+All of them implement the same `ciphersuite.Ciphersuite` interface, so the rest of your code does not change. The signers, the coordinator and every verifier must use the same one.
+
+To choose by name, for example from a configuration file:
 
 ```go
-import (
-    "github.com/jeremyhahn/go-frost/pkg/frost"
-    "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
-    "github.com/jeremyhahn/go-frost/pkg/frost/service"
-)
-
-// Create a FROST service
-suite := ristretto255_sha512.New()
-frostService := service.NewFrostService(suite)
-
-// Generate keys for 3 participants with threshold of 2
-config := frost.Configuration{
-    MinSigners: 2,
-    MaxSigners: 3,
-    Group:      suite.Group(),
-}
-participantIDs := []frost.Identifier{1, 2, 3}
-keyPackages, groupPublicKey, err := frostService.GenerateKeys(config, participantIDs)
+// Fragment. Import: pkg/frost/ciphersuite/suites.
+suite, err := suites.ByName("p256")
 if err != nil {
-    panic(err)
-}
-
-// Sign a message with 2 participants
-msg := []byte("Hello, FROST!")
-signingPackages := []frost.KeyPackage{keyPackages[0], keyPackages[1]}
-signature, err := frostService.Sign(signingPackages, msg)
-if err != nil {
-    panic(err)
-}
-
-// Verify the signature
-err = frostService.Verify(msg, signature, groupPublicKey)
-if err != nil {
-    panic(err)
+    return err
 }
 ```
 
-## Using Different Ciphersuites
+An empty name selects the default: ristretto255, or P-256 when the Go FIPS 140-3 module is active. While that module enforces approved-only operation, `ByName` returns only P-256. FROST itself is not a FIPS-approved signature scheme.
 
-All 5 RFC 9591 ciphersuites are supported. Simply import and instantiate the desired ciphersuite:
+Timing behavior differs between ciphersuites. See [Timing](../architecture/components.md#timing).
 
-```go
-// FROST(ristretto255, SHA-512) - RFC 6.2 (default, recommended)
-import "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
-suite := ristretto255_sha512.New()
+## Next
 
-// FROST(Ed25519, SHA-512) - RFC 6.1
-import "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ed25519_sha512"
-suite := ed25519_sha512.New()
-
-// FROST(P-256, SHA-256) - RFC 6.4 (NIST standard)
-import "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/p256_sha256"
-suite := p256_sha256.New()
-
-// FROST(secp256k1, SHA-256) - RFC 6.5 (Bitcoin curve)
-import "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/secp256k1_sha256"
-suite := secp256k1_sha256.New()
-
-// FROST(Ed448, SHAKE256) - RFC 6.3 (highest security, 224-bit)
-import "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ed448_shake256"
-suite := ed448_shake256.New()
-```
-
-All ciphersuites work identically - just swap the import and instantiation.
-
-## Next Steps
-
-- Read the [installation guide](installation.md) for detailed setup
-- See [examples](../examples/README.md) for more comprehensive examples
-- Review the [API reference](../api/reference.md) for complete API documentation
-- Understand [security considerations](../security/README.md) for production deployments
+- [Examples](../examples/README.md)
+- [Security](../security/README.md)
+- [All documentation](../README.md)

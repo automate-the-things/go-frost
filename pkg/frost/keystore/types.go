@@ -1,7 +1,5 @@
-// Package keystore provides secure storage for FROST key material using go-xkms.
-//
-// The keystore layer abstracts key storage operations and provides integration with
-// the go-xkms library for secure, production-ready key management.
+// Package keystore stores FROST key packages and group public keys through a
+// StorageBackend.
 package keystore
 
 import (

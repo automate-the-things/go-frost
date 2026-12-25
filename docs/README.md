@@ -1,169 +1,49 @@
 # go-frost Documentation
 
-> **Status: REFERENCE** · Last verified: 2026-10-09
-> Index of the go-frost documentation. The contract lives in [API Reference](api/reference.md).
+> **Status: REFERENCE** · Last verified: 2026-12-24
+> Index of the go-frost documentation. Each page carries its own status.
 
-Complete documentation for go-frost, a production-ready Go implementation of the FROST threshold signature scheme ([RFC 9591](https://www.rfc-editor.org/rfc/rfc9591.html)).
+go-frost is a Go library for FROST threshold signatures ([RFC 9591](https://www.rfc-editor.org/rfc/rfc9591.html)). It is an alpha version (see [VERSION](../VERSION)), and no security audit of it is recorded in this repository.
 
-## Quick Navigation
+## Start here
 
-### New Users - Start Here
+1. [Getting started](getting-started/README.md): choose a ciphersuite and an entry point.
+2. [Installation and first signature](getting-started/installation.md): a complete program, common patterns and error handling.
+3. [Two-round signing](two-round-signing/user.md): the protocol, and signers on separate machines.
+4. [Security](security/README.md): what your application must do. Read it before you protect anything of value.
 
-1. **[Getting Started](getting-started/README.md)** - Installation and first signature
-2. **[Examples](examples/README.md)** - Complete code examples
-3. **[API Reference](api/reference.md)** - API documentation
-4. **[RFC 9591](rfc9591.txt)** - RFC 9591
-5. **[FROST: Flexible Round-Optimized Schnorr Threshold Signatures](2020-852.pdf)** - FROST Whitepaper
+## Features
 
-### Implementation Guides
+| Feature | Pages |
+|---|---|
+| Ciphersuite selection: import a suite, or resolve one by name at run time | [User guide](ciphersuite-selection/user.md) |
+| Trusted dealer key generation: create, check, hand out and recover key shares | [User guide](trusted-dealer-keygen/user.md) |
+| Service API: generate keys, sign and verify in one process | [User guide](service-api/user.md) |
+| Two-round signing | [User guide](two-round-signing/user.md) · [Architecture](two-round-signing/architecture.md) · [Engineering](two-round-signing/engineering.md) |
+| Nonce preprocessing: run round one before the message is known | [User guide](nonce-preprocessing/user.md) |
+| Identifiable abort: find the signer that sent a bad share | [Engineering](identifiable-abort/engineering.md) |
+| Batch verification: check many signatures together | [User guide](batch-verification/user.md) |
+| Rerandomized signing: sign under a randomized public key | [User guide](rerandomized-signing/user.md) |
+| Pre-hashing: hash a large message in your application before signing | [User guide](pre-hashing/user.md) |
+| Keystore: save and load key packages | [User guide](keystore/user.md) |
+| Versioned serialization: turn protocol values into bytes and back | [User guide](versioned-serialization/user.md) |
+| Participant authentication: establish who sent a message | [User guide](participant-authentication/user.md) |
+| Crypto signer: hold the Ed25519 keys that authenticate messages | [User guide](crypto-signer/user.md) |
+| Misbehavior tracking: count failures and exclude participants | [User guide](misbehavior-tracking/user.md) |
+| Error sanitization and message validation | [User guide](error-sanitization/user.md) |
+| Secure memory and constant-time arithmetic | [Engineering](secure-memory/engineering.md) · [Timing tests](secure-memory/testing.md) |
+| The `frost` command | [CLI reference](frost-cli/cli.md) |
+| FIPS-mode builds of the command and the C library | [User guide](fips-builds/user.md) |
 
-6. **[Guides](guides/README.md)** - Implementation and integration guides
-   - [Integration Guide](guides/integration.md)
-   - [Implementation Best Practices](guides/implementation.md)
-   - [Testing Strategies](guides/testing.md)
-   - [Keystore Management](guides/keystore.md)
-   - [Scalability Patterns](guides/scalability.md)
-   - [Abort Protocol](guides/abort-protocol.md)
-   - [Pre-hashing Modes](guides/pre-hashing.md)
+## Across features
 
-### Security - Critical Reading
-
-7. **[Security](security/README.md)** - Security best practices and considerations
-   - **[Error Sanitization](security/error-sanitization.md)** - CRITICAL: Signing oracle prevention
-   - [Channel Security](security/channel-security.md) - TLS and authentication
-   - [Misbehavior Tracking](security/misbehavior-tracking.md) - Participant reputation
-   - [Side-Channel Protection](security/side-channel-protection.md) - Timing attack prevention
-   - [Security Testing](security/testing.md) - Security test procedures
-
-### Architecture & Design
-
-8. **[Architecture](architecture/README.md)** - System architecture and design
-   - [Components](architecture/components.md) - Detailed component architecture
-
-### RFC Compliance
-
-9. **[RFC 9591 Compliance](rfc-compliance/README.md)** - RFC compliance documentation
-
-## Documentation Structure
-
-```
-docs/
-├── README.md (this file)
-├── getting-started/          # Quick start and installation
-├── guides/                   # Implementation guides
-├── examples/                 # Code examples
-├── api/                      # API reference
-├── security/                 # Security documentation
-├── architecture/             # System design
-└── rfc-compliance/          # RFC 9591 compliance
-```
-
-## Overview
-
-**go-frost** is a production-ready Go implementation of the FROST (Flexible Round-Optimized Schnorr Threshold) signature scheme. FROST enables a threshold number of participants to cooperatively generate a signature, providing improved distribution of trust and redundancy with respect to secret keys.
-
-### Key Features
-
-- RFC 9591 test vectors in `test/rfc` and `test/testvectors`
-- Typed errors and secure memory management via memguard (`pkg/secmem`)
-- Service layer with clear abstractions
-
-### Supported Ciphersuites
-
-- FROST(ristretto255, SHA-512)
-- FROST(Ed25519, SHA-512)
-- FROST(Ed448, SHAKE256)
-- FROST(P-256, SHA-256)
-- FROST(secp256k1, SHA-256)
-
-## Quick Start
-
-```go
-import (
-    "github.com/jeremyhahn/go-frost/pkg/frost"
-    "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
-    "github.com/jeremyhahn/go-frost/pkg/frost/service"
-)
-
-// Create FROST service
-suite := ristretto255_sha512.New()
-frostService := service.NewFrostService(suite)
-
-// Generate keys (2-of-3 threshold)
-config := frost.Configuration{
-    MinSigners: 2,
-    MaxSigners: 3,
-    Group:      suite.Group(),
-}
-participantIDs := []frost.Identifier{1, 2, 3}
-keyPackages, groupPublicKey, err := frostService.GenerateKeys(config, participantIDs)
-
-// Sign with 2 participants
-msg := []byte("Hello, FROST!")
-signingPackages := []frost.KeyPackage{keyPackages[0], keyPackages[1]}
-signature, err := frostService.Sign(signingPackages, msg)
-
-// Verify signature
-err = frostService.Verify(msg, signature, groupPublicKey)
-```
-
-See [Getting Started](getting-started/README.md) for detailed instructions.
-
-## Building and Testing
-
-```bash
-# Build
-make build
-
-# Run tests
-make test
-
-# Run integration tests
-make integration-test
-
-# Coverage report
-make coverage
-
-# Benchmarks
-make bench
-
-# Linters
-make lint
-```
-
-See [Testing Guide](guides/testing.md) for detailed testing information.
-
-## Security Considerations
-
-Before deploying to production:
-
-1. [Error Sanitization](security/error-sanitization.md) - Prevents signing oracle attacks (read this first)
-2. [Channel Security](security/channel-security.md) - TLS and authentication
-3. [Misbehavior Tracking](security/misbehavior-tracking.md) - Participant reputation
-4. [Side-Channel Protection](security/side-channel-protection.md) - Timing attacks
-5. [Security Testing](security/testing.md) - Security test suite
-
-See [Security Documentation](security/README.md) for complete security guidance.
-
-## Contributing
-
-Contributions are welcome! Please ensure:
-- All tests pass
-- Code follows [Go style guidelines](https://google.github.io/styleguide/go/guide)
-- Documentation is updated
-
-## License
-
-See [LICENSE](../LICENSE) file for details.
-
-## References
-
-- [RFC 9591: The FROST Protocol](https://www.rfc-editor.org/rfc/rfc9591.html)
-- [FROST20: Original Paper](https://eprint.iacr.org/2020/852)
-- [Project Repository](https://github.com/jeremyhahn/go-frost)
-
-## Support
-
-- [GitHub Issues](https://github.com/jeremyhahn/go-frost/issues)
-- [GitHub Discussions](https://github.com/jeremyhahn/go-frost/discussions)
-- [Security Policy](security/README.md)
+| Subject | Page |
+|---|---|
+| Public Go API | [API reference](api/reference.md) |
+| Where to find each sample program | [Examples](examples/README.md) |
+| Layers and data flow | [Architecture](architecture/README.md) |
+| Packages, errors, build targets and file tree | [Components](architecture/components.md) |
+| Duties of the application, threats and a deployment checklist | [Security](security/README.md) |
+| Which code implements which part of the RFC | [RFC 9591 compliance](rfc-compliance/README.md) |
+| How to run and write tests | [Testing guide](guides/testing.md) |
+| The RFC and the FROST paper | [Reference documents](reference/README.md) |

@@ -1,121 +1,51 @@
 # FROST Architecture Overview
 
-> **Status: REFERENCE** · Last verified: 2026-10-09
+> **Status: REFERENCE** · Last verified: 2026-12-23
 > As-built layering of go-frost. Package paths are relative to the repository root.
 
-## Design Philosophy
+go-frost is a library in six layers. [Components](components.md) describes each layer, the errors, the build targets and the file tree. [Two-round signing: architecture](../two-round-signing/architecture.md) covers the protocol's trust model, cost and size limits.
 
-The go-frost implementation follows these core principles:
+## Layers
 
-- Clear separation between layers with well-defined interfaces
-- Type safety: Strongly typed interfaces, no `unsafe` in the library packages (only the `cmd/libfrost` C bindings use it)
-- Test-driven development
-- Strict adherence to RFC 9591 specification
+From the top down. A layer imports only from the layers below it and from supporting packages.
 
-## Layer Architecture
+| Layer | Package | Responsibility |
+|---|---|---|
+| 6. Service | `pkg/frost/service` | Key generation, signing and verification in one process; signing sessions in memory |
+| 5. Signing | `pkg/frost/signing` | The two rounds, aggregation, share checks, batch verification, rerandomized signing |
+| 4. Key generation | `pkg/frost/keygen` | Trusted dealer, distributed key generation (`dkg`), share refresh (`refresh`) and share repair (`repairable`) |
+| 3. Helpers | `pkg/frost/helpers` | Nonces, polynomials, binding factors, group commitment, challenge |
+| 2. Ciphersuite | `pkg/frost/ciphersuite` | A group with its hash functions; choice of a suite by name (`suites`) |
+| 1. Group | `pkg/frost/group` | Elements, scalars and their encoding |
 
-### 1. Group Layer (`pkg/frost/group/`)
+`pkg/frost` holds the shared types and errors.
 
-Defines the abstract prime-order group interface that all cryptographic operations depend on. This layer provides:
+The service layer is optional. An application whose signers run on separate machines calls the signing layer directly.
 
-- Element and Scalar abstractions
-- Group operations (addition, scalar multiplication)
-- Serialization/deserialization
-- Random scalar generation
+Supporting packages:
 
-**Key Interfaces**: `Group`, `Element`, `Scalar`
+| Package | Purpose |
+|---|---|
+| `pkg/frost/security` | [Participant authentication](../participant-authentication/user.md), [message validation and error sanitization](../error-sanitization/user.md), [misbehavior tracking](../misbehavior-tracking/user.md) |
+| `pkg/frost/keystore`, `pkg/storage` | [Storage of key packages](../keystore/user.md) |
+| `pkg/frost/serialization` | Binary encoding of protocol messages |
+| `pkg/secmem` | [Protected memory for secret bytes](../secure-memory/engineering.md) |
+| `pkg/signer` | Signers for protocol messages |
 
-### 2. Ciphersuite Layer (`pkg/frost/ciphersuite/`)
-
-Implements the ciphersuite abstraction, which combines:
-
-- A specific prime-order group implementation
-- Domain-separated hash functions (H1-H5)
-- Ciphersuite-specific parameters
-
-**Key Interfaces**: `Ciphersuite`, `Registry`
-
-**Supported Ciphersuites**:
-- Ed25519/SHA-512
-- ristretto255/SHA-512
-- Ed448/SHAKE256
-- P-256/SHA-256
-- secp256k1/SHA-256
-
-### 3. Helper Layer (`pkg/frost/helpers/`)
-
-Provides utility functions used throughout the protocol:
-
-- **Nonce Generation**: Secure nonce generation with RNG hedging
-- **Polynomial Operations**: Polynomial evaluation and interpolation
-- **Binding Factors**: Computation of participant binding factors
-- **Group Commitments**: Aggregation of participant commitments
-- **Challenge Computation**: Signature challenge calculation
-- **Encoding**: Commitment list encoding and validation
-
-### 4. Key Generation Layer (`pkg/frost/keygen/`)
-
-Implements trusted dealer key generation using Verifiable Secret Sharing (VSS):
-
-- **Dealer**: Generates and distributes secret shares
-- **VSS**: Creates and verifies polynomial commitments
-- **Share Verification**: Validates participant key shares
-
-### 5. Signing Layer (`pkg/frost/signing/`)
-
-Implements the two-round FROST signing protocol:
-
-- **Participant**: Individual signer operations (rounds 1 and 2)
-- **Aggregator**: Combines signature shares into final signature
-- **Coordinator**: Optional orchestrator for multi-party signing
-
-**Protocol Flow**:
-1. Round 1: Each participant generates nonces and commitments
-2. Round 2: Each participant generates signature share
-3. Aggregation: Coordinator combines shares into final signature
-
-### 6. Service Layer (`pkg/frost/service/`)
-
-Provides the high-level public API:
-
-- **FrostService**: Main service interface for applications
-- **SigningSession**: State management for async signing
-- **SessionManager**: Multi-session coordination
-
-This layer enforces business rules and orchestrates operations across lower layers.
-
-## Data Flow
+## Data flow of a signature
 
 ```
-Application
-    ↓
-Service Layer (frost.go)
-    ↓
-Signing/KeyGen Layer (participant.go, dealer.go)
-    ↓
-Helper Layer (polynomial.go, binding.go, etc.)
-    ↓
-Ciphersuite Layer (interface.go)
-    ↓
-Group Layer (interface.go)
+signer                          coordinator
+RoundOne   ── commitments ───▶  sort by identifier
+RoundTwo   ◀─ message, list ──
+           ── share ─────────▶  AggregateWithVerification
+                                Verify ───▶ signature
 ```
 
-## Error Handling
+The library computes these messages and does not send them. The application supplies the transport and establishes who sent each message.
 
-Errors are typed:
+## Concurrency
 
-- Base errors in `pkg/frost/errors.go` (e.g., `ErrInvalidParameters`)
-- Wrapped errors with context (`ParameterError`, `ParticipantError`, `VerificationError`)
-- Errors propagate up through layers with additional context
-
-## Testing Strategy
-
-1. **Unit Tests**: Each package has comprehensive unit tests
-2. **Integration Tests**: `make integration-test`, transport tests in `test/transport`
-3. **Benchmarks**: `make bench`
-
-## Thread Safety
-
-`SessionManager` guards its sessions with a `sync.RWMutex` (`pkg/frost/service/session_manager.go`). Participants and aggregators are for single-threaded use within one signing session.
-
-DKG (`pkg/frost/keygen/dkg`), key refresh (`pkg/frost/keygen/refresh`), repairable threshold (`pkg/frost/keygen/repairable`) and identifiable abort (`Aggregator.AggregateWithVerification`) are implemented.
+- `SessionManager` and its sessions are guarded by a `sync.RWMutex`.
+- For the signing types, see [Two-round signing: engineering](../two-round-signing/engineering.md).
+- `security.Ed25519Authenticator` and `security.SetGlobalSanitizer` take no lock. Set them up before other goroutines run.
