@@ -1,15 +1,25 @@
 # Makefile for go-frost
 # FROST threshold signature scheme implementation
 
+# GO_BUILD_TAGS: extra build tags, space separated. TARGET_TAGS: a target's own tags (target-specific).
+# Go honors only the last -tags flag, so both sets are joined into one comma-separated list.
+GO_BUILD_TAGS ?=
+TARGET_TAGS =
+comma := ,
+empty :=
+space := $(empty) $(empty)
+TAG_LIST = $(subst $(space),$(comma),$(strip $(TARGET_TAGS) $(filter-out $(TARGET_TAGS),$(GO_BUILD_TAGS))))
+TAGS_FLAG = $(if $(TAG_LIST),$(space)-tags=$(TAG_LIST))
+
 # Go parameters
 GOCMD=go
-GOBUILD=$(GOCMD) build
+GOBUILD=$(GOCMD) build$(TAGS_FLAG)
 GOCLEAN=$(GOCMD) clean
-GOTEST=$(GOCMD) test
+GOTEST=$(GOCMD) test$(TAGS_FLAG)
 GOGET=$(GOCMD) get
 GOMOD=$(GOCMD) mod
 GOFMT=$(GOCMD) fmt
-GOVET=$(GOCMD) vet
+GOVET=$(GOCMD) vet$(TAGS_FLAG)
 
 # Binary names
 BINARY_NAME=frost
@@ -110,7 +120,7 @@ build-all: build build-lib build-fips build-lib-fips
 ## test: Run all unit tests
 test:
 	@echo "Running unit tests..."
-	@$(GOCMD) list -f '{{if .TestGoFiles}}{{.ImportPath}}{{end}}' ./pkg/... | \
+	@$(GOCMD) list$(TAGS_FLAG) -f '{{if .TestGoFiles}}{{.ImportPath}}{{end}}' ./pkg/... | \
 		xargs -r $(GOTEST) -v -race -timeout 60s
 	@if [ -n "$$(find internal -name '*.go' 2>/dev/null)" ]; then \
 		$(GOTEST) -v -race -timeout 30s $(INTERNAL_DIR); \
@@ -121,9 +131,10 @@ test:
 .PHONY: integration-test
 ## integration-test: Run the build-tagged integration suite (devops.md §4)
 # Runs ./test/transport/ directly; nodes bind port 0, so concurrent runs cannot collide.
+integration-test: TARGET_TAGS = integration
 integration-test:
 	@echo "Running integration tests..."
-	@$(GOTEST) -tags=integration -race -timeout 300s ./test/transport/
+	@$(GOTEST) -race -timeout 300s ./test/transport/
 
 .PHONY: test-transport
 ## test-transport: Run distributed network transport tests in Docker
@@ -211,33 +222,38 @@ bench:
 	@echo "Running benchmarks..."
 	$(GOTEST) -bench=. -benchmem $(PKG_DIR)
 
+# Same version as the CI Lint job.
+ACTIONLINT_VERSION := v1.7.12
+
 .PHONY: lint
-## lint: Run linters
+## lint: Run golangci-lint, and actionlint over .github/workflows
 lint:
 	@echo "Running linters..."
 	@go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
-	$$(go env GOPATH)/bin/golangci-lint run --timeout=5m ./...
+	$$(go env GOPATH)/bin/golangci-lint run$(if $(TAG_LIST),$(space)--build-tags=$(TAG_LIST)) --timeout=5m ./...
+	@go install github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
+	$$(go env GOPATH)/bin/actionlint
 
 .PHONY: gosec
 ## gosec: Run security scanner
 gosec:
 	@echo "Running gosec security scanner..."
 	@go install github.com/securego/gosec/v2/cmd/gosec@latest
-	$$(go env GOPATH)/bin/gosec -quiet -exclude=G101,G104,G115,G304,G306,G404 ./...
+	$$(go env GOPATH)/bin/gosec$(TAGS_FLAG) -quiet -exclude=G101,G104,G115,G304,G306,G404 ./...
 
 .PHONY: govulncheck
 ## govulncheck: Check for known vulnerabilities
 govulncheck:
 	@echo "Running govulncheck..."
 	@go install golang.org/x/vuln/cmd/govulncheck@latest
-	$$(go env GOPATH)/bin/govulncheck ./...
+	$$(go env GOPATH)/bin/govulncheck$(TAGS_FLAG) ./...
 
 .PHONY: staticcheck
 ## staticcheck: Run staticcheck linter
 staticcheck:
 	@echo "Running staticcheck..."
 	@go install honnef.co/go/tools/cmd/staticcheck@latest
-	$$(go env GOPATH)/bin/staticcheck ./...
+	$$(go env GOPATH)/bin/staticcheck$(TAGS_FLAG) ./...
 
 .PHONY: modverify
 ## modverify: Verify module integrity against go.sum
@@ -250,16 +266,16 @@ modverify:
 # test/ ships to no consumer, so it is out of scope for the gate.
 trivy:
 	@command -v trivy >/dev/null 2>&1 || { \
-		echo "trivy not installed - skipping filesystem scan (see https://trivy.dev/latest/getting-started/installation/)"; \
-		exit 0; \
+		echo "trivy not installed - filesystem scan cannot run (see https://trivy.dev/latest/getting-started/installation/)" >&2; \
+		exit 1; \
 	}; \
 	trivy fs --scanners vuln,secret --severity CRITICAL,HIGH --exit-code 1 --skip-dirs test .
 
 .PHONY: trivy-image
 ## trivy-image: Build the container image and scan it, gated on CRITICAL/HIGH
 trivy-image:
-	@command -v docker >/dev/null 2>&1 || { echo "docker not installed - skipping image scan"; exit 0; }; \
-	command -v trivy >/dev/null 2>&1 || { echo "trivy not installed - skipping image scan"; exit 0; }; \
+	@command -v docker >/dev/null 2>&1 || { echo "docker not installed - image scan cannot run" >&2; exit 1; }; \
+	command -v trivy >/dev/null 2>&1 || { echo "trivy not installed - image scan cannot run" >&2; exit 1; }; \
 	docker build -t $(DOCKER_IMAGE):$(DOCKER_TAG) . && \
 	trivy image --scanners vuln,secret --severity CRITICAL,HIGH --exit-code 1 $(DOCKER_IMAGE):$(DOCKER_TAG)
 
@@ -385,6 +401,16 @@ check-changelog-fragments:
 ## test-release-alpha: Regression-test make release-alpha and changelog-assemble against a temporary remote
 test-release-alpha:
 	bash make/release-alpha_test.sh
+
+.PHONY: test-build-tags
+## test-build-tags: Check with make -n that GO_BUILD_TAGS reaches the build, test, lint and scan commands
+test-build-tags:
+	bash make/build-tags_test.sh
+
+.PHONY: test-gates
+## test-gates: Check with stub tools that lint and security fail when a tool is missing or fails
+test-gates:
+	bash make/gates_test.sh
 
 .PHONY: deps-latest
 
