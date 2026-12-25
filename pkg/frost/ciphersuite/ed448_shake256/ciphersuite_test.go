@@ -2,6 +2,7 @@ package ed448_shake256
 
 import (
 	"bytes"
+	"encoding/hex"
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
@@ -312,6 +313,55 @@ func TestHashToCurve(t *testing.T) {
 
 	if point.Equal(point3) {
 		t.Error("HashToCurve should produce different outputs for different inputs")
+	}
+}
+
+// TestHashToCurveKnownAnswers pins the mapping so a dependency update cannot
+// change it. The expected values were computed independently of this package and
+// of circl, from SHAKE256 and the decoding steps of RFC 8032 Section 5.2.3.
+func TestHashToCurveKnownAnswers(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "empty input",
+			input: "",
+			want: "eb65a614c6de049e018d58f6ce67faf5a69439cb35e7709ac2833c18" +
+				"c61c430f5c3a3240d7285a04b0143bbd5240e9fb84a0233807c56f9380",
+		},
+		{
+			name:  "short input",
+			input: "abc",
+			want: "a804e56ae9a3ea551e5cc012f5416edbf527ddd5751bcbf6f16ee15b" +
+				"b64f4ef4cd13bf3361db59064a37edb51b79cf383b4f2c7e0704511980",
+		},
+		{
+			name:  "sentence input",
+			input: "test data for hash to curve",
+			want: "0aea8af5a3da029d1fdba1c48389630106ce6f4228d1db33581ae8ab" +
+				"46232540c76dcb3d2a5e7809e03e85dec3c1eeb4080a93fe8ebb872f80",
+		},
+		{
+			name:  "first candidate decodes",
+			input: "different data",
+			want: "968294ed98d51821706e6d7489347a153d13ef58a0c6b13e536b3c41" +
+				"bb350cc8e0ac439c927f8dbdca2f0ba45aca7dade4ae2525671f848780",
+		},
+	}
+
+	suite := New()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			point, err := suite.HashToCurve([]byte(tt.input))
+			if err != nil {
+				t.Fatalf("HashToCurve failed: %v", err)
+			}
+			if got := hex.EncodeToString(point.Bytes()); got != tt.want {
+				t.Errorf("HashToCurve = %s, want %s", got, tt.want)
+			}
+		})
 	}
 }
 
