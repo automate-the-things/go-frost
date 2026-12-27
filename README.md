@@ -361,7 +361,7 @@ make bench
 make lint
 ```
 
-- **Unit tests**: `make test` runs the tests under `pkg/`, except two packages whose tests are all external; see the [Testing Guide](docs/guides/testing.md).
+- **Unit tests**: `make test` runs every unit test under `pkg/` and `cmd/`, with the race detector and a timeout of five minutes per package.
 - **RFC tests**: `make test-rfc` runs the tests under `test/rfc/`. `make test-rfc-full` adds the long timing tests.
 - **RFC test vectors**: `go test ./test/testvectors/` compares all 5 ciphersuites with the RFC 9591 vectors.
 - **Integration tests**: `make integration-test` signs over HTTP between nodes on this host. `make test-transport` runs them in Docker.
