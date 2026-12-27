@@ -27,14 +27,21 @@ const pinnedMinSigners = uint32(3)
 // pinnedIDs covers identifiers that fill one, two and four bytes.
 var pinnedIDs = []frost.Identifier{1, 2, 0x0203, 0x01020304}
 
+var errRandomSource = errors.New("random source failed")
+
 // recordingReader is a fixed random source that records the size of each read.
+// Read number failAt, counted from 1, returns errRandomSource; with failAt 0 no read fails.
 type recordingReader struct {
-	src   io.Reader
-	reads []int
+	src    io.Reader
+	reads  []int
+	failAt int
 }
 
 func (r *recordingReader) Read(p []byte) (int, error) {
 	r.reads = append(r.reads, len(p))
+	if len(r.reads) == r.failAt {
+		return 0, errRandomSource
+	}
 	return r.src.Read(p)
 }
 
@@ -71,6 +78,25 @@ func othersRound1(packages map[frost.Identifier]*Round1Package, self frost.Ident
 		}
 	}
 	return others
+}
+
+// checkRound2Secret compares the public fields of a round-two secret package with the participant's inputs and the bytes of its round-one commitment.
+func checkRound2Secret(t *testing.T, id frost.Identifier, secret *Round2SecretPackage, commitment []string) {
+	t.Helper()
+	if secret.Identifier != id {
+		t.Errorf("round 2 secret package identifier = %d, want %d", secret.Identifier, id)
+	}
+	if secret.MinSigners != pinnedMinSigners || secret.MaxSigners != uint32(len(pinnedIDs)) {
+		t.Errorf("round 2 secret package %d signers = %d of %d, want %d of %d", id, secret.MinSigners, secret.MaxSigners, pinnedMinSigners, len(pinnedIDs))
+	}
+	if len(secret.Commitment) != len(commitment) {
+		t.Fatalf("round 2 secret package %d has %d commitment elements, want %d", id, len(secret.Commitment), len(commitment))
+	}
+	for k, c := range secret.Commitment {
+		if string(c.Bytes()) != commitment[k] {
+			t.Errorf("round 2 secret package %d commitment element %d differs from round 1", id, k)
+		}
+	}
 }
 
 // checkKeyPackage compares the public fields of a key package with the participant's inputs and the public key package.
@@ -152,10 +178,15 @@ func TestDKG_PinnedOutputs(t *testing.T) {
 			round1 := sha256.New()
 			secrets := make(map[frost.Identifier]*Round1SecretPackage)
 			packages := make(map[frost.Identifier]*Round1Package)
+			commitments := make(map[frost.Identifier][]string)
 			for _, id := range pinnedIDs {
 				secret, pkg, err := Part1(id, maxSigners, pinnedMinSigners, tc.suite)
 				if err != nil {
 					t.Fatalf("Part1(%d) error = %v", id, err)
+				}
+				if secret.Identifier != id || secret.MinSigners != pinnedMinSigners || secret.MaxSigners != maxSigners {
+					t.Errorf("round 1 secret package is for %d with %d of %d signers, want %d with %d of %d",
+						secret.Identifier, secret.MinSigners, secret.MaxSigners, id, pinnedMinSigners, maxSigners)
 				}
 				for _, c := range secret.Coefficients {
 					addScalar(round1, "coefficient", id, c)
@@ -165,6 +196,7 @@ func TestDKG_PinnedOutputs(t *testing.T) {
 				}
 				for _, c := range pkg.Commitment {
 					addElement(round1, "commitment", id, c)
+					commitments[id] = append(commitments[id], string(c.Bytes()))
 				}
 				addElement(round1, "R", id, pkg.ProofOfKnowledge.R)
 				addScalar(round1, "z", id, pkg.ProofOfKnowledge.Z)
@@ -193,6 +225,7 @@ func TestDKG_PinnedOutputs(t *testing.T) {
 				if len(shares) != len(pinnedIDs)-1 {
 					t.Errorf("Part2(%d) returned %d shares, want %d", id, len(shares), len(pinnedIDs)-1)
 				}
+				checkRound2Secret(t, id, secret, commitments[id])
 				addScalar(round2, "own share", id, secret.SecretShare)
 				for _, peer := range pinnedIDs {
 					if peer == id {
@@ -229,22 +262,6 @@ func TestDKG_PinnedOutputs(t *testing.T) {
 	}
 }
 
-var errRandomSource = errors.New("random source failed")
-
-// failingGroup returns errRandomSource from RandomScalar call number failAt, counted from 1.
-type failingGroup struct {
-	group.Group
-	failAt, calls int
-}
-
-func (g *failingGroup) RandomScalar() (group.Scalar, error) {
-	g.calls++
-	if g.calls == g.failAt {
-		return nil, errRandomSource
-	}
-	return g.Group.RandomScalar()
-}
-
 type failingSuite struct {
 	ciphersuite.Ciphersuite
 	grp group.Group
@@ -252,25 +269,34 @@ type failingSuite struct {
 
 func (s *failingSuite) Group() group.Group { return s.grp }
 
-// TestPart1_PinnedRandomErrors pins the error for a failure of each random scalar Part1 asks for.
+// TestPart1_PinnedRandomErrors pins the errors for a failure of each read Part1 makes from the random source.
 func TestPart1_PinnedRandomErrors(t *testing.T) {
-	coefficient := frost.ParameterError{Parameter: "coefficients", Reason: "failed to generate random coefficient", Err: errRandomSource}
-	nonce := frost.ParameterError{Parameter: "nonce", Reason: "failed to generate random nonce", Err: errRandomSource}
+	coefficient := frost.ParameterError{Parameter: "coefficients", Reason: "failed to generate random coefficient"}
+	nonce := frost.ParameterError{Parameter: "nonce", Reason: "failed to generate random nonce"}
 
 	for i, want := range []frost.ParameterError{coefficient, coefficient, coefficient, nonce} {
-		t.Run(fmt.Sprintf("call_%d", i+1), func(t *testing.T) {
-			base := p256_sha256.New()
-			grp := &failingGroup{Group: base.Group(), failAt: i + 1}
-			secret, pkg, err := Part1(1, 4, pinnedMinSigners, &failingSuite{Ciphersuite: base, grp: grp})
+		t.Run(fmt.Sprintf("read_%d", i+1), func(t *testing.T) {
+			random := useFixedRandom(t)
+			random.failAt = i + 1
+			secret, pkg, err := Part1(1, 4, pinnedMinSigners, p256_sha256.New())
 			if secret != nil || pkg != nil {
 				t.Error("Part1 returned a package with an error")
 			}
-			var got *frost.ParameterError
-			if !errors.As(err, &got) || *got != want {
-				t.Errorf("Part1 error = %#v, want %#v", err, want)
+			if len(random.reads) != i+1 {
+				t.Errorf("random source reads = %d, want %d", len(random.reads), i+1)
 			}
-			if grp.calls != i+1 {
-				t.Errorf("RandomScalar calls = %d, want %d", grp.calls, i+1)
+			if !errors.Is(err, errRandomSource) {
+				t.Errorf("Part1 error = %v, want one that wraps %v", err, errRandomSource)
+			}
+			var outer, inner *frost.ParameterError
+			if !errors.As(err, &outer) {
+				t.Fatalf("Part1 error = %#v, want a ParameterError", err)
+			}
+			if outer.Parameter != want.Parameter || outer.Reason != want.Reason {
+				t.Errorf("Part1 error is for %q: %q, want %q: %q", outer.Parameter, outer.Reason, want.Parameter, want.Reason)
+			}
+			if !errors.As(outer.Err, &inner) || inner.Parameter != "random" {
+				t.Errorf("Part1 inner error = %#v, want a ParameterError for %q", outer.Err, "random")
 			}
 		})
 	}
