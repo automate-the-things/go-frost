@@ -49,8 +49,9 @@ func NewNetworkCoordinator(
 		groupPublicKey: groupPublicKey,
 		minSigners:     minSigners,
 		client: &http.Client{
-			// A transport of its own, so that closing its idle connections affects no other client.
-			Transport: &http.Transport{},
+			// A transport of its own, so that closing its idle connections affects no other client. As a clone it
+			// keeps the limits of the default transport, such as the idle timeout.
+			Transport: http.DefaultTransport.(*http.Transport).Clone(),
 			Timeout:   30 * time.Second,
 		},
 	}
