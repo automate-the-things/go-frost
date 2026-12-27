@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks that make lint and make security fail when a tool is missing or reports a problem.
 # Every tool is a stub: nothing is installed, linted, built or scanned.
-# The stubs stay in a new directory under TMPDIR.
+# The stubs stay in a new directory under TMPDIR, which is removed when the script exits.
 # Run: bash make/gates_test.sh (or make test-gates)
 set -euo pipefail
 
@@ -9,12 +9,39 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$here/.." && pwd)"
 make_bin="$(command -v make)"
 work="$(mktemp -d)"
+# The trap has its own variable: unlisted_cases has a local work, which an exit inside it would remove instead.
+readonly work_root="$work"
+trap 'rm -rf -- "${work_root:?}"' EXIT
+
+# exit-with <status>: only fills the work directory and exits, for the check below that nothing stays under TMPDIR.
+if [ "${1:-}" = exit-with ]; then
+  mkdir -p "$work/1/bin"
+  : >"${work:?}/1/log"
+  exit "$2"
+fi
 
 failures=0
 cases=0
 
 # A parent make passes its command-line variables down through MAKEFLAGS. The caller's GOBIN must not reach the stubs.
 unset GO_BUILD_TAGS MAKEFLAGS MFLAGS GOBIN
+
+# removes_work_directory <exit status>: a run that exits with the status leaves nothing under TMPDIR.
+removes_work_directory() {
+  local want="$1" tmp="$work/tmp $1" got=0 left
+  mkdir "$tmp"
+  TMPDIR="$tmp" bash "$here/gates_test.sh" exit-with "$want" || got=$?
+  left="$(ls -A "$tmp")"
+  if [ "$got" = "$want" ] && [ -z "$left" ]; then
+    echo "ok: a run that exits with $want removes its work directory"
+  else
+    echo "FAIL: a run that exits with $want: got status $got, left under TMPDIR: '$left'" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+removes_work_directory 0
+removes_work_directory 1
 
 # stub <directory> <tool> <log> <exit status>: the stub logs its arguments, then exits.
 stub() {
@@ -168,6 +195,42 @@ for name in plain 'a $USER "b'; do
   done
 done
 
+# refuses_empty_gopath <target> <host os> <gopath>: GOBIN is empty and go env GOPATH succeeds, but its first entry is empty.
+# The target must fail and say why before it installs anything, because the entry's bin directory would be /bin.
+refuses_empty_gopath() {
+  local target="$1" host_os="$2" gopath="$3" dir log out got=pass
+  cases=$((cases + 1))
+  dir="$work/$cases"
+  log="$dir/log"
+  mkdir -p "$dir/path"
+  : >"${log:?}"
+  cat >"${dir:?}/path/go" <<'EOF'
+#!/bin/sh
+case "$1 $2" in
+  'env GOBIN') echo ;;
+  'env GOPATH') printf '%s\n' "$GOPATH" ;;
+  'env GOHOSTOS') printf '%s\n' "$STUB_HOST_OS" ;;
+  'install '*) printf 'install to %s\n' "$GOBIN" >>"${STUB_LOG:?}" ;;
+esac
+EOF
+  chmod +x "$dir/path/go"
+  out="$(GOPATH="$gopath" STUB_HOST_OS="$host_os" STUB_LOG="$log" PATH="$dir/path" \
+    "$make_bin" --no-print-directory -C "$repo_root" "$target" 2>&1)" || got=fail
+  if [ "$got" = fail ] && [ ! -s "$log" ] && [[ "$out" == *'first GOPATH entry'* ]]; then
+    echo "ok: $target refuses an empty first GOPATH entry ($host_os, '$gopath')"
+  else
+    echo "FAIL: $target with an empty first GOPATH entry ($host_os, '$gopath'): got $got, ran: '$(cat "$log")'"$'\n'"$out" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+for target in lint gosec govulncheck staticcheck; do
+  refuses_empty_gopath "$target" linux ''
+  refuses_empty_gopath "$target" linux ':/second'
+  refuses_empty_gopath "$target" windows ''
+  refuses_empty_gopath "$target" windows ';D:\go'
+done
+
 # A dry run must not run go.
 mkdir -p "$work/dry"
 stub "$work/dry" go "$work/dry/log" 0
@@ -226,12 +289,19 @@ pinned govulncheck golang.org/x/vuln/cmd/govulncheck "$(ci_version GOVULNCHECK_V
 # ci.yml installs staticcheck @latest, so it names no version to read.
 pinned staticcheck honnef.co/go/tools/cmd/staticcheck v0.8.2
 
-# The one install that names no tool: deps-latest raises the requirements in go.mod.
-# shellcheck disable=SC2016 # Literal recipe text.
-pins+=('$m@$V')
+# drop_requirement_update: copies makefile text from stdin without the operand of go get "$m@$V" in the recipe of
+# deps-latest, which raises the requirements in go.mod and installs no tool. The same operand anywhere else, or given to
+# another go command, stays.
+drop_requirement_update() {
+  awk '
+    /^[^\t]/ { recipe = /^deps-latest:/ }
+    recipe { gsub(/go get "\$m@\$V"/, "go get ") }
+    { print }
+  '
+}
 
 # unlisted_installs <directory> <makefile>: runs make in the directory and prints each <module>@<version> that go install,
-# get or run is given and that is not in pins. It looks in two places:
+# get or run is given and that is not in pins, except the requirement update of deps-latest. It looks in two places:
 # - the text of the makefile and of every makefile it includes, expanded by make, which also covers a branch or a
 #   definition that no target reaches;
 # - the commands make prints for each target on its own, because a target's variables also apply to its prerequisites.
@@ -261,8 +331,10 @@ unlisted_installs() (
   while IFS= read -r name; do
     # -B: a target that is up to date prints its commands too.
     commands="$("$make_bin" -nB --no-print-directory -f "$2" "$name" </dev/null)" || exit 1
-    text+=$'\n'"$(join_lines <<<"$commands")"
+    # Written as a rule, so that drop_requirement_update knows the target.
+    text+=$'\n'"$name:"$'\n'"$(join_lines <<<"$commands" | sed $'s/^/\t/')"
   done <<<"$names"
+  text="$(drop_requirement_update <<<"$text")" || exit 1
   { grep -oE '\bgo +(install|get|run) [^;&|]*' <<<"$text" || true; } | tr -d "\"'" |
     { grep -oE '[^[:space:]]+@[^[:space:]]*' || true; } | { grep -vxF -f <(printf '%s\n' "${pins[@]}") || true; } |
     LC_ALL=C sort -u
@@ -312,7 +384,7 @@ expect_unlisted 'every install of the Makefile is pinned' "$repo_root" Makefile 
 # makefile with a pinned lint target, which has fewer targets to run.
 # shellcheck disable=SC2016 # Makefile text.
 unlisted_cases() {
-  local TMPDIR="$1" dir golangci_lint=github.com/golangci/golangci-lint/v2/cmd/golangci-lint
+  local TMPDIR="$1" dir command golangci_lint=github.com/golangci/golangci-lint/v2/cmd/golangci-lint
   export TMPDIR
   mkdir -p "$TMPDIR"
   local work
@@ -328,6 +400,23 @@ unlisted_cases() {
   printf '\nX_VERSION := latest\nadded:\n\t@go install \\\n\t  example.com/x@$(X_VERSION)\n\t$(GOCMD) run example.com/y@$(X_VERSION) .\n' \
     >>"${dir:?}/added.mk"
   expect_unlisted "an added tool at latest is named (${1##*/})" "$dir" added.mk $'example.com/x@latest\nexample.com/y@latest'
+
+  cp "$dir/small.mk" "$dir/shell.mk"
+  printf '\ndeps-latest:\n\t@go get "$$m@$$V"\n' >>"${dir:?}/shell.mk"
+  expect_unlisted "the requirement update of deps-latest passes (${1##*/})" "$dir" shell.mk ''
+  for command in install run get; do
+    cp "$dir/shell.mk" "$dir/separate.mk"
+    printf '\nseparate:\n\t@m=example.com/x; V=latest; go %s "$$m@$$V"\n' "$command" >>"${dir:?}/separate.mk"
+    expect_unlisted "go $command of the deps-latest operand in another target is named (${1##*/})" "$dir" separate.mk '$m@$V'
+  done
+  for command in install run; do
+    cp "$dir/shell.mk" "$dir/same.mk"
+    printf '\t@go %s "$$m@$$V"\n' "$command" >>"${dir:?}/same.mk"
+    expect_unlisted "go $command of the operand in deps-latest is named (${1##*/})" "$dir" same.mk '$m@$V'
+  done
+  cp "$dir/small.mk" "$dir/second.mk"
+  printf '\ndeps-latest:\n\t@go get "$$m@$$V" example.com/x@latest\n' >>"${dir:?}/second.mk"
+  expect_unlisted "a second operand in deps-latest is named (${1##*/})" "$dir" second.mk 'example.com/x@latest'
 
   cp "$dir/small.mk" "$dir/including.mk"
   printf '\ninclude included.mk\n' >>"${dir:?}/including.mk"
