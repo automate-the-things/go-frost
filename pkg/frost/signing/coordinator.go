@@ -221,7 +221,6 @@ func (c *coordinator) RequestCommitments(participantIDs []frost.Identifier, _ []
 //  2. For each participant in commitment list:
 //     a. Look up participant
 //     b. Request signature share with commitment list and message
-//     c. Optionally verify signature share (identifiable abort)
 //  3. Collect all signature shares
 //  4. Return signature shares
 func (c *coordinator) RequestSignatureShares(commitmentList frost.CommitmentList, msg []byte) ([]frost.SignatureShare, error) {
