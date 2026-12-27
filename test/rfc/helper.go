@@ -2,11 +2,15 @@ package rfc
 
 import (
 	"encoding/binary"
+	"errors"
 	"slices"
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group"
+	"github.com/jeremyhahn/go-frost/pkg/frost/keygen"
+	"github.com/jeremyhahn/go-frost/pkg/frost/signing"
 )
 
 // scalarFromUint64 creates a Scalar from a uint64 value.
@@ -86,4 +90,97 @@ func encodeCommitments(t testing.TB, grp group.Group, commitments frost.Commitme
 			serializeElement(t, grp, c.BindingNonceCommitment))
 	}
 	return encoded
+}
+
+// signingGroup is a trusted dealer key with a participant for each share.
+type signingGroup struct {
+	suite        ciphersuite.Ciphersuite
+	keyPackages  map[frost.Identifier]frost.KeyPackage
+	participants map[frost.Identifier]signing.Participant
+	aggregator   signing.Aggregator
+	publicKey    group.Element
+}
+
+// newSigningGroup deals a random key to the identifiers 1 to maxSigners.
+func newSigningGroup(t testing.TB, suite ciphersuite.Ciphersuite, minSigners, maxSigners uint32) *signingGroup {
+	t.Helper()
+	keyPackages, publicKey, err := keygen.NewDealer(suite).GenerateShares(
+		nil, minSigners, maxSigners, participantIDsSequential(int(maxSigners)))
+	if err != nil {
+		t.Fatalf("GenerateShares failed: %v", err)
+	}
+	g := &signingGroup{
+		suite:        suite,
+		keyPackages:  make(map[frost.Identifier]frost.KeyPackage),
+		participants: make(map[frost.Identifier]signing.Participant),
+		aggregator:   signing.NewAggregator(suite, minSigners),
+		publicKey:    publicKey,
+	}
+	for _, pkg := range keyPackages {
+		g.keyPackages[pkg.Identifier] = pkg
+		g.participants[pkg.Identifier] = signing.NewParticipant(pkg, suite)
+	}
+	return g
+}
+
+// roundOne runs RoundOne for each identifier. The commitments are in the order of ids.
+func (g *signingGroup) roundOne(t testing.TB, ids ...frost.Identifier) (map[frost.Identifier]frost.SigningNonces, frost.CommitmentList) {
+	t.Helper()
+	nonces := make(map[frost.Identifier]frost.SigningNonces, len(ids))
+	commitments := make(frost.CommitmentList, len(ids))
+	for i, id := range ids {
+		var err error
+		nonces[id], commitments[i], err = g.participants[id].RoundOne()
+		if err != nil {
+			t.Fatalf("RoundOne failed for participant %d: %v", id, err)
+		}
+	}
+	return nonces, commitments
+}
+
+// roundTwo runs RoundTwo for each participant in the commitment list.
+func (g *signingGroup) roundTwo(t testing.TB, nonces map[frost.Identifier]frost.SigningNonces, msg []byte, commitments frost.CommitmentList) []frost.SignatureShare {
+	t.Helper()
+	shares := make([]frost.SignatureShare, len(commitments))
+	for i, c := range commitments {
+		var err error
+		shares[i], err = g.participants[c.Identifier].RoundTwo(nonces[c.Identifier], msg, commitments)
+		if err != nil {
+			t.Fatalf("RoundTwo failed for participant %d: %v", c.Identifier, err)
+		}
+	}
+	return shares
+}
+
+// aggregate returns the signature of the shares and stops the test if Aggregate fails.
+func (g *signingGroup) aggregate(t testing.TB, msg []byte, commitments frost.CommitmentList, shares []frost.SignatureShare) frost.Signature {
+	t.Helper()
+	signature, err := g.aggregator.Aggregate(g.publicKey, commitments, msg, shares)
+	if err != nil {
+		t.Fatalf("Aggregate failed: %v", err)
+	}
+	return signature
+}
+
+// sign runs both rounds and the aggregation with the given participants.
+func (g *signingGroup) sign(t testing.TB, msg []byte, ids ...frost.Identifier) frost.Signature {
+	t.Helper()
+	nonces, commitments := g.roundOne(t, ids...)
+	return g.aggregate(t, msg, commitments, g.roundTwo(t, nonces, msg, commitments))
+}
+
+// requireVerifies stops the test if the signature does not verify under the group public key.
+func (g *signingGroup) requireVerifies(t testing.TB, msg []byte, signature frost.Signature) {
+	t.Helper()
+	if err := g.aggregator.Verify(msg, signature, g.publicKey); err != nil {
+		t.Fatalf("Signature verification failed: %v", err)
+	}
+}
+
+// requireRejected stops the test if the signature verifies under the group public key.
+func (g *signingGroup) requireRejected(t testing.TB, msg []byte, signature frost.Signature) {
+	t.Helper()
+	if err := g.aggregator.Verify(msg, signature, g.publicKey); !errors.Is(err, frost.ErrInvalidSignature) {
+		t.Fatalf("Verify returned %v, want ErrInvalidSignature", err)
+	}
 }
