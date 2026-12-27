@@ -2,1497 +2,606 @@ package rfc
 
 import (
 	"bytes"
-	"sort"
+	"crypto/rand"
+	"errors"
+	"slices"
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
-	"github.com/jeremyhahn/go-frost/pkg/frost/keygen"
+	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 	"github.com/jeremyhahn/go-frost/pkg/frost/signing"
 )
 
-// TestSection5_1_RoundOneCommitment tests RFC 9591 Section 5.1
-// Round One - Commitment generation requirements
-func TestSection5_1_RoundOneCommitment(t *testing.T) {
-	// RFC 9591 Section 5.1: "Round one involves each participant generating nonces
-	// and their corresponding public commitments. A nonce is a pair of Scalar values,
-	// and a commitment is a pair of Element values."
+// signValues holds the values that sign and verify_signature_share derive from
+// the message and the commitment list.
+type signValues struct {
+	bindingFactors  map[frost.Identifier]group.Scalar
+	groupCommitment group.Element
+	lambdas         map[frost.Identifier]group.Scalar
+	challenge       group.Scalar
+}
 
-	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
+// deriveSignValues follows Sections 4.2 and 4.4 to 4.6 with the hash and group
+// functions only, so that it does not depend on pkg/frost/helpers.
+func (g *signingGroup) deriveSignValues(t testing.TB, msg []byte, commitments frost.CommitmentList) signValues {
+	t.Helper()
+	grp := g.suite.Group()
+	publicKeyEnc := serializeElement(t, grp, g.publicKey)
+	prefix := slices.Concat(publicKeyEnc, g.suite.H4(msg), g.suite.H5(encodeCommitments(t, grp, commitments)))
 
-	// Generate keys for 2-of-3 threshold
-	participantIDs := []frost.Identifier{1, 2, 3}
-	keyPackages, _, err := dealer.GenerateShares(nil, 2, 3, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
+	ids := make([]frost.Identifier, len(commitments))
+	for i, c := range commitments {
+		ids[i] = c.Identifier
 	}
 
+	values := signValues{
+		bindingFactors:  make(map[frost.Identifier]group.Scalar),
+		groupCommitment: grp.Identity(),
+		lambdas:         make(map[frost.Identifier]group.Scalar),
+	}
+	for _, c := range commitments {
+		factor := g.suite.H1(slices.Concat(prefix, grp.SerializeScalar(scalarFromUint64(grp, uint64(c.Identifier)))))
+		values.bindingFactors[c.Identifier] = factor
+		values.groupCommitment = values.groupCommitment.
+			Add(c.HidingNonceCommitment).
+			Add(grp.ScalarMult(c.BindingNonceCommitment, factor))
+		values.lambdas[c.Identifier] = computeLagrangeCoefficient(grp, c.Identifier, ids)
+	}
+	values.challenge = g.suite.H2(slices.Concat(serializeElement(t, grp, values.groupCommitment), publicKeyEnc, msg))
+	return values
+}
+
+// invert returns the inverse of s and stops the test if s has none.
+func invert(t testing.TB, s group.Scalar) group.Scalar {
+	t.Helper()
+	inverse, err := s.Inv()
+	if err != nil {
+		t.Fatalf("Inv failed: %v", err)
+	}
+	return inverse
+}
+
+// sharesWithWrongNonces returns shares of participants 1 and 2 in which
+// participant 2 uses nonces that do not match its commitments.
+func (g *signingGroup) sharesWithWrongNonces(t testing.TB, msg []byte) (frost.CommitmentList, []frost.SignatureShare) {
+	t.Helper()
+	nonces, commitments := g.roundOne(t, 1, 2)
+	otherNonces, _ := g.roundOne(t, 2)
+	nonces[2] = otherNonces[2]
+	return commitments, g.roundTwo(t, nonces, msg, commitments)
+}
+
+func TestSection5_1_RoundOneCommitment(t *testing.T) {
+	suite := ristretto255_sha512.New()
+	grp := suite.Group()
+	g := newSigningGroup(t, suite, 2, 3)
+
 	t.Run("CommitmentGeneration", func(t *testing.T) {
-		// RFC 9591 Section 5.1: "Each participant's behavior in this round is described
-		// by the commit function... The output of this function is a pair of secret nonces
-		// (hiding_nonce, binding_nonce) and their corresponding public commitments."
+		// Section 5.1: commit returns a pair of nonces and a pair of
+		// commitments, and the participant keeps both for the second round
+		nonces, commitments := g.roundOne(t, 1)
 
-		participant := signing.NewParticipant(keyPackages[0], suite)
-
-		nonces, commitments, err := participant.RoundOne()
-		if err != nil {
-			t.Fatalf("RoundOne failed: %v", err)
+		for name, nonce := range map[string]group.Scalar{
+			"hiding":  nonces[1].HidingNonce,
+			"binding": nonces[1].BindingNonce,
+		} {
+			decoded, err := grp.DeserializeScalar(grp.SerializeScalar(nonce))
+			if err != nil {
+				t.Fatalf("The %s nonce is not a valid scalar encoding: %v", name, err)
+			}
+			if !decoded.Equal(nonce) {
+				t.Errorf("The decoded %s nonce does not match", name)
+			}
 		}
-
-		// Verify nonces are generated
-		if nonces.HidingNonce == nil {
-			t.Error("HidingNonce should not be nil")
+		if commitments[0].Identifier != 1 {
+			t.Errorf("Expected identifier 1, got %d", commitments[0].Identifier)
 		}
-		if nonces.BindingNonce == nil {
-			t.Error("BindingNonce should not be nil")
-		}
-
-		// Verify commitments are generated
-		if commitments.HidingNonceCommitment == nil {
-			t.Error("HidingNonceCommitment should not be nil")
-		}
-		if commitments.BindingNonceCommitment == nil {
-			t.Error("BindingNonceCommitment should not be nil")
-		}
-
-		// Verify identifier is set
-		if commitments.Identifier != keyPackages[0].Identifier {
-			t.Errorf("Expected identifier %d, got %d", keyPackages[0].Identifier, commitments.Identifier)
+		stored := nonces[1].Commitments
+		if stored.Identifier != commitments[0].Identifier ||
+			!stored.HidingNonceCommitment.Equal(commitments[0].HidingNonceCommitment) ||
+			!stored.BindingNonceCommitment.Equal(commitments[0].BindingNonceCommitment) {
+			t.Error("The commitments stored with the nonces differ from the published ones")
 		}
 	})
 
 	t.Run("NonceGenerationAlgorithm", func(t *testing.T) {
-		// RFC 9591 Section 5.1: "hiding_nonce = nonce_generate(sk_i)
-		// binding_nonce = nonce_generate(sk_i)"
+		// Section 5.1: hiding_nonce = nonce_generate(sk_i) and
+		// binding_nonce = nonce_generate(sk_i), each with its own 32 random bytes
+		hidingRandomness := bytes.Repeat([]byte{0xa5}, 32)
+		bindingRandomness := bytes.Repeat([]byte{0x5a}, 32)
 
-		participant := signing.NewParticipant(keyPackages[0], suite)
+		original := rand.Reader
+		rand.Reader = bytes.NewReader(slices.Concat(hidingRandomness, bindingRandomness))
+		t.Cleanup(func() { rand.Reader = original })
 
-		nonces, _, err := participant.RoundOne()
-		if err != nil {
-			t.Fatalf("RoundOne failed: %v", err)
+		nonces, _ := g.roundOne(t, 1)
+		secret := grp.SerializeScalar(g.keyPackages[1].SecretShare)
+		if !nonces[1].HidingNonce.Equal(suite.H3(slices.Concat(hidingRandomness, secret))) {
+			t.Error("HidingNonce does not match H3(random_bytes || secret_enc)")
 		}
-
-		// Verify nonces are non-zero
-		if nonces.HidingNonce.IsZero() {
-			t.Error("HidingNonce should not be zero")
-		}
-		if nonces.BindingNonce.IsZero() {
-			t.Error("BindingNonce should not be zero")
-		}
-
-		// Verify nonces are different
-		if nonces.HidingNonce.Equal(nonces.BindingNonce) {
-			t.Error("HidingNonce and BindingNonce should be different")
+		if !nonces[1].BindingNonce.Equal(suite.H3(slices.Concat(bindingRandomness, secret))) {
+			t.Error("BindingNonce does not match H3(random_bytes || secret_enc)")
 		}
 	})
 
 	t.Run("CommitmentFormat", func(t *testing.T) {
-		// RFC 9591 Section 5.1: "hiding_nonce_commitment = G.ScalarBaseMult(hiding_nonce)
-		// binding_nonce_commitment = G.ScalarBaseMult(binding_nonce)"
+		// Section 5.1: hiding_nonce_commitment = G.ScalarBaseMult(hiding_nonce)
+		// and binding_nonce_commitment = G.ScalarBaseMult(binding_nonce)
+		nonces, commitments := g.roundOne(t, 1)
 
-		participant := signing.NewParticipant(keyPackages[0], suite)
-		grp := suite.Group()
-
-		nonces, commitments, err := participant.RoundOne()
-		if err != nil {
-			t.Fatalf("RoundOne failed: %v", err)
-		}
-
-		// Verify commitments are properly computed from nonces
-		expectedHidingCommitment := grp.ScalarBaseMult(nonces.HidingNonce)
-		expectedBindingCommitment := grp.ScalarBaseMult(nonces.BindingNonce)
-
-		if !commitments.HidingNonceCommitment.Equal(expectedHidingCommitment) {
+		if !commitments[0].HidingNonceCommitment.Equal(grp.ScalarBaseMult(nonces[1].HidingNonce)) {
 			t.Error("HidingNonceCommitment does not match G.ScalarBaseMult(hiding_nonce)")
 		}
-
-		if !commitments.BindingNonceCommitment.Equal(expectedBindingCommitment) {
+		if !commitments[0].BindingNonceCommitment.Equal(grp.ScalarBaseMult(nonces[1].BindingNonce)) {
 			t.Error("BindingNonceCommitment does not match G.ScalarBaseMult(binding_nonce)")
 		}
 	})
 
-	t.Run("CommitmentUniqueness", func(t *testing.T) {
-		// RFC 9591 Section 5.1: "The nonce values produced by this function MUST NOT
-		// be used in more than one invocation of sign, and the nonces MUST be generated
-		// from a source of secure randomness."
+	t.Run("FreshNoncesPerCall", func(t *testing.T) {
+		// Section 5.1: nonces MUST NOT be used in more than one invocation of
+		// sign, so each call of commit returns new ones
+		nonces1, commitments1 := g.roundOne(t, 1)
+		nonces2, commitments2 := g.roundOne(t, 1)
 
-		participant := signing.NewParticipant(keyPackages[0], suite)
-
-		// Generate multiple commitments
-		_, commitments1, _ := participant.RoundOne()
-		_, commitments2, _ := participant.RoundOne()
-
-		// Verify commitments are unique (different nonces each time)
-		if commitments1.HidingNonceCommitment.Equal(commitments2.HidingNonceCommitment) {
+		seenNonces := make(map[string]bool)
+		for _, nonces := range []frost.SigningNonces{nonces1[1], nonces2[1]} {
+			seenNonces[string(nonces.HidingNonce.Bytes())] = true
+			seenNonces[string(nonces.BindingNonce.Bytes())] = true
+		}
+		if len(seenNonces) != 4 {
+			t.Errorf("Two RoundOne calls gave %d different nonces, want 4", len(seenNonces))
+		}
+		if commitments1[0].HidingNonceCommitment.Equal(commitments2[0].HidingNonceCommitment) {
 			t.Error("Multiple RoundOne calls should produce different hiding commitments")
 		}
-		if commitments1.BindingNonceCommitment.Equal(commitments2.BindingNonceCommitment) {
+		if commitments1[0].BindingNonceCommitment.Equal(commitments2[0].BindingNonceCommitment) {
 			t.Error("Multiple RoundOne calls should produce different binding commitments")
 		}
 	})
 
-	t.Run("CommitmentsHideNonces", func(t *testing.T) {
-		// RFC 9591 Section 5.1: "The nonce value is secret and MUST NOT be shared,
-		// whereas the public output comm is sent to the Coordinator."
+	t.Run("CommitmentsAreValidElements", func(t *testing.T) {
+		// Section 5: Elements received over the network are deserialized with
+		// DeserializeElement, which rejects the identity element (Section 3.1)
+		_, commitments := g.roundOne(t, 1)
 
-		participant := signing.NewParticipant(keyPackages[0], suite)
-		grp := suite.Group()
-
-		nonces1, commitments1, _ := participant.RoundOne()
-		nonces2, commitments2, _ := participant.RoundOne()
-
-		// Given only commitments (public values), it should be computationally
-		// infeasible to determine the nonces (secret values).
-		// We verify that different nonces produce different commitments,
-		// which is a necessary (but not sufficient) property.
-
-		if nonces1.HidingNonce.Equal(nonces2.HidingNonce) {
-			t.Error("Different invocations should produce different nonces")
-		}
-
-		if commitments1.HidingNonceCommitment.Equal(commitments2.HidingNonceCommitment) {
-			t.Error("Different nonces should produce different commitments")
-		}
-
-		// Verify that commitments are proper group elements (not identity)
-		identity := grp.Identity()
-		if commitments1.HidingNonceCommitment.Equal(identity) {
-			t.Error("Commitment should not be identity element")
-		}
-		if commitments1.BindingNonceCommitment.Equal(identity) {
-			t.Error("Commitment should not be identity element")
+		for name, commitment := range map[string]group.Element{
+			"hiding":  commitments[0].HidingNonceCommitment,
+			"binding": commitments[0].BindingNonceCommitment,
+		} {
+			decoded, err := grp.DeserializeElement(serializeElement(t, grp, commitment))
+			if err != nil {
+				t.Fatalf("The %s commitment is not a valid element encoding: %v", name, err)
+			}
+			if !decoded.Equal(commitment) {
+				t.Errorf("The decoded %s commitment does not match", name)
+			}
 		}
 	})
 }
 
-// TestSection5_2_RoundTwoSignatureShareGeneration tests RFC 9591 Section 5.2
-// Round Two - Signature Share Generation requirements
 func TestSection5_2_RoundTwoSignatureShareGeneration(t *testing.T) {
-	// RFC 9591 Section 5.2: "In round two, the Coordinator is responsible for sending
-	// the message to be signed and choosing the participants that will participate."
-
 	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-
-	// Generate keys for 2-of-3 threshold
-	participantIDs := []frost.Identifier{1, 2, 3}
-	keyPackages, groupPublicKey, err := dealer.GenerateShares(nil, 2, 3, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
-
-	// Create participants
-	participants := make(map[frost.Identifier]signing.Participant)
-	for i, pkg := range keyPackages {
-		participants[participantIDs[i]] = signing.NewParticipant(pkg, suite)
-	}
-
+	grp := suite.Group()
+	g := newSigningGroup(t, suite, 2, 3)
 	message := []byte("Test message for FROST signing")
 
 	t.Run("SignatureShareGeneration", func(t *testing.T) {
-		// RFC 9591 Section 5.2: "Upon receipt and successful input validation, each
-		// signer then runs the following procedure to produce its own signature share."
+		// Section 5.2: each signer produces its own signature share, a Scalar
+		nonces, commitments := g.roundOne(t, 1, 2)
+		shares := g.roundTwo(t, nonces, message, commitments)
 
-		// Round 1: Generate commitments
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed for participant %d: %v", id, err)
+		for i, id := range []frost.Identifier{1, 2} {
+			if shares[i].Identifier != id {
+				t.Errorf("Expected identifier %d, got %d", id, shares[i].Identifier)
 			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
+			decoded, err := grp.DeserializeScalar(grp.SerializeScalar(shares[i].SignatureShare))
+			if err != nil {
+				t.Fatalf("Share of participant %d is not a valid scalar encoding: %v", id, err)
+			}
+			if !decoded.Equal(shares[i].SignatureShare) {
+				t.Errorf("Decoded share of participant %d does not match", id)
+			}
 		}
-
-		// Sort commitments by identifier
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Round 2: Generate signature shares
-		for _, id := range []frost.Identifier{1, 2} {
-			share, err := participants[id].RoundTwo(noncesMap[id], message, commitments)
-			if err != nil {
-				t.Fatalf("RoundTwo failed for participant %d: %v", id, err)
-			}
-
-			if share.SignatureShare == nil {
-				t.Errorf("Participant %d produced nil signature share", id)
-			}
-
-			if share.Identifier != id {
-				t.Errorf("Expected identifier %d, got %d", id, share.Identifier)
-			}
+		if shares[0].SignatureShare.Equal(shares[1].SignatureShare) {
+			t.Error("Two participants should produce different signature shares")
 		}
 	})
 
 	t.Run("BindingFactorComputation", func(t *testing.T) {
-		// RFC 9591 Section 5.2: "binding_factor_list = compute_binding_factors(
-		// group_public_key, commitment_list, msg)"
+		// Section 5.2: sign uses the binding factor of this participant from
+		// compute_binding_factors(group_public_key, commitment_list, msg).
+		// The factor is recovered from the share with the known nonces and key.
+		for _, msg := range [][]byte{[]byte("Message 1"), []byte("Message 2")} {
+			nonces, commitments := g.roundOne(t, 1, 2)
+			shares := g.roundTwo(t, nonces, msg, commitments)
+			values := g.deriveSignValues(t, msg, commitments)
 
-		// Round 1
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed: %v", err)
+			keyPart := values.lambdas[1].Mul(g.keyPackages[1].SecretShare).Mul(values.challenge)
+			factor := shares[0].SignatureShare.Sub(nonces[1].HidingNonce).Sub(keyPart).
+				Mul(invert(t, nonces[1].BindingNonce))
+			if !factor.Equal(values.bindingFactors[1]) {
+				t.Errorf("Share for %q does not use the binding factor of Section 4.4", msg)
 			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
-		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Round 2: binding factors are internal, so check that different messages give different shares.
-		message1 := []byte("Message 1")
-		message2 := []byte("Message 2")
-
-		share1, err := participants[1].RoundTwo(noncesMap[1], message1, commitments)
-		if err != nil {
-			t.Fatalf("RoundTwo failed: %v", err)
-		}
-
-		// Generate new nonces for second signing (both participants)
-		noncesMap2 := make(map[frost.Identifier]frost.SigningNonces)
-		commitments2 := make(frost.CommitmentList, 0, 2)
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, _ := participants[id].RoundOne()
-			noncesMap2[id] = nonces
-			commitments2 = append(commitments2, comm)
-		}
-		sort.Slice(commitments2, func(i, j int) bool {
-			return commitments2[i].Identifier < commitments2[j].Identifier
-		})
-
-		share2, err := participants[1].RoundTwo(noncesMap2[1], message2, commitments2)
-		if err != nil {
-			t.Fatalf("RoundTwo failed: %v", err)
-		}
-
-		// Different messages should produce different signature shares
-		if share1.SignatureShare.Equal(share2.SignatureShare) {
-			t.Error("Different messages should produce different signature shares")
 		}
 	})
 
 	t.Run("GroupCommitmentComputation", func(t *testing.T) {
-		// RFC 9591 Section 5.2: "group_commitment = compute_group_commitment(
-		// commitment_list, binding_factor_list)"
+		// Section 5.2: group_commitment = compute_group_commitment(
+		// commitment_list, binding_factor_list). The signers and the aggregator
+		// must agree on it, or the signature does not verify.
+		nonces, commitments := g.roundOne(t, 1, 2)
+		signature := g.aggregate(t, message, commitments, g.roundTwo(t, nonces, message, commitments))
 
-		// This is tested implicitly through successful signature generation
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed: %v", err)
-			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
+		if !signature.R.Equal(g.deriveSignValues(t, message, commitments).groupCommitment) {
+			t.Error("R does not match the group commitment of Section 4.5")
 		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Generate signature shares
-		shares := make([]frost.SignatureShare, 0, 2)
-		for _, id := range []frost.Identifier{1, 2} {
-			share, err := participants[id].RoundTwo(noncesMap[id], message, commitments)
-			if err != nil {
-				t.Fatalf("RoundTwo failed: %v", err)
-			}
-			shares = append(shares, share)
-		}
-
-		// Aggregate and verify - this proves group commitment was computed correctly
-		aggregator := signing.NewAggregator(suite, 2)
-		signature, err := aggregator.Aggregate(groupPublicKey, commitments, message, shares)
-		if err != nil {
-			t.Fatalf("Aggregate failed: %v", err)
-		}
-
-		err = aggregator.Verify(message, signature, groupPublicKey)
-		if err != nil {
-			t.Error("Signature verification failed, indicating incorrect group commitment computation")
-		}
+		g.requireVerifies(t, message, signature)
 	})
 
 	t.Run("ChallengeComputation", func(t *testing.T) {
-		// RFC 9591 Section 5.2: "challenge = compute_challenge(
-		// group_commitment, group_public_key, msg)"
+		// Section 5.2: challenge = compute_challenge(group_commitment,
+		// group_public_key, msg). The challenge is recovered from the share with
+		// the known nonces and key.
+		for _, msg := range [][]byte{[]byte("First message"), []byte("Second message")} {
+			nonces, commitments := g.roundOne(t, 1, 2)
+			shares := g.roundTwo(t, nonces, msg, commitments)
+			values := g.deriveSignValues(t, msg, commitments)
 
-		// Different messages should produce different challenges, leading to different shares
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, _ := participants[id].RoundOne()
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
-		}
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		msg1 := []byte("First message")
-		share1, err := participants[1].RoundTwo(noncesMap[1], msg1, commitments)
-		if err != nil {
-			t.Fatalf("RoundTwo failed: %v", err)
-		}
-
-		// Generate new nonces for second message (both participants)
-		noncesMap2 := make(map[frost.Identifier]frost.SigningNonces)
-		commitments2 := make(frost.CommitmentList, 0, 2)
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, _ := participants[id].RoundOne()
-			noncesMap2[id] = nonces
-			commitments2 = append(commitments2, comm)
-		}
-		sort.Slice(commitments2, func(i, j int) bool {
-			return commitments2[i].Identifier < commitments2[j].Identifier
-		})
-
-		msg2 := []byte("Second message")
-		share2, err := participants[1].RoundTwo(noncesMap2[1], msg2, commitments2)
-		if err != nil {
-			t.Fatalf("RoundTwo failed: %v", err)
-		}
-
-		if share1.SignatureShare.Equal(share2.SignatureShare) {
-			t.Error("Different messages should produce different signature shares due to different challenges")
+			noncePart := nonces[1].HidingNonce.Add(nonces[1].BindingNonce.Mul(values.bindingFactors[1]))
+			challenge := shares[0].SignatureShare.Sub(noncePart).
+				Mul(invert(t, values.lambdas[1].Mul(g.keyPackages[1].SecretShare)))
+			if !challenge.Equal(values.challenge) {
+				t.Errorf("Share for %q does not use the challenge of Section 4.6", msg)
+			}
 		}
 	})
 
 	t.Run("SignatureShareFormat", func(t *testing.T) {
-		// RFC 9591 Section 5.2: "sig_share = hiding_nonce + (binding_nonce * binding_factor)
-		// + (lambda_i * sk_i * challenge)"
+		// Section 5.2: sig_share = hiding_nonce + (binding_nonce * binding_factor)
+		// + (lambda_i * sk_i * challenge)
+		nonces, commitments := g.roundOne(t, 1, 3)
+		values := g.deriveSignValues(t, message, commitments)
 
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, _ := participants[id].RoundOne()
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
-		}
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		share, err := participants[1].RoundTwo(noncesMap[1], message, commitments)
-		if err != nil {
-			t.Fatalf("RoundTwo failed: %v", err)
-		}
-
-		// Verify share is a valid scalar
-		if share.SignatureShare.IsZero() {
-			t.Error("Signature share should not be zero for valid inputs")
-		}
-
-		// Verify share can be serialized
-		shareBytes := share.SignatureShare.Bytes()
-		if len(shareBytes) != suite.Group().ScalarLength() {
-			t.Errorf("Expected share length %d, got %d", suite.Group().ScalarLength(), len(shareBytes))
+		for _, share := range g.roundTwo(t, nonces, message, commitments) {
+			id := share.Identifier
+			expected := nonces[id].HidingNonce.
+				Add(nonces[id].BindingNonce.Mul(values.bindingFactors[id])).
+				Add(values.lambdas[id].Mul(g.keyPackages[id].SecretShare).Mul(values.challenge))
+			if !share.SignatureShare.Equal(expected) {
+				t.Errorf("Share of participant %d does not match the formula", id)
+			}
+			if n := len(grp.SerializeScalar(share.SignatureShare)); n != grp.ScalarLength() {
+				t.Errorf("Expected share length %d, got %d", grp.ScalarLength(), n)
+			}
 		}
 	})
 
 	t.Run("DifferentParticipantCombinations", func(t *testing.T) {
-		// RFC 9591 Section 5.2: Test that different participant combinations can sign
-
-		testCombinations := [][]frost.Identifier{
-			{1, 2},
-			{1, 3},
-			{2, 3},
-		}
-
-		for _, combo := range testCombinations {
-			// Round 1
-			noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-			commitments := make(frost.CommitmentList, 0, len(combo))
-
-			for _, id := range combo {
-				nonces, comm, err := participants[id].RoundOne()
-				if err != nil {
-					t.Fatalf("RoundOne failed for participant %d: %v", id, err)
-				}
-				noncesMap[id] = nonces
-				commitments = append(commitments, comm)
-			}
-
-			sort.Slice(commitments, func(i, j int) bool {
-				return commitments[i].Identifier < commitments[j].Identifier
-			})
-
-			// Round 2
-			shares := make([]frost.SignatureShare, 0, len(combo))
-			for _, id := range combo {
-				share, err := participants[id].RoundTwo(noncesMap[id], message, commitments)
-				if err != nil {
-					t.Fatalf("RoundTwo failed for participant %d in combo %v: %v", id, combo, err)
-				}
-				shares = append(shares, share)
-			}
-
-			// Aggregate and verify
-			aggregator := signing.NewAggregator(suite, 2)
-			signature, err := aggregator.Aggregate(groupPublicKey, commitments, message, shares)
-			if err != nil {
-				t.Fatalf("Aggregate failed for combo %v: %v", combo, err)
-			}
-
-			err = aggregator.Verify(message, signature, groupPublicKey)
-			if err != nil {
-				t.Errorf("Signature verification failed for combo %v: %v", combo, err)
-			}
+		// Section 5.2: the Coordinator chooses the participants, a number of at
+		// least MIN_PARTICIPANTS
+		for _, ids := range [][]frost.Identifier{{1, 2}, {1, 3}, {2, 3}} {
+			g.requireVerifies(t, message, g.sign(t, message, ids...))
 		}
 	})
 }
 
-// TestSection5_3_SignatureShareAggregation tests RFC 9591 Section 5.3
-// Signature Share Aggregation requirements
 func TestSection5_3_SignatureShareAggregation(t *testing.T) {
-	// RFC 9591 Section 5.3: "After participants perform round two and send their
-	// signature shares to the Coordinator, the Coordinator aggregates each share
-	// to produce a final signature."
-
 	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-
-	// Generate keys for 2-of-3 threshold
-	participantIDs := []frost.Identifier{1, 2, 3}
-	keyPackages, groupPublicKey, err := dealer.GenerateShares(nil, 2, 3, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
-
-	// Create participants
-	participants := make(map[frost.Identifier]signing.Participant)
-	for i, pkg := range keyPackages {
-		participants[participantIDs[i]] = signing.NewParticipant(pkg, suite)
-	}
-
+	grp := suite.Group()
+	g := newSigningGroup(t, suite, 2, 3)
 	message := []byte("Test message for aggregation")
 
 	t.Run("AggregationOfValidShares", func(t *testing.T) {
-		// RFC 9591 Section 5.3: "The Coordinator aggregates each share to produce
-		// a final signature"
-
-		// Round 1
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed: %v", err)
+		// Section 5.3: the aggregate signature will verify successfully if all
+		// signature shares are valid
+		nonces, commitments := g.roundOne(t, 1, 2)
+		shares := g.roundTwo(t, nonces, message, commitments)
+		for _, share := range shares {
+			if err := g.participants[1].VerifySignatureShare(share, message, commitments); err != nil {
+				t.Fatalf("Share of participant %d is not valid: %v", share.Identifier, err)
 			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
 		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Round 2
-		shares := make([]frost.SignatureShare, 0, 2)
-		for _, id := range []frost.Identifier{1, 2} {
-			share, err := participants[id].RoundTwo(noncesMap[id], message, commitments)
-			if err != nil {
-				t.Fatalf("RoundTwo failed: %v", err)
-			}
-			shares = append(shares, share)
-		}
-
-		// Aggregate
-		aggregator := signing.NewAggregator(suite, 2)
-		signature, err := aggregator.Aggregate(groupPublicKey, commitments, message, shares)
-		if err != nil {
-			t.Fatalf("Aggregate failed: %v", err)
-		}
-
-		if signature.R == nil {
-			t.Error("Signature R should not be nil")
-		}
-		if signature.Z == nil {
-			t.Error("Signature Z should not be nil")
-		}
+		g.requireVerifies(t, message, g.aggregate(t, message, commitments, shares))
 	})
 
 	t.Run("FinalSignatureVerification", func(t *testing.T) {
-		// RFC 9591 Section 5.3: "The Coordinator SHOULD verify this signature using
-		// the group public key before publishing or releasing the signature."
+		// Section 5.3: the Coordinator SHOULD verify the signature using the
+		// group public key before it publishes the signature
+		signature := g.sign(t, message, 1, 2)
+		g.requireVerifies(t, message, signature)
+		g.requireRejected(t, []byte("Another message"), signature)
 
-		// Round 1
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed: %v", err)
-			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
-		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Round 2
-		shares := make([]frost.SignatureShare, 0, 2)
-		for _, id := range []frost.Identifier{1, 2} {
-			share, err := participants[id].RoundTwo(noncesMap[id], message, commitments)
-			if err != nil {
-				t.Fatalf("RoundTwo failed: %v", err)
-			}
-			shares = append(shares, share)
-		}
-
-		// Aggregate
-		aggregator := signing.NewAggregator(suite, 2)
-		signature, err := aggregator.Aggregate(groupPublicKey, commitments, message, shares)
-		if err != nil {
-			t.Fatalf("Aggregate failed: %v", err)
-		}
-
-		// Verify
-		err = aggregator.Verify(message, signature, groupPublicKey)
-		if err != nil {
-			t.Errorf("Signature verification failed: %v", err)
-		}
+		other := newSigningGroup(t, suite, 2, 3)
+		other.requireRejected(t, message, signature)
 	})
 
 	t.Run("ThresholdParticipants", func(t *testing.T) {
-		// RFC 9591 Section 5.3: Test with exactly MIN_PARTICIPANTS (threshold)
+		// Section 5.3: MIN_PARTICIPANTS <= NUM_PARTICIPANTS, here equal
+		nonces, commitments := g.roundOne(t, 1, 2)
+		shares := g.roundTwo(t, nonces, message, commitments)
+		g.requireVerifies(t, message, g.aggregate(t, message, commitments, shares))
 
-		// Round 1 with exactly 2 participants (threshold)
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed: %v", err)
-			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
-		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Round 2
-		shares := make([]frost.SignatureShare, 0, 2)
-		for _, id := range []frost.Identifier{1, 2} {
-			share, err := participants[id].RoundTwo(noncesMap[id], message, commitments)
-			if err != nil {
-				t.Fatalf("RoundTwo failed: %v", err)
-			}
-			shares = append(shares, share)
-		}
-
-		// Aggregate with threshold participants
-		aggregator := signing.NewAggregator(suite, 2)
-		signature, err := aggregator.Aggregate(groupPublicKey, commitments, message, shares)
-		if err != nil {
-			t.Fatalf("Aggregate with threshold participants failed: %v", err)
-		}
-
-		err = aggregator.Verify(message, signature, groupPublicKey)
-		if err != nil {
-			t.Error("Threshold signature should verify successfully")
+		_, err := g.aggregator.Aggregate(g.publicKey, commitments, message, shares[:1])
+		if !errors.Is(err, frost.ErrInsufficientParticipants) {
+			t.Errorf("Aggregate of one share returned %v, want ErrInsufficientParticipants", err)
 		}
 	})
 
 	t.Run("MoreThanThresholdParticipants", func(t *testing.T) {
-		// RFC 9591 Section 5.3: Test with more than MIN_PARTICIPANTS
-
-		// Round 1 with all 3 participants
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 3)
-
-		for _, id := range []frost.Identifier{1, 2, 3} {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed: %v", err)
-			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
-		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Round 2
-		shares := make([]frost.SignatureShare, 0, 3)
-		for _, id := range []frost.Identifier{1, 2, 3} {
-			share, err := participants[id].RoundTwo(noncesMap[id], message, commitments)
-			if err != nil {
-				t.Fatalf("RoundTwo failed: %v", err)
-			}
-			shares = append(shares, share)
-		}
-
-		// Aggregate with all participants
-		aggregator := signing.NewAggregator(suite, 2)
-		signature, err := aggregator.Aggregate(groupPublicKey, commitments, message, shares)
-		if err != nil {
-			t.Fatalf("Aggregate with all participants failed: %v", err)
-		}
-
-		err = aggregator.Verify(message, signature, groupPublicKey)
-		if err != nil {
-			t.Error("Signature with all participants should verify successfully")
-		}
+		// Section 5.3: NUM_PARTICIPANTS <= MAX_PARTICIPANTS, here equal
+		g.requireVerifies(t, message, g.sign(t, message, 1, 2, 3))
 	})
 
-	t.Run("AggregationFailureWithInvalidShares", func(t *testing.T) {
-		// RFC 9591 Section 5.3: "If validation fails, the Coordinator MUST abort
-		// the protocol, as the resulting signature will be invalid."
+	t.Run("SubsetOfSharesFailsVerification", func(t *testing.T) {
+		// Section 5.3: subsets of valid signature shares will not yield a valid
+		// aggregate signature themselves
+		nonces, commitments := g.roundOne(t, 1, 2, 3)
+		shares := g.roundTwo(t, nonces, message, commitments)
+		g.requireRejected(t, message, g.aggregate(t, message, commitments, shares[:2]))
+	})
 
-		// Generate valid setup
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed: %v", err)
-			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
-		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Generate one valid share
-		share1, err := participants[1].RoundTwo(noncesMap[1], message, commitments)
-		if err != nil {
-			t.Fatalf("RoundTwo failed: %v", err)
-		}
-
-		// Create an invalid share (use wrong nonces)
-		wrongNonces, _, _ := participants[2].RoundOne()
-		share2, err := participants[2].RoundTwo(wrongNonces, message, commitments)
-		if err != nil {
-			t.Fatalf("RoundTwo failed: %v", err)
-		}
-
-		shares := []frost.SignatureShare{share1, share2}
-
-		// Aggregate
-		aggregator := signing.NewAggregator(suite, 2)
-		signature, err := aggregator.Aggregate(groupPublicKey, commitments, message, shares)
-		if err != nil {
-			t.Fatalf("Aggregate failed: %v", err)
-		}
-
-		// Verify should fail because share2 was computed with wrong nonces
-		err = aggregator.Verify(message, signature, groupPublicKey)
-		if err == nil {
-			t.Error("Verification should fail with invalid signature shares")
-		}
+	t.Run("InvalidShareFailsVerification", func(t *testing.T) {
+		// Section 5.3: the verification of the aggregate signature fails if a
+		// signature share is not valid
+		commitments, shares := g.sharesWithWrongNonces(t, message)
+		g.requireRejected(t, message, g.aggregate(t, message, commitments, shares))
 	})
 
 	t.Run("AggregationAlgorithm", func(t *testing.T) {
-		// RFC 9591 Section 5.3: "z = Scalar(0); for z_i in sig_shares: z = z + z_i"
+		// Section 5.3: aggregate returns (group_commitment, z), where z is the
+		// sum of the signature shares
+		nonces, commitments := g.roundOne(t, 1, 2)
+		shares := g.roundTwo(t, nonces, message, commitments)
+		signature := g.aggregate(t, message, commitments, shares)
 
-		// Round 1
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed: %v", err)
-			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
+		if !signature.R.Equal(g.deriveSignValues(t, message, commitments).groupCommitment) {
+			t.Error("Aggregated R does not match the group commitment")
 		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Round 2
-		shares := make([]frost.SignatureShare, 0, 2)
-		for _, id := range []frost.Identifier{1, 2} {
-			share, err := participants[id].RoundTwo(noncesMap[id], message, commitments)
-			if err != nil {
-				t.Fatalf("RoundTwo failed: %v", err)
-			}
-			shares = append(shares, share)
-		}
-
-		// Manually compute z as sum of shares
-		grp := suite.Group()
-		expectedZ := grp.NewScalar()
+		z := grp.NewScalar()
 		for _, share := range shares {
-			expectedZ = expectedZ.Add(share.SignatureShare)
+			z = z.Add(share.SignatureShare)
 		}
-
-		// Aggregate
-		aggregator := signing.NewAggregator(suite, 2)
-		signature, err := aggregator.Aggregate(groupPublicKey, commitments, message, shares)
-		if err != nil {
-			t.Fatalf("Aggregate failed: %v", err)
-		}
-
-		// Verify z is computed correctly
-		if !signature.Z.Equal(expectedZ) {
+		if !signature.Z.Equal(z) {
 			t.Error("Aggregated z does not match sum of signature shares")
 		}
 	})
 }
 
-// TestSection5_4_IdentifiableAbort tests RFC 9591 Section 5.4
-// Identifiable Abort requirements
 func TestSection5_4_IdentifiableAbort(t *testing.T) {
-	// RFC 9591 Section 5.4: "Identifying misbehaving participants that produce
-	// invalid shares can be done by checking signature shares from each participant
-	// using verify_signature_share"
-
 	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-
-	// Generate keys for 2-of-3 threshold
-	participantIDs := []frost.Identifier{1, 2, 3}
-	keyPackages, _, err := dealer.GenerateShares(nil, 2, 3, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
-
-	// Create participants
-	participants := make(map[frost.Identifier]signing.Participant)
-	for i, pkg := range keyPackages {
-		participants[participantIDs[i]] = signing.NewParticipant(pkg, suite)
-	}
-
+	grp := suite.Group()
+	g := newSigningGroup(t, suite, 2, 3)
 	message := []byte("Test message for identifiable abort")
 
 	t.Run("IndividualSignatureShareVerification", func(t *testing.T) {
-		// RFC 9591 Section 5.4: Test verify_signature_share for valid shares
-
-		// Round 1
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed: %v", err)
-			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
-		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Round 2
-		for _, id := range []frost.Identifier{1, 2} {
-			share, err := participants[id].RoundTwo(noncesMap[id], message, commitments)
-			if err != nil {
-				t.Fatalf("RoundTwo failed: %v", err)
-			}
-
-			// Verify this participant's share using another participant (who has all verification data)
-			// Any participant can verify any other participant's share
-			verifier := participants[1]
-			err = verifier.VerifySignatureShare(share, message, commitments)
-			if err != nil {
-				t.Errorf("Valid signature share from participant %d should verify: %v", id, err)
+		// Section 5.4: shares are checked with verify_signature_share, which
+		// needs only public values, so participant 3 can check the other shares
+		nonces, commitments := g.roundOne(t, 1, 2)
+		for _, share := range g.roundTwo(t, nonces, message, commitments) {
+			if err := g.participants[3].VerifySignatureShare(share, message, commitments); err != nil {
+				t.Errorf("Valid signature share from participant %d should verify: %v", share.Identifier, err)
 			}
 		}
 	})
 
 	t.Run("DetectionOfInvalidShares", func(t *testing.T) {
-		// RFC 9591 Section 5.4: Test that invalid shares are detected
+		// Section 5.3: verify_signature_share is True if the signature share is
+		// valid, and False otherwise
+		nonces, commitments := g.roundOne(t, 1, 2)
+		valid := g.roundTwo(t, nonces, message, commitments)[0]
 
-		// Round 1
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
+		changed := valid
+		changed.SignatureShare = valid.SignatureShare.Add(scalarFromUint64(grp, 1))
+		otherSigner := valid
+		otherSigner.Identifier = 2
 
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed: %v", err)
-			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
+		verifier := g.participants[1]
+		if err := verifier.VerifySignatureShare(valid, message, commitments); err != nil {
+			t.Errorf("Valid signature share should verify: %v", err)
 		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Generate valid share
-		share1, err := participants[1].RoundTwo(noncesMap[1], message, commitments)
-		if err != nil {
-			t.Fatalf("RoundTwo failed: %v", err)
+		if err := verifier.VerifySignatureShare(changed, message, commitments); err == nil {
+			t.Error("Changed signature share should not verify")
 		}
-
-		// Generate invalid share (use wrong nonces)
-		wrongNonces, _, _ := participants[2].RoundOne()
-		invalidShare, err := participants[2].RoundTwo(wrongNonces, message, commitments)
-		if err != nil {
-			t.Fatalf("RoundTwo failed: %v", err)
+		if err := verifier.VerifySignatureShare(otherSigner, message, commitments); err == nil {
+			t.Error("Signature share should not verify for another participant")
 		}
-
-		// Use participant 1 to verify both shares
-		verifier := participants[1]
-
-		// Valid share should verify
-		err = verifier.VerifySignatureShare(share1, message, commitments)
-		if err != nil {
-			t.Error("Valid signature share should verify")
-		}
-
-		// Invalid share should not verify
-		err = verifier.VerifySignatureShare(invalidShare, message, commitments)
-		if err == nil {
-			t.Error("Invalid signature share should not verify")
+		if err := verifier.VerifySignatureShare(valid, []byte("Another message"), commitments); err == nil {
+			t.Error("Signature share should not verify for another message")
 		}
 	})
 
 	t.Run("IdentificationOfMisbehavingParticipants", func(t *testing.T) {
-		// RFC 9591 Section 5.4: Test identifying which participant misbehaved
+		// Section 5.4: misbehaving participants that produce invalid shares are
+		// identified by checking the share of each participant
+		commitments, shares := g.sharesWithWrongNonces(t, message)
 
-		// Round 1
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed: %v", err)
-			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
-		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Participant 1 behaves correctly
-		share1, err := participants[1].RoundTwo(noncesMap[1], message, commitments)
-		if err != nil {
-			t.Fatalf("RoundTwo failed: %v", err)
-		}
-
-		// Participant 2 misbehaves (uses wrong nonces)
-		wrongNonces, _, _ := participants[2].RoundOne()
-		share2, err := participants[2].RoundTwo(wrongNonces, message, commitments)
-		if err != nil {
-			t.Fatalf("RoundTwo failed: %v", err)
-		}
-
-		// Coordinator verifies each share to identify misbehaving participant
-		shares := []frost.SignatureShare{share1, share2}
-		misbehaving := make([]frost.Identifier, 0)
-
+		var misbehaving []frost.Identifier
 		for _, share := range shares {
-			// Use any participant to verify (they all have the same verification data)
-			err := participants[1].VerifySignatureShare(share, message, commitments)
-			if err != nil {
+			if err := g.participants[1].VerifySignatureShare(share, message, commitments); err != nil {
 				misbehaving = append(misbehaving, share.Identifier)
 			}
 		}
-
-		// Should identify participant 2 as misbehaving
-		if len(misbehaving) != 1 {
-			t.Errorf("Expected 1 misbehaving participant, found %d", len(misbehaving))
-		}
-
-		if len(misbehaving) > 0 && misbehaving[0] != 2 {
-			t.Errorf("Expected participant 2 to be identified as misbehaving, got %d", misbehaving[0])
+		if !slices.Equal(misbehaving, []frost.Identifier{2}) {
+			t.Errorf("Identified participants %v, want [2]", misbehaving)
 		}
 	})
 
 	t.Run("VerificationEquation", func(t *testing.T) {
-		// RFC 9591 Section 5.4: "l = G.ScalarBaseMult(sig_share_i)
-		// r = comm_share + G.ScalarMult(PK_i, challenge * lambda_i)
-		// return l == r"
+		// Section 5.3: l = G.ScalarBaseMult(sig_share_i),
+		// r = comm_share + G.ScalarMult(PK_i, challenge * lambda_i),
+		// return l == r
+		nonces, commitments := g.roundOne(t, 1, 2)
+		values := g.deriveSignValues(t, message, commitments)
 
-		// Round 1 - need at least 2 participants for proper verification
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
+		for i, share := range g.roundTwo(t, nonces, message, commitments) {
+			id := share.Identifier
+			commShare := commitments[i].HidingNonceCommitment.
+				Add(grp.ScalarMult(commitments[i].BindingNonceCommitment, values.bindingFactors[id]))
+			publicShare := grp.ScalarBaseMult(g.keyPackages[id].SecretShare)
+			r := commShare.Add(grp.ScalarMult(publicShare, values.challenge.Mul(values.lambdas[id])))
 
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed: %v", err)
+			if !grp.ScalarBaseMult(share.SignatureShare).Equal(r) {
+				t.Errorf("Share of participant %d does not satisfy the equation", id)
 			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
-		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Round 2
-		share, err := participants[1].RoundTwo(noncesMap[1], message, commitments)
-		if err != nil {
-			t.Fatalf("RoundTwo failed: %v", err)
-		}
-
-		// Verify using the verification equation
-		err = participants[1].VerifySignatureShare(share, message, commitments)
-		if err != nil {
-			t.Errorf("Signature share verification failed: %v", err)
+			if err := g.participants[1].VerifySignatureShare(share, message, commitments); err != nil {
+				t.Errorf("VerifySignatureShare rejects the share of participant %d: %v", id, err)
+			}
 		}
 	})
 }
 
-// TestSection5_CompleteProtocolFlow tests the complete two-round signing protocol
 func TestSection5_CompleteProtocolFlow(t *testing.T) {
-	// RFC 9591 Section 5: Complete two-round protocol test
-
 	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
 
 	t.Run("Complete2of3Protocol", func(t *testing.T) {
-		// RFC 9591 Section 5: Test complete flow with 2-of-3 threshold
-
-		// Setup: Generate keys
-		participantIDs := []frost.Identifier{1, 2, 3}
-		keyPackages, groupPublicKey, err := dealer.GenerateShares(nil, 2, 3, participantIDs)
-		if err != nil {
-			t.Fatalf("GenerateShares failed: %v", err)
-		}
-
-		// Create participants
-		participantsMap := make(map[frost.Identifier]signing.Participant)
-		for i, pkg := range keyPackages {
-			participantsMap[participantIDs[i]] = signing.NewParticipant(pkg, suite)
-		}
-
-		// Create aggregator
-		aggregator := signing.NewAggregator(suite, 2)
-
 		message := []byte("Complete protocol test message")
-
-		// Round 1: Commitment
-		// RFC 9591 Section 5.1
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-
-		signingParticipants := []frost.Identifier{1, 2}
-		for _, id := range signingParticipants {
-			nonces, comm, err := participantsMap[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed for participant %d: %v", id, err)
-			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
-		}
-
-		// Sort commitments
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Round 2: Signature Share Generation
-		// RFC 9591 Section 5.2
-		shares := make([]frost.SignatureShare, 0, 2)
-		for _, id := range signingParticipants {
-			share, err := participantsMap[id].RoundTwo(noncesMap[id], message, commitments)
-			if err != nil {
-				t.Fatalf("RoundTwo failed for participant %d: %v", id, err)
-			}
-			shares = append(shares, share)
-		}
-
-		// Aggregation
-		// RFC 9591 Section 5.3
-		signature, err := aggregator.Aggregate(groupPublicKey, commitments, message, shares)
-		if err != nil {
-			t.Fatalf("Aggregate failed: %v", err)
-		}
-
-		// Verification
-		err = aggregator.Verify(message, signature, groupPublicKey)
-		if err != nil {
-			t.Errorf("Signature verification failed: %v", err)
-		}
+		g := newSigningGroup(t, suite, 2, 3)
+		g.requireVerifies(t, message, g.sign(t, message, 1, 2))
 	})
 
 	t.Run("Complete3of5Protocol", func(t *testing.T) {
-		// RFC 9591 Section 5: Test complete flow with 3-of-5 threshold
-
-		// Setup: Generate keys
-		participantIDs := []frost.Identifier{1, 2, 3, 4, 5}
-		keyPackages, groupPublicKey, err := dealer.GenerateShares(nil, 3, 5, participantIDs)
-		if err != nil {
-			t.Fatalf("GenerateShares failed: %v", err)
-		}
-
-		// Create participants
-		participantsMap := make(map[frost.Identifier]signing.Participant)
-		for i, pkg := range keyPackages {
-			participantsMap[participantIDs[i]] = signing.NewParticipant(pkg, suite)
-		}
-
-		// Create aggregator
-		aggregator := signing.NewAggregator(suite, 3)
-
 		message := []byte("3-of-5 threshold test")
-
-		// Round 1: Commitment
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 3)
-
-		signingParticipants := []frost.Identifier{1, 3, 5}
-		for _, id := range signingParticipants {
-			nonces, comm, err := participantsMap[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed for participant %d: %v", id, err)
-			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
-		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Round 2: Signature Share Generation
-		shares := make([]frost.SignatureShare, 0, 3)
-		for _, id := range signingParticipants {
-			share, err := participantsMap[id].RoundTwo(noncesMap[id], message, commitments)
-			if err != nil {
-				t.Fatalf("RoundTwo failed for participant %d: %v", id, err)
-			}
-			shares = append(shares, share)
-		}
-
-		// Aggregation
-		signature, err := aggregator.Aggregate(groupPublicKey, commitments, message, shares)
-		if err != nil {
-			t.Fatalf("Aggregate failed: %v", err)
-		}
-
-		// Verification
-		err = aggregator.Verify(message, signature, groupPublicKey)
-		if err != nil {
-			t.Errorf("Signature verification failed: %v", err)
-		}
+		g := newSigningGroup(t, suite, 3, 5)
+		g.requireVerifies(t, message, g.sign(t, message, 1, 3, 5))
 	})
 
 	t.Run("DifferentMessages", func(t *testing.T) {
-		// RFC 9591 Section 5: Test protocol with different messages
-
-		// Setup
-		participantIDs := []frost.Identifier{1, 2, 3}
-		keyPackages, groupPublicKey, err := dealer.GenerateShares(nil, 2, 3, participantIDs)
-		if err != nil {
-			t.Fatalf("GenerateShares failed: %v", err)
-		}
-
-		participantsMap := make(map[frost.Identifier]signing.Participant)
-		for i, pkg := range keyPackages {
-			participantsMap[participantIDs[i]] = signing.NewParticipant(pkg, suite)
-		}
-
-		aggregator := signing.NewAggregator(suite, 2)
-
-		messages := [][]byte{
+		// Section 5.2: msg is a byte string, which includes the empty one
+		g := newSigningGroup(t, suite, 2, 3)
+		for _, message := range [][]byte{
 			[]byte("Message 1"),
 			[]byte("Message 2"),
-			[]byte(""),
-			[]byte{0x00, 0x01, 0x02, 0xFF},
-		}
-
-		for i, message := range messages {
-			// Round 1
-			noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-			commitments := make(frost.CommitmentList, 0, 2)
-
-			for _, id := range []frost.Identifier{1, 2} {
-				nonces, comm, err := participantsMap[id].RoundOne()
-				if err != nil {
-					t.Fatalf("RoundOne failed for message %d: %v", i, err)
-				}
-				noncesMap[id] = nonces
-				commitments = append(commitments, comm)
-			}
-
-			sort.Slice(commitments, func(i, j int) bool {
-				return commitments[i].Identifier < commitments[j].Identifier
-			})
-
-			// Round 2
-			shares := make([]frost.SignatureShare, 0, 2)
-			for _, id := range []frost.Identifier{1, 2} {
-				share, err := participantsMap[id].RoundTwo(noncesMap[id], message, commitments)
-				if err != nil {
-					t.Fatalf("RoundTwo failed for message %d: %v", i, err)
-				}
-				shares = append(shares, share)
-			}
-
-			// Aggregation
-			signature, err := aggregator.Aggregate(groupPublicKey, commitments, message, shares)
-			if err != nil {
-				t.Fatalf("Aggregate failed for message %d: %v", i, err)
-			}
-
-			// Verification
-			err = aggregator.Verify(message, signature, groupPublicKey)
-			if err != nil {
-				t.Errorf("Signature verification failed for message %d: %v", i, err)
-			}
-
-			// Verify wrong message fails
-			wrongMessage := append(message, byte(0xFF))
-			err = aggregator.Verify(wrongMessage, signature, groupPublicKey)
-			if err == nil {
-				t.Errorf("Signature should not verify for wrong message %d", i)
-			}
+			{},
+			{0x00, 0x01, 0x02, 0xFF},
+		} {
+			signature := g.sign(t, message, 1, 2)
+			g.requireVerifies(t, message, signature)
+			g.requireRejected(t, slices.Concat(message, []byte{0xFF}), signature)
 		}
 	})
 
-	t.Run("ConcurrentSigningSessions", func(t *testing.T) {
-		// RFC 9591 Section 5: Test that multiple concurrent signing sessions
-		// produce different signatures (due to different nonces)
-
-		// Setup
-		participantIDs := []frost.Identifier{1, 2, 3}
-		keyPackages, groupPublicKey, err := dealer.GenerateShares(nil, 2, 3, participantIDs)
-		if err != nil {
-			t.Fatalf("GenerateShares failed: %v", err)
-		}
-
-		participantsMap := make(map[frost.Identifier]signing.Participant)
-		for i, pkg := range keyPackages {
-			participantsMap[participantIDs[i]] = signing.NewParticipant(pkg, suite)
-		}
-
-		aggregator := signing.NewAggregator(suite, 2)
+	t.Run("InterleavedSigningSessions", func(t *testing.T) {
+		// Section 5: the commitments of round one are for one use, so two
+		// sessions that overlap have their own nonces and both complete
 		message := []byte("Same message, different sessions")
+		g := newSigningGroup(t, suite, 2, 3)
 
-		// Session 1
-		noncesMap1 := make(map[frost.Identifier]frost.SigningNonces)
-		commitments1 := make(frost.CommitmentList, 0, 2)
+		nonces1, commitments1 := g.roundOne(t, 1, 2)
+		nonces2, commitments2 := g.roundOne(t, 1, 2)
+		signature2 := g.aggregate(t, message, commitments2, g.roundTwo(t, nonces2, message, commitments2))
+		signature1 := g.aggregate(t, message, commitments1, g.roundTwo(t, nonces1, message, commitments1))
 
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participantsMap[id].RoundOne()
-			if err != nil {
-				t.Fatalf("Session 1 RoundOne failed: %v", err)
-			}
-			noncesMap1[id] = nonces
-			commitments1 = append(commitments1, comm)
-		}
-
-		sort.Slice(commitments1, func(i, j int) bool {
-			return commitments1[i].Identifier < commitments1[j].Identifier
-		})
-
-		shares1 := make([]frost.SignatureShare, 0, 2)
-		for _, id := range []frost.Identifier{1, 2} {
-			share, err := participantsMap[id].RoundTwo(noncesMap1[id], message, commitments1)
-			if err != nil {
-				t.Fatalf("Session 1 RoundTwo failed: %v", err)
-			}
-			shares1 = append(shares1, share)
-		}
-
-		signature1, err := aggregator.Aggregate(groupPublicKey, commitments1, message, shares1)
-		if err != nil {
-			t.Fatalf("Session 1 Aggregate failed: %v", err)
-		}
-
-		// Session 2 (same message, different nonces)
-		noncesMap2 := make(map[frost.Identifier]frost.SigningNonces)
-		commitments2 := make(frost.CommitmentList, 0, 2)
-
-		for _, id := range []frost.Identifier{1, 2} {
-			nonces, comm, err := participantsMap[id].RoundOne()
-			if err != nil {
-				t.Fatalf("Session 2 RoundOne failed: %v", err)
-			}
-			noncesMap2[id] = nonces
-			commitments2 = append(commitments2, comm)
-		}
-
-		sort.Slice(commitments2, func(i, j int) bool {
-			return commitments2[i].Identifier < commitments2[j].Identifier
-		})
-
-		shares2 := make([]frost.SignatureShare, 0, 2)
-		for _, id := range []frost.Identifier{1, 2} {
-			share, err := participantsMap[id].RoundTwo(noncesMap2[id], message, commitments2)
-			if err != nil {
-				t.Fatalf("Session 2 RoundTwo failed: %v", err)
-			}
-			shares2 = append(shares2, share)
-		}
-
-		signature2, err := aggregator.Aggregate(groupPublicKey, commitments2, message, shares2)
-		if err != nil {
-			t.Fatalf("Session 2 Aggregate failed: %v", err)
-		}
-
-		// Verify both signatures are valid
-		if err := aggregator.Verify(message, signature1, groupPublicKey); err != nil {
-			t.Error("Signature 1 should verify")
-		}
-		if err := aggregator.Verify(message, signature2, groupPublicKey); err != nil {
-			t.Error("Signature 2 should verify")
-		}
-
-		// Verify signatures are different (different R due to different nonces)
+		g.requireVerifies(t, message, signature1)
+		g.requireVerifies(t, message, signature2)
 		if signature1.R.Equal(signature2.R) {
 			t.Error("Different sessions should produce signatures with different R values")
 		}
-
-		// Even if R is the same (extremely unlikely), Z should be different
-		if signature1.R.Equal(signature2.R) && signature1.Z.Equal(signature2.Z) {
-			t.Error("Different sessions should never produce identical signatures")
+		if signature1.Z.Equal(signature2.Z) {
+			t.Error("Different sessions should produce signatures with different Z values")
 		}
 	})
 
 	t.Run("CoordinatorIntegration", func(t *testing.T) {
-		// RFC 9591 Section 5: the Coordinator keeps no nonces between rounds, so only RequestCommitments is tested.
-
-		// Setup
-		participantIDs := []frost.Identifier{1, 2, 3}
-		keyPackages, groupPublicKey, err := dealer.GenerateShares(nil, 2, 3, participantIDs)
-		if err != nil {
-			t.Fatalf("GenerateShares failed: %v", err)
-		}
-
-		// Create participants
-		participantsMap := make(map[frost.Identifier]signing.Participant)
-		for i, pkg := range keyPackages {
-			participantsMap[participantIDs[i]] = signing.NewParticipant(pkg, suite)
-		}
-
-		// Create aggregator and coordinator
-		aggregator := signing.NewAggregator(suite, 2)
-		coordinator := signing.NewCoordinatorWithPublicKey(suite, participantsMap, aggregator, groupPublicKey)
-
+		// Section 5: the Coordinator determines the participants, coordinates
+		// the rounds and aggregates the shares
 		message := []byte("Coordinator test message")
+		g := newSigningGroup(t, suite, 2, 3)
+		coordinator := signing.NewCoordinatorWithPublicKey(suite, g.participants, g.aggregator, g.publicKey)
 
-		// Test RequestCommitments (this works correctly)
+		commitments, err := coordinator.RequestCommitments([]frost.Identifier{2, 1}, message)
+		if err != nil {
+			t.Fatalf("RequestCommitments failed: %v", err)
+		}
+		if len(commitments) != 2 || commitments[0].Identifier != 1 || commitments[1].Identifier != 2 {
+			t.Fatalf("Commitments are not those of participants 1 and 2 in ascending order: %v", commitments)
+		}
+		shares, err := coordinator.RequestSignatureShares(commitments, message)
+		if err != nil {
+			t.Fatalf("RequestSignatureShares failed: %v", err)
+		}
+		g.requireVerifies(t, message, g.aggregate(t, message, commitments, shares))
+
+		signature, err := coordinator.Sign([]frost.Identifier{1, 3}, message)
+		if err != nil {
+			t.Fatalf("Sign failed: %v", err)
+		}
+		g.requireVerifies(t, message, signature)
+	})
+}
+
+func TestSection5_NonceReuseAttack(t *testing.T) {
+	suite := ristretto255_sha512.New()
+	g := newSigningGroup(t, suite, 2, 2)
+
+	t.Run("ReuseRevealsKeyShare", func(t *testing.T) {
+		// Section 5.2: a participant MUST NOT use the nonce as input more than
+		// once to sign. Three shares with the same nonces are three linear
+		// equations in hiding_nonce, binding_nonce and lambda_i * sk_i.
+		nonces, commitments := g.roundOne(t, 1, 2)
+
+		var shares, factors, challenges [3]group.Scalar
+		var lambda group.Scalar
+		for i, msg := range [][]byte{[]byte("First message"), []byte("Second message"), []byte("Third message")} {
+			reused := g.roundTwo(t, nonces, msg, commitments)
+			g.requireVerifies(t, msg, g.aggregate(t, msg, commitments, reused))
+
+			values := g.deriveSignValues(t, msg, commitments)
+			shares[i] = reused[0].SignatureShare
+			factors[i] = values.bindingFactors[1]
+			challenges[i] = values.challenge
+			lambda = values.lambdas[1]
+		}
+
+		// Subtracting two equations removes the hiding nonce, and combining the
+		// two differences removes the binding nonce.
+		share12, share13 := shares[0].Sub(shares[1]), shares[0].Sub(shares[2])
+		factor12, factor13 := factors[0].Sub(factors[1]), factors[0].Sub(factors[2])
+		challenge12, challenge13 := challenges[0].Sub(challenges[1]), challenges[0].Sub(challenges[2])
+		numerator := share12.Mul(factor13).Sub(share13.Mul(factor12))
+		denominator := challenge12.Mul(factor13).Sub(challenge13.Mul(factor12)).Mul(lambda)
+
+		if !numerator.Mul(invert(t, denominator)).Equal(g.keyPackages[1].SecretShare) {
+			t.Error("The key share was not recovered from the reused nonces")
+		}
+	})
+
+	t.Run("CoordinatorUsesNoncesOnce", func(t *testing.T) {
+		// Section 5.1: the nonces MUST NOT be used in more than one invocation
+		// of sign
+		coordinator := signing.NewCoordinatorWithPublicKey(suite, g.participants, g.aggregator, g.publicKey)
+		message := []byte("First message")
+
 		commitments, err := coordinator.RequestCommitments([]frost.Identifier{1, 2}, message)
 		if err != nil {
-			t.Fatalf("Coordinator.RequestCommitments failed: %v", err)
+			t.Fatalf("RequestCommitments failed: %v", err)
 		}
-
-		if len(commitments) != 2 {
-			t.Errorf("Expected 2 commitments, got %d", len(commitments))
+		if _, err := coordinator.RequestSignatureShares(commitments, message); err != nil {
+			t.Fatalf("RequestSignatureShares failed: %v", err)
 		}
-
-		// Verify commitments are properly sorted
-		if commitments[0].Identifier > commitments[1].Identifier {
-			t.Error("Commitments should be sorted by identifier")
+		_, err = coordinator.RequestSignatureShares(commitments, []byte("Second message"))
+		if !errors.Is(err, frost.ErrInvalidNonce) {
+			t.Errorf("Second use of the commitments returned %v, want ErrInvalidNonce", err)
 		}
-
-		// The Coordinator keeps no nonce state between rounds, so Sign is not tested.
-		t.Log("Coordinator.RequestCommitments works correctly. Full Sign() integration requires nonce state management.")
 	})
 }
 
-// TestSection5_NonceReuseAttack tests that nonce reuse is prevented
-func TestSection5_NonceReuseAttack(t *testing.T) {
-	// RFC 9591 Section 5.1: "The nonce values produced by this function MUST NOT
-	// be used in more than one invocation of sign"
-
-	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-
-	participantIDs := []frost.Identifier{1, 2}
-	keyPackages, groupPublicKey, err := dealer.GenerateShares(nil, 2, 2, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
-
-	participant1 := signing.NewParticipant(keyPackages[0], suite)
-	participant2 := signing.NewParticipant(keyPackages[1], suite)
-
-	// Generate nonces once
-	nonces1, comm1, _ := participant1.RoundOne()
-	nonces2, comm2, _ := participant2.RoundOne()
-
-	commitments := frost.CommitmentList{comm1, comm2}
-	sort.Slice(commitments, func(i, j int) bool {
-		return commitments[i].Identifier < commitments[j].Identifier
-	})
-
-	message1 := []byte("First message")
-	message2 := []byte("Second message")
-
-	// Sign first message with nonces
-	share1_msg1, err := participant1.RoundTwo(nonces1, message1, commitments)
-	if err != nil {
-		t.Fatalf("RoundTwo failed: %v", err)
-	}
-	share2_msg1, err := participant2.RoundTwo(nonces2, message1, commitments)
-	if err != nil {
-		t.Fatalf("RoundTwo failed: %v", err)
-	}
-
-	aggregator := signing.NewAggregator(suite, 2)
-	sig1, err := aggregator.Aggregate(groupPublicKey, commitments, message1,
-		[]frost.SignatureShare{share1_msg1, share2_msg1})
-	if err != nil {
-		t.Fatalf("Aggregate failed: %v", err)
-	}
-
-	// Verify first signature
-	if err := aggregator.Verify(message1, sig1, groupPublicKey); err != nil {
-		t.Error("First signature should verify")
-	}
-
-	// Attempt to reuse the same nonces for a different message
-	// This should produce an invalid signature
-	share1_msg2, err := participant1.RoundTwo(nonces1, message2, commitments)
-	if err != nil {
-		t.Fatalf("RoundTwo failed: %v", err)
-	}
-	share2_msg2, err := participant2.RoundTwo(nonces2, message2, commitments)
-	if err != nil {
-		t.Fatalf("RoundTwo failed: %v", err)
-	}
-
-	sig2, err := aggregator.Aggregate(groupPublicKey, commitments, message2,
-		[]frost.SignatureShare{share1_msg2, share2_msg2})
-	if err != nil {
-		t.Fatalf("Aggregate failed: %v", err)
-	}
-
-	// The signature might technically be valid, but this demonstrates why nonce
-	// reuse is dangerous. In practice, with nonce reuse and knowledge of both
-	// signatures, an attacker could potentially recover the secret key.
-	// This test documents the behavior rather than prevents it (prevention
-	// requires careful state management by the implementation).
-
-	// Verify that if somehow the same nonces are used, we at least get
-	// different signature shares for different messages
-	if share1_msg1.SignatureShare.Equal(share1_msg2.SignatureShare) {
-		t.Error("Same nonces with different messages should produce different signature shares")
-	}
-
-	// Both signatures might verify, but this is a security vulnerability
-	// The implementation should enforce nonce uniqueness at the state management level
-	err1 := aggregator.Verify(message1, sig1, groupPublicKey)
-	err2 := aggregator.Verify(message2, sig2, groupPublicKey)
-
-	if err1 == nil && err2 == nil {
-		// Both verify - this is the dangerous scenario that nonce reuse can lead to
-		t.Log("WARNING: Nonce reuse produced two valid signatures - this demonstrates the security risk")
-	}
-}
-
-// TestSection5_SignatureUniqueness tests that each signing session produces unique signatures
 func TestSection5_SignatureUniqueness(t *testing.T) {
-	// RFC 9591 Section 5: Verify that unique nonces lead to unique signatures
-
-	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-
-	participantIDs := []frost.Identifier{1, 2}
-	keyPackages, groupPublicKey, err := dealer.GenerateShares(nil, 2, 2, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
-
-	participants := make(map[frost.Identifier]signing.Participant)
-	for i, pkg := range keyPackages {
-		participants[participantIDs[i]] = signing.NewParticipant(pkg, suite)
-	}
-
-	aggregator := signing.NewAggregator(suite, 2)
+	// Section 5.1: every session has fresh nonces, so signatures of one message
+	// by the same participants differ
+	const sessions = 10
+	g := newSigningGroup(t, ristretto255_sha512.New(), 2, 2)
 	message := []byte("Same message")
 
-	// Generate 10 signatures for the same message
-	signatures := make([]frost.Signature, 10)
 	rValues := make(map[string]bool)
-	sigBytes := make(map[string]bool)
-
-	for i := 0; i < 10; i++ {
-		// Round 1
-		noncesMap := make(map[frost.Identifier]frost.SigningNonces)
-		commitments := make(frost.CommitmentList, 0, 2)
-
-		for _, id := range participantIDs {
-			nonces, comm, err := participants[id].RoundOne()
-			if err != nil {
-				t.Fatalf("RoundOne failed: %v", err)
-			}
-			noncesMap[id] = nonces
-			commitments = append(commitments, comm)
-		}
-
-		sort.Slice(commitments, func(i, j int) bool {
-			return commitments[i].Identifier < commitments[j].Identifier
-		})
-
-		// Round 2
-		shares := make([]frost.SignatureShare, 0, 2)
-		for _, id := range participantIDs {
-			share, err := participants[id].RoundTwo(noncesMap[id], message, commitments)
-			if err != nil {
-				t.Fatalf("RoundTwo failed: %v", err)
-			}
-			shares = append(shares, share)
-		}
-
-		// Aggregate
-		sig, err := aggregator.Aggregate(groupPublicKey, commitments, message, shares)
-		if err != nil {
-			t.Fatalf("Aggregate failed: %v", err)
-		}
-
-		signatures[i] = sig
-
-		// Track R values and full signatures
-		rBytes := sig.R.Bytes()
-		rKey := string(rBytes)
-		if rValues[rKey] {
-			t.Error("Duplicate R value found - nonces may not be unique")
-		}
-		rValues[rKey] = true
-
-		fullSigBytes := append(rBytes, sig.Z.Bytes()...)
-		sigKey := string(fullSigBytes)
-		if sigBytes[sigKey] {
-			t.Error("Duplicate signature found - this should never happen")
-		}
-		sigBytes[sigKey] = true
-
-		// Verify signature
-		if err := aggregator.Verify(message, sig, groupPublicKey); err != nil {
-			t.Errorf("Signature %d verification failed: %v", i, err)
-		}
+	zValues := make(map[string]bool)
+	for range sessions {
+		signature := g.sign(t, message, 1, 2)
+		g.requireVerifies(t, message, signature)
+		rValues[string(signature.R.Bytes())] = true
+		zValues[string(signature.Z.Bytes())] = true
 	}
-
-	// Verify all signatures are unique
-	for i := 0; i < len(signatures); i++ {
-		for j := i + 1; j < len(signatures); j++ {
-			if bytes.Equal(signatures[i].R.Bytes(), signatures[j].R.Bytes()) &&
-				bytes.Equal(signatures[i].Z.Bytes(), signatures[j].Z.Bytes()) {
-				t.Errorf("Signatures %d and %d are identical", i, j)
-			}
-		}
+	if len(rValues) != sessions || len(zValues) != sessions {
+		t.Errorf("%d signatures have %d different R and %d different Z values", sessions, len(rValues), len(zValues))
 	}
-
-	t.Logf("Generated %d unique signatures for the same message", len(signatures))
 }
