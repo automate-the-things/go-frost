@@ -42,15 +42,14 @@ check() {
 # shellcheck disable=SC2016
 {
   check build 'go build' -tags '' '-ldflags="-X main.Version=$VERSION" -o frost ./cmd/frost'
-  check test 'go list' -tags '' "-f '{{if .TestGoFiles}}{{.ImportPath}}{{end}}' ./pkg/... | \\"
-  check test $'\txargs -r go test' -tags '' '-v -race -timeout 60s'
+  check test 'go test' -tags '' '-v -race -timeout 5m ./pkg/... ./cmd/...'
   check coverage 'go test' -tags '' '-race -coverprofile=./coverage/coverage.out -covermode=atomic ./pkg/...'
   check integration-test 'go test' -tags integration '-race -timeout 300s ./test/transport/'
   check vet 'go vet' -tags '' './pkg/...'
-  check lint '$(go env GOPATH)/bin/golangci-lint run' --build-tags '' '--timeout=5m ./...'
-  check staticcheck '$(go env GOPATH)/bin/staticcheck' -tags '' './...'
-  check security '$(go env GOPATH)/bin/gosec' -tags '' '-quiet -exclude=G101,G104,G115,G304,G306,G404 ./...'
-  check security '$(go env GOPATH)/bin/govulncheck' -tags '' './...'
+  check lint '"$dir/golangci-lint" run' --build-tags '' '--timeout=5m ./...'
+  check staticcheck '"$dir/staticcheck"' -tags '' './...'
+  check security '"$dir/gosec"' -tags '' '-quiet -exclude=G101,G104,G115,G304,G306,G404 ./...'
+  check security '"$dir/govulncheck"' -tags '' './...'
 }
 
 if [ "$failures" -gt 0 ]; then
