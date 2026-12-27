@@ -2,9 +2,9 @@ package suites_test
 
 import (
 	"bytes"
+	"crypto/fips140"
 	"encoding/hex"
 	"errors"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -147,8 +147,13 @@ var suitePins = []suitePin{
 	},
 }
 
+// getSuite returns the suite, or skips the calling test when FIPS 140-3
+// enforcement refuses it. Call it from a subtest when other suites follow.
 func getSuite(t *testing.T, id ciphersuite.CiphersuiteID) ciphersuite.Ciphersuite {
 	t.Helper()
+	if fips140.Enforced() && !suites.FIPSSelectable(id) {
+		t.Skipf("%s is refused under fips140=only", id)
+	}
 	cs, err := suites.Get(id)
 	if err != nil {
 		t.Fatalf("Get(%q): %v", id, err)
@@ -161,36 +166,38 @@ func TestHashOutputs(t *testing.T) {
 		return func(data []byte) []byte { return h(data).Bytes() }
 	}
 	for _, pin := range suitePins {
-		cs := getSuite(t, pin.id)
-		hashes := map[string]func([]byte) []byte{
-			"H1":   scalarBytes(cs.H1),
-			"H2":   scalarBytes(cs.H2),
-			"H3":   scalarBytes(cs.H3),
-			"H4":   cs.H4,
-			"H5":   cs.H5,
-			"HDKG": scalarBytes(cs.HDKG),
-			"HID":  scalarBytes(cs.HID),
-		}
-		if len(pin.hashes) != len(hashes) {
-			t.Errorf("%s: %d hash functions pinned, want %d", pin.id, len(pin.hashes), len(hashes))
-		}
-		for _, h := range pin.hashes {
-			t.Run(string(pin.id)+"/"+h.name, func(t *testing.T) {
-				for _, tt := range []struct {
-					name  string
-					input []byte
-					want  string
-				}{
-					{"input", []byte(pinnedInput), h.input},
-					{"empty", []byte{}, h.empty},
-					{"nil", nil, h.empty},
-				} {
-					if got := hex.EncodeToString(hashes[h.name](tt.input)); got != tt.want {
-						t.Errorf("%s = %s, want %s", tt.name, got, tt.want)
+		t.Run(string(pin.id), func(t *testing.T) {
+			cs := getSuite(t, pin.id)
+			hashes := map[string]func([]byte) []byte{
+				"H1":   scalarBytes(cs.H1),
+				"H2":   scalarBytes(cs.H2),
+				"H3":   scalarBytes(cs.H3),
+				"H4":   cs.H4,
+				"H5":   cs.H5,
+				"HDKG": scalarBytes(cs.HDKG),
+				"HID":  scalarBytes(cs.HID),
+			}
+			if len(pin.hashes) != len(hashes) {
+				t.Errorf("%d hash functions pinned, want %d", len(pin.hashes), len(hashes))
+			}
+			for _, h := range pin.hashes {
+				t.Run(h.name, func(t *testing.T) {
+					for _, tt := range []struct {
+						name  string
+						input []byte
+						want  string
+					}{
+						{"input", []byte(pinnedInput), h.input},
+						{"empty", []byte{}, h.empty},
+						{"nil", nil, h.empty},
+					} {
+						if got := hex.EncodeToString(hashes[h.name](tt.input)); got != tt.want {
+							t.Errorf("%s = %s, want %s", tt.name, got, tt.want)
+						}
 					}
-				}
-			})
-		}
+				})
+			}
+		})
 	}
 }
 
@@ -211,53 +218,55 @@ func TestVerifySignatureResults(t *testing.T) {
 	)
 
 	for _, pin := range suitePins {
-		cs := getSuite(t, pin.id)
-		g := cs.Group()
-		key, err := g.DeserializeElement(mustDecodeHex(t, pin.publicKey))
-		if err != nil {
-			t.Fatalf("%s: public key: %v", pin.id, err)
-		}
-		signature := mustDecodeHex(t, pin.signature)
-		r, z := signature[:g.ElementLength()], signature[g.ElementLength():]
-		badR, identityR := mustDecodeHex(t, pin.badR), mustDecodeHex(t, pin.identityR)
-		badZ := bytes.Repeat([]byte{0xff}, len(z))
-		badRWant := frost.NewVerificationError("signature", "failed to deserialize R", pin.badRErr)
+		t.Run(string(pin.id), func(t *testing.T) {
+			cs := getSuite(t, pin.id)
+			g := cs.Group()
+			key, err := g.DeserializeElement(mustDecodeHex(t, pin.publicKey))
+			if err != nil {
+				t.Fatalf("public key: %v", err)
+			}
+			signature := mustDecodeHex(t, pin.signature)
+			r, z := signature[:g.ElementLength()], signature[g.ElementLength():]
+			badR, identityR := mustDecodeHex(t, pin.badR), mustDecodeHex(t, pin.identityR)
+			badZ := bytes.Repeat([]byte{0xff}, len(z))
+			badRWant := frost.NewVerificationError("signature", "failed to deserialize R", pin.badRErr)
 
-		for _, tt := range []struct {
-			name      string
-			message   string
-			signature []byte
-			key       group.Element
-			want      error
-			text      string
-		}{
-			{"valid", pinnedMessage, signature, key, nil, ""},
-			{"changed message", pinnedMessage + ".", signature, key, mismatch, mismatchText},
-			{"changed z", pinnedMessage, slices.Concat(r, g.NewScalar().Bytes()), key, mismatch, mismatchText},
-			{"nil signature", pinnedMessage, nil, key, invalidLength, invalidLengthText},
-			{"one byte short", pinnedMessage, signature[:len(signature)-1], key, invalidLength, invalidLengthText},
-			{"one byte long", pinnedMessage, slices.Concat(signature, []byte{0}), key, invalidLength, invalidLengthText},
-			{"nil key", pinnedMessage, signature, nil, nilKey, nilKeyText},
-			{"nil key before length", pinnedMessage, nil, nil, nilKey, nilKeyText},
-			{"identity key", pinnedMessage, signature, g.Identity(), identityKey, identityKeyText},
-			{"identity key before length", pinnedMessage, nil, g.Identity(), identityKey, identityKeyText},
-			{"bad R", pinnedMessage, slices.Concat(badR, z), key, badRWant, badRText + pin.badRErr.Error()},
-			{"bad R before bad z", pinnedMessage, slices.Concat(badR, badZ), key, badRWant, badRText + pin.badRErr.Error()},
-			{
-				"identity R", pinnedMessage, slices.Concat(identityR, z), key,
-				frost.NewVerificationError("signature", "failed to deserialize R", pin.identityRErr),
-				badRText + pin.identityRErr.Error(),
-			},
-			{
-				"bad z", pinnedMessage, slices.Concat(r, badZ), key,
-				frost.NewVerificationError("signature", "failed to deserialize z", pin.badZErr),
-				badZText + pin.badZErr.Error(),
-			},
-		} {
-			t.Run(string(pin.id)+"/"+tt.name, func(t *testing.T) {
-				checkError(t, cs.VerifySignature([]byte(tt.message), tt.signature, tt.key), tt.want, tt.text)
-			})
-		}
+			for _, tt := range []struct {
+				name      string
+				message   string
+				signature []byte
+				key       group.Element
+				want      error
+				text      string
+			}{
+				{"valid", pinnedMessage, signature, key, nil, ""},
+				{"changed message", pinnedMessage + ".", signature, key, mismatch, mismatchText},
+				{"changed z", pinnedMessage, slices.Concat(r, g.NewScalar().Bytes()), key, mismatch, mismatchText},
+				{"nil signature", pinnedMessage, nil, key, invalidLength, invalidLengthText},
+				{"one byte short", pinnedMessage, signature[:len(signature)-1], key, invalidLength, invalidLengthText},
+				{"one byte long", pinnedMessage, slices.Concat(signature, []byte{0}), key, invalidLength, invalidLengthText},
+				{"nil key", pinnedMessage, signature, nil, nilKey, nilKeyText},
+				{"nil key before length", pinnedMessage, nil, nil, nilKey, nilKeyText},
+				{"identity key", pinnedMessage, signature, g.Identity(), identityKey, identityKeyText},
+				{"identity key before length", pinnedMessage, nil, g.Identity(), identityKey, identityKeyText},
+				{"bad R", pinnedMessage, slices.Concat(badR, z), key, badRWant, badRText + pin.badRErr.Error()},
+				{"bad R before bad z", pinnedMessage, slices.Concat(badR, badZ), key, badRWant, badRText + pin.badRErr.Error()},
+				{
+					"identity R", pinnedMessage, slices.Concat(identityR, z), key,
+					frost.NewVerificationError("signature", "failed to deserialize R", pin.identityRErr),
+					badRText + pin.identityRErr.Error(),
+				},
+				{
+					"bad z", pinnedMessage, slices.Concat(r, badZ), key,
+					frost.NewVerificationError("signature", "failed to deserialize z", pin.badZErr),
+					badZText + pin.badZErr.Error(),
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					checkError(t, cs.VerifySignature([]byte(tt.message), tt.signature, tt.key), tt.want, tt.text)
+				})
+			}
+		})
 	}
 }
 
@@ -265,8 +274,10 @@ func TestVerifySignatureResults(t *testing.T) {
 // identity of the innermost one, and the text.
 func checkError(t *testing.T, got, want error, text string) {
 	t.Helper()
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("error = %#v, want %#v", got, want)
+	for g, w := got, want; g != nil || w != nil; g, w = errors.Unwrap(g), errors.Unwrap(w) {
+		if !sameError(g, w) {
+			t.Fatalf("error = %#v, want %#v (in chain: %#v, want %#v)", got, want, g, w)
+		}
 	}
 	if want == nil {
 		return
@@ -276,6 +287,31 @@ func checkError(t *testing.T, got, want error, text string) {
 	}
 	if g, w := innermost(got), innermost(want); g != w {
 		t.Errorf("innermost error = %p, want %p", g, w)
+	}
+}
+
+// sameError compares one link of an error chain: the concrete type and every
+// field except the wrapped error, or the identity for any other type.
+func sameError(got, want error) bool {
+	switch w := want.(type) {
+	case *frost.ParameterError:
+		g, ok := got.(*frost.ParameterError)
+		if !ok || g == nil {
+			return false
+		}
+		gotFields, wantFields := *g, *w
+		gotFields.Err, wantFields.Err = nil, nil
+		return gotFields == wantFields
+	case *frost.VerificationError:
+		g, ok := got.(*frost.VerificationError)
+		if !ok || g == nil {
+			return false
+		}
+		gotFields, wantFields := *g, *w
+		gotFields.Err, wantFields.Err = nil, nil
+		return gotFields == wantFields
+	default:
+		return got == want
 	}
 }
 
