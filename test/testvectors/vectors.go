@@ -27,7 +27,8 @@ type TestVector struct {
 	GroupPublicKey              string
 	Message                     string
 	SharePolynomialCoefficients []string
-	Participants                map[uint64]*ParticipantData
+	Participants                map[uint64]*ParticipantData // the signers, by identifier
+	NonSignerShares             map[uint64]string           // the shares of the other participants, by identifier
 	FinalSignature              string
 }
 
@@ -71,6 +72,9 @@ func Ristretto255SHA512Vector() *TestVector {
 				BindingFactor:          "f2c1bb7c33a10511158c2f1766a4a5fadf9f86f2a92692ed333128277cc31006",
 				SignatureShare:         "7cb211fe0e3d59d25db6e36b3fb32344794139602a7b24f1ae0dc4e26ad7b908",
 			},
+		},
+		NonSignerShares: map[uint64]string{
+			2: "b06fc5eac20b4f6e1b271d9df2343d843e1e1fb03c4cbb673f2872d459ce6f01",
 		},
 		FinalSignature: "fc45655fbc66bbffad654ea4ce5fdae253a49a64ace25d9adb62010dd9fb25552164141787162e5b4cab915b4aa45d94655dbb9ed7c378a53b980a0be220a802",
 	}
@@ -117,6 +121,9 @@ func Ed25519SHA512Vector() *TestVector {
 				SignatureShare:         "bd86125de990acc5e1f13781d8e32c03a9bbd4c53539bbc106058bfd14326007",
 			},
 		},
+		NonSignerShares: map[uint64]string{
+			2: "a91e66e012e4364ac9aaa405fcafd370402d9859f7b6685c07eed76bf409e80d",
+		},
 		FinalSignature: "36282629c383bb820a88b71cae937d41f2f2adfcc3d02e55507e2fb9e2dd3cbebd9d2b0844e49ae0f3fa935161e1419aab7b47d21a37ebeae1f17d4987b3160b",
 	}
 }
@@ -161,6 +168,9 @@ func Ed448SHAKE256Vector() *TestVector {
 				BindingFactor:          "236a6f7239ac2019334bad21323ec93bef2fead37bd55114356419f3fc1fb59f797f44079f28b1a64f51dd0a113f90f2c3a1c27d2faa4f1300",
 				SignatureShare:         "815434eb0b9f9242d54b8baf2141fe28976cabe5f441ccfcd5ee7cdb4b52185b02b99e6de28e2ab086c7764068c5a01b5300986b9f084f3e00",
 			},
+		},
+		NonSignerShares: map[uint64]string{
+			2: "2503d56c4f516444a45b080182b8a2ebbe4d9b2ab509f25308c88c0ea7ccdc44e2ef4fc4f63403a11b116372438a1e287265cadeff1fcb0700",
 		},
 		FinalSignature: "cd642cba59c449dad8e896a78a60e8edfcbd9040df524370891ff8077d47ce721d683874483795f0d85efcbd642c4510614328605a19c6ed806ffb773b6956419537cdfdb2b2a51948733de192dcc4b82dc31580a536db6d435e0cb3ce322fbcf9ec23362dda27092c08767e607bf2093600",
 	}
@@ -207,6 +217,9 @@ func P256SHA256Vector() *TestVector {
 				SignatureShare:         "561da3c179edbb0502d941bb3e3ace3c37d122aaa46fb54499f15f3a3331de44",
 			},
 		},
+		NonSignerShares: map[uint64]string{
+			2: "8d8e787bef0ff6c2f494ca45f4dad198c6bee01212d6c84067159c52e1863ad5",
+		},
 		FinalSignature: "026d8d434874f87bdb7bc0dfd239b2c00639044f9dcb195e9a04426f70bfa4b70d9620acac6767e8e3e3036815fca4eb3a3caa69992b902bcd3352fc34f1ac192f",
 	}
 }
@@ -251,6 +264,9 @@ func Secp256k1SHA256Vector() *TestVector {
 				BindingFactor:          "93f79041bb3fd266105be251adaeb5fd7f8b104fb554a4ba9a0becea48ddbfd7",
 				SignatureShare:         "0160fd0d388932f4826d2ebcd6b9eaba734f7c71cf25b4279a4ca2581e47b18d",
 			},
+		},
+		NonSignerShares: map[uint64]string{
+			2: "04f0feac2edcedc6ce1253b7fab8c86b856a797f44d83d82a385554e6e401984",
 		},
 		FinalSignature: "0205b6d04d3774c8929413e3c76024d54149c372d57aae62574ed74319b5ea14d0c65dde8492a7471437e6c2fe3da49b90d23f642b5c6dbe7e36089f096dd97324",
 	}
