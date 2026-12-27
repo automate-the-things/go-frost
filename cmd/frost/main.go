@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -83,6 +84,27 @@ func safeUint32ToUint16(v uint32) uint16 {
 	return uint16(v)
 }
 
+// readParticipantID converts the value of --id, exiting when it is missing or not an identifier.
+// The flag is a string so that a malformed value exits 1 like every other bad identifier.
+func readParticipantID(fs *flag.FlagSet, value string) uint16 {
+	v, err := strconv.ParseUint(value, 0, 64)
+	if value == "" || (err == nil && v == 0) {
+		fmt.Fprintf(os.Stderr, "Error: participant id is required\n")
+		fs.Usage()
+		os.Exit(1)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: invalid participant id %q, use a number from 1 to %d\n", value, math.MaxUint16)
+		os.Exit(1)
+	}
+	id, err := checkIdentifier(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: invalid participant id: %v\n", err)
+		os.Exit(1)
+	}
+	return id
+}
+
 // checkIdentifier converts a participant identifier read from a flag, refusing one outside 1-65535.
 func checkIdentifier(v uint64) (uint16, error) {
 	if v < 1 || v > math.MaxUint16 {
@@ -93,6 +115,7 @@ func checkIdentifier(v uint64) (uint16, error) {
 
 // parseSigners parses a comma-separated list of signer identifiers, refusing a
 // malformed, empty, out-of-range or repeated one. Spaces around an identifier are ignored.
+// The result is in ascending order, as the commitment list must be.
 func parseSigners(list string) ([]uint16, error) {
 	parts := strings.Split(list, ",")
 	ids := make([]uint16, 0, len(parts))
@@ -116,27 +139,50 @@ func parseSigners(list string) ([]uint16, error) {
 		seen[id] = struct{}{}
 		ids = append(ids, id)
 	}
+	slices.Sort(ids)
 	return ids, nil
 }
 
-// writeOutputFile writes data to path with owner-only permissions and reports
-// whether it created the file. A file it created is removed when the write fails.
-func writeOutputFile(path string, data []byte) (created bool, err error) {
+// createNoncesFile writes data to a new file at path with owner-only permissions.
+// It never opens an existing path, a dangling symlink included, and removes the file when the write fails.
+func createNoncesFile(path string, data []byte) (fs.FileInfo, error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600) //nolint:gosec // CLI intentionally writes user-specified files
-	created = err == nil
+	if err != nil {
+		return nil, err
+	}
+
+	info, err := f.Stat()
+	if err == nil {
+		_, err = f.Write(data)
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return nil, errors.Join(err, os.Remove(path))
+	}
+	return info, nil
+}
+
+// writeCommitmentFile writes data to path, replacing an old commitment. It refuses the
+// file described by nonces. A file it created is removed when the write fails.
+func writeCommitmentFile(path string, data []byte, nonces fs.FileInfo) error {
+	if info, err := os.Stat(path); err == nil && os.SameFile(info, nonces) {
+		return errors.New("--output and --nonces are the same file")
+	}
+
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600) //nolint:gosec // CLI intentionally writes user-specified files
+	created := err == nil
 	if errors.Is(err, fs.ErrExist) {
 		f, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600) //nolint:gosec // CLI intentionally writes user-specified files
 	}
 	if err != nil {
-		return false, err
+		return err
 	}
 
 	_, err = f.Write(data)
 	err = errors.Join(err, f.Close())
 	if err != nil && created {
-		return false, errors.Join(err, os.Remove(path))
+		err = errors.Join(err, os.Remove(path))
 	}
-	return created, err
+	return err
 }
 
 func main() {
@@ -533,7 +579,7 @@ func signCommand() {
 func commitCommand() {
 	fs := flag.NewFlagSet("commit", flag.ExitOnError)
 	keysFile := fs.String("keys", "frost-keys.json", "Input file containing key packages")
-	participantID := fs.Uint("id", 0, "Participant identifier")
+	idFlag := fs.String("id", "", "Participant `identifier`, 1 to 65535")
 	outputCommitment := fs.String("output", "", "Output file for commitment (default: commitment-{id}.json)")
 	outputNonces := fs.String("nonces", "", "Output file for private nonces (default: nonces-{id}.json)")
 	ciphersuiteFlag := addCiphersuiteFlag(fs)
@@ -559,23 +605,14 @@ func commitCommand() {
 		os.Exit(1)
 	}
 
-	if *participantID == 0 {
-		fmt.Fprintf(os.Stderr, "Error: participant id is required\n")
-		fs.Usage()
-		os.Exit(1)
-	}
-	identifier, err := checkIdentifier(uint64(*participantID))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: invalid participant id: %v\n", err)
-		os.Exit(1)
-	}
+	participantID := readParticipantID(fs, *idFlag)
 
 	// Set default output filenames if not provided
 	if *outputCommitment == "" {
-		*outputCommitment = fmt.Sprintf("commitment-%d.json", *participantID)
+		*outputCommitment = fmt.Sprintf("commitment-%d.json", participantID)
 	}
 	if *outputNonces == "" {
-		*outputNonces = fmt.Sprintf("nonces-%d.json", *participantID)
+		*outputNonces = fmt.Sprintf("nonces-%d.json", participantID)
 	}
 
 	// Read key packages
@@ -605,7 +642,7 @@ func commitCommand() {
 	// Find the participant's key package
 	var keyPackage *frost.KeyPackage
 	for _, pkg := range keysInput.KeyPackages {
-		if pkg.Identifier == identifier {
+		if pkg.Identifier == participantID {
 			secretBytes, err := pkg.SecretShare.decode()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error decoding secret share: %v\n", err)
@@ -639,7 +676,7 @@ func commitCommand() {
 	}
 
 	if keyPackage == nil {
-		fmt.Fprintf(os.Stderr, "Error: participant %d not found in key packages\n", *participantID)
+		fmt.Fprintf(os.Stderr, "Error: participant %d not found in key packages\n", participantID)
 		os.Exit(1)
 	}
 
@@ -677,7 +714,7 @@ func commitCommand() {
 		HidingNonce  secretHex `json:"hiding_nonce"`
 		BindingNonce secretHex `json:"binding_nonce"`
 	}{
-		Identifier:   identifier,
+		Identifier:   participantID,
 		HidingNonce:  newSecretHex(hidingNonceBytes),
 		BindingNonce: newSecretHex(bindingNonceBytes),
 	}
@@ -701,24 +738,27 @@ func commitCommand() {
 		os.Exit(1)
 	}
 
-	noncesCreated, err := writeOutputFile(*outputNonces, noncesData)
+	noncesInfo, err := createNoncesFile(*outputNonces, noncesData)
 	secmem.ZeroBytes(noncesData)
+	if errors.Is(err, os.ErrExist) {
+		fmt.Fprintf(os.Stderr, "Error: nonces file %s already exists; delete it once its signing round is finished or abandoned, or choose another --nonces path\n", *outputNonces)
+		os.Exit(1)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error writing nonces file: %v\n", err)
 		os.Exit(1)
 	}
 
-	if _, err := writeOutputFile(*outputCommitment, commitmentData); err != nil {
+	// This run created the nonces file, so only this run may remove it.
+	if err := writeCommitmentFile(*outputCommitment, commitmentData, noncesInfo); err != nil {
 		fmt.Fprintf(os.Stderr, "Error writing commitment file: %v\n", err)
-		if noncesCreated {
-			if err := os.Remove(*outputNonces); err != nil {
-				fmt.Fprintf(os.Stderr, "Error removing nonces file: %v\n", err)
-			}
+		if err := os.Remove(*outputNonces); err != nil {
+			fmt.Fprintf(os.Stderr, "Error removing nonces file: %v\n", err)
 		}
 		os.Exit(1)
 	}
 
-	fmt.Printf("Round 1 completed for participant %d\n", *participantID)
+	fmt.Printf("Round 1 completed for participant %d\n", participantID)
 	fmt.Printf("Commitment saved to: %s (share with coordinator)\n", *outputCommitment)
 	fmt.Printf("Nonces saved to: %s (keep private!)\n", *outputNonces)
 }
@@ -726,7 +766,7 @@ func commitCommand() {
 func signShareCommand() {
 	fs := flag.NewFlagSet("sign-share", flag.ExitOnError)
 	keysFile := fs.String("keys", "frost-keys.json", "Input file containing key packages")
-	participantID := fs.Uint("id", 0, "Participant identifier")
+	idFlag := fs.String("id", "", "Participant `identifier`, 1 to 65535")
 	noncesFile := fs.String("nonces", "", "Input file containing private nonces (default: nonces-{id}.json)")
 	commitmentsFile := fs.String("commitments", "commitments.json", "Input file containing all commitments")
 	message := fs.String("message", "", "Message to sign")
@@ -754,16 +794,7 @@ func signShareCommand() {
 		os.Exit(1)
 	}
 
-	if *participantID == 0 {
-		fmt.Fprintf(os.Stderr, "Error: participant id is required\n")
-		fs.Usage()
-		os.Exit(1)
-	}
-	identifier, err := checkIdentifier(uint64(*participantID))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: invalid participant id: %v\n", err)
-		os.Exit(1)
-	}
+	participantID := readParticipantID(fs, *idFlag)
 
 	if *message == "" {
 		fmt.Fprintf(os.Stderr, "Error: message is required\n")
@@ -773,10 +804,10 @@ func signShareCommand() {
 
 	// Set default filenames if not provided
 	if *noncesFile == "" {
-		*noncesFile = fmt.Sprintf("nonces-%d.json", *participantID)
+		*noncesFile = fmt.Sprintf("nonces-%d.json", participantID)
 	}
 	if *output == "" {
-		*output = fmt.Sprintf("share-%d.json", *participantID)
+		*output = fmt.Sprintf("share-%d.json", participantID)
 	}
 
 	suite := getCiphersuite(*ciphersuiteFlag)
@@ -806,7 +837,7 @@ func signShareCommand() {
 	// Find participant's key package
 	var keyPackage *frost.KeyPackage
 	for _, pkg := range keysInput.KeyPackages {
-		if pkg.Identifier == identifier {
+		if pkg.Identifier == participantID {
 			secretBytes, err := pkg.SecretShare.decode()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error decoding secret share: %v\n", err)
@@ -840,7 +871,7 @@ func signShareCommand() {
 	}
 
 	if keyPackage == nil {
-		fmt.Fprintf(os.Stderr, "Error: participant %d not found in key packages\n", *participantID)
+		fmt.Fprintf(os.Stderr, "Error: participant %d not found in key packages\n", participantID)
 		os.Exit(1)
 	}
 
@@ -981,7 +1012,7 @@ func signShareCommand() {
 	noncesInput.HidingNonce.zero()
 	noncesInput.BindingNonce.zero()
 
-	fmt.Printf("Round 2 completed for participant %d\n", *participantID)
+	fmt.Printf("Round 2 completed for participant %d\n", participantID)
 	fmt.Printf("Signature share saved to: %s\n", *output)
 }
 

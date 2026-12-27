@@ -13,7 +13,7 @@ assume it is on your `PATH`.
 | Verb | Run by | Purpose |
 |---|---|---|
 | [`keygen`](#keygen) | dealer | Generate the key shares |
-| [`sign`](#sign) | one machine holding the shares | Sign with two shares in one step, for local testing |
+| [`sign`](#sign) | one machine holding the shares | Sign with several shares in one step, for local testing |
 | [`commit`](#commit) | each signer | Round 1: create nonces and a commitment |
 | [`collect-commitments`](#collect-commitments) | coordinator | Combine the commitment files |
 | [`sign-share`](#sign-share) | each signer | Round 2: create a signature share |
@@ -37,8 +37,8 @@ the verb's flags.
 | Code | Meaning |
 |---|---|
 | 0 | Success, or `--help` |
-| 1 | No verb, an unknown verb, a missing required flag, or a failed operation, including a signature that does not verify |
-| 2 | An unknown flag, a value that does not parse as the flag's type, or an `--id` or `--signers` identifier outside the 16-bit range (the command stops with a Go panic) |
+| 1 | No verb, an unknown verb, a missing required flag, an `--id` or `--signers` value that is not valid, or a failed operation, including a signature that does not verify |
+| 2 | An unknown flag, or a value that does not parse as the flag's type |
 
 Results go to standard output as text and errors to standard error. Usage text goes to standard output, except the list of flags, which goes to standard error.
 
@@ -46,7 +46,8 @@ Results go to standard output as text and errors to standard error. Usage text g
 
 Every output file is JSON, created with mode `0600`. The mode applies only when
 the file is created: a file that already exists keeps the mode it has, so write to
-new paths.
+new paths. The nonces file is always a new file: `commit` refuses a path that
+already exists.
 
 | File | Written by | Secret |
 |---|---|---|
@@ -126,19 +127,19 @@ you would keep the whole private key.
 ## sign
 
 Runs both rounds and the aggregation in one process. It reads the secret shares of
-both signers, so it is for local testing. To keep the shares apart, use `commit`,
+every signer, so it is for local testing. To keep the shares apart, use `commit`,
 `sign-share` and `aggregate`.
 
 | Flag | Type | Default | Required | Meaning |
 |---|---|---|---|---|
-| `--keys` | string | `frost-keys.json` | No | Keys file with both signers' key packages |
+| `--keys` | string | `frost-keys.json` | No | Keys file with every signer's key package |
 | `--message` | string | none | Yes | Message to sign |
-| `--signers` | string | `1,2` | No | Exactly two different participant identifiers, lower one first |
+| `--signers` | string | `1,2` | No | Comma-separated participant identifiers, all different, in any order |
 | `--output` | string | `frost-signature.json` | No | Signature file to write |
 | `--ciphersuite` | string | see [above](#--ciphersuite) | No | Ciphersuite |
 
-`sign` takes exactly two signers, so it works only with keys generated with
-`--min 2`. For a larger signer set, use `commit`, `sign-share` and `aggregate`.
+`sign` uses every signer in the list. List at least as many as the `--min` the
+keys were generated with.
 
 ```bash
 frost sign --keys keys.json --message "Hello FROST" --signers 1,3 --output sig.json
@@ -155,7 +156,7 @@ Round 1. Creates one participant's nonces and the commitment to them.
 | `--keys` | string | `frost-keys.json` | No | File with this participant's key package |
 | `--id` | unsigned integer | none | Yes | Participant identifier, 1 to 65535 |
 | `--output` | string | `commitment-<id>.json` | No | Commitment file to write |
-| `--nonces` | string | `nonces-<id>.json` | No | Nonces file to write |
+| `--nonces` | string | `nonces-<id>.json` | No | Nonces file to create; the path must not exist |
 | `--ciphersuite` | string | see [above](#--ciphersuite) | No | Ciphersuite |
 
 ```bash
@@ -164,6 +165,12 @@ frost commit --keys participant-1.json --id 1
 
 Send the commitment file to the coordinator. It holds `identifier`,
 `hiding_commitment` and `binding_commitment`.
+
+`commit` replaces an existing commitment file, but it never overwrites a nonces
+file. If the `--nonces` path exists, it exits 1 and changes nothing: delete the old
+file once its signing round is finished or abandoned, or choose another path.
+`--output` and `--nonces` must be different files. If the commitment cannot be
+written, `commit` removes the nonces file it created.
 
 **The nonces file is secret.** The participant must:
 
