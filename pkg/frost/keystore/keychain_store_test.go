@@ -1764,11 +1764,11 @@ func TestKeychainStore_StorageKeyNames(t *testing.T) {
 		{"key-1", "frost/keypackages/key-1.json", "frost/groups/key-1.json"},
 		{"v1.2", "frost/keypackages/v1.2.json", "frost/groups/v1.2.json"},
 		{"a/b", "frost/keypackages/a_b.json", "frost/groups/a_b.json"},
-		{"/a/", "frost/keypackages/_a_.json", "frost/groups/_a_.json"},
-		{"a..b", "frost/keypackages/a_b.json", "frost/groups/a_b.json"},
-		{"a...b", "frost/keypackages/a_.b.json", "frost/groups/a_.b.json"},
+		{"/c/", "frost/keypackages/_c_.json", "frost/groups/_c_.json"},
+		{"d..e", "frost/keypackages/d_e.json", "frost/groups/d_e.json"},
+		{"f...g", "frost/keypackages/f_.g.json", "frost/groups/f_.g.json"},
 		{"./.", "frost/keypackages/._..json", "frost/groups/._..json"},
-		{"a/../b", "frost/keypackages/a___b.json", "frost/groups/a___b.json"},
+		{"h/../i", "frost/keypackages/h___i.json", "frost/groups/h___i.json"},
 		{"../../etc/passwd", "frost/keypackages/____etc_passwd.json", "frost/groups/____etc_passwd.json"},
 	}
 
