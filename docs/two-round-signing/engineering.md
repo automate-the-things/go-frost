@@ -1,6 +1,6 @@
 # Two-Round Signing: Engineering
 
-> **Status: NORMATIVE** · Scope: go-frost · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: go-frost · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Two-round signing implements RFC 9591 Section 5. The code is in `pkg/frost/signing/`, on top of `pkg/frost/helpers/`. `pkg/frost/service/` wraps it for a process that holds every signer's key package.
@@ -139,11 +139,12 @@ Sentinel errors and wrapper types are in `pkg/frost/errors.go`. Match sentinels 
 |---|---|---|
 | Empty commitment list | `ErrEmptyCommitmentList` | |
 | Unsorted commitment list | `ErrUnsortedCommitments` | |
-| Duplicate participant in a commitment list | `ErrDuplicateParticipant` | |
+| Duplicate participant in a commitment list | `ErrDuplicateParticipant`; `ErrUnsortedCommitments` from `NewSigningPackage` | |
 | Too few shares given to an `Aggregator` | `ErrInsufficientParticipants` | |
 | Too few commitments given to `RoundTwo` | `ErrInsufficientParticipants` | `ParameterError` |
 | Missing group key, or empty `verificationShares` | `ErrInvalidParameters` | `ParameterError` |
 | No verification share for a signer | `ErrInvalidParameters` | `ParticipantError` |
+| The same, with `CheaterDetectionAllCheaters` | `ErrInvalidSignatureShare` | `SignatureShareError` |
 | Share fails its check during aggregation | `ErrInvalidSignatureShare` | `SignatureShareError` |
 | Share fails `Participant.VerifySignatureShare` | `ErrInvalidSignatureShare` | `VerificationError` |
 | Group commitment is the identity during aggregation | `ErrIdentityElement` | `VerificationError` |
