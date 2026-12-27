@@ -1,6 +1,6 @@
 # FROST Transport Tests
 
-> **Status: REFERENCE** · Last verified: 2026-12-24
+> **Status: REFERENCE** · Last verified: 2026-12-27
 > The tests in `test/transport`: what they cover, how to run them and the HTTP protocol they use.
 
 These tests run the two FROST signing rounds over HTTP. Each participant is an HTTP server with its own key package and its own loopback port. All servers and the coordinator run inside the one test process, so the tests exercise the protocol and its serialization over real connections, not separate machines.
