@@ -1,6 +1,6 @@
 # FROST Examples
 
-> **Status: REFERENCE** · Last verified: 2026-12-23
+> **Status: REFERENCE** · Last verified: 2026-12-27
 > Where to find each sample program. The contract lives in [API Reference](../api/reference.md).
 
 ## Complete programs
@@ -69,9 +69,16 @@ func main() {
 }
 ```
 
+Output:
+
+```text
+signature verified
+```
+
 ## Code in the repository
 
 - `pkg/frost/service/example_test.go`: service layer examples
+- `pkg/frost/security/errors_example_test.go`: error sanitization examples
 - `pkg/frost/signing/*_test.go`: signing protocol tests
 - `test/transport/`: signers as separate HTTP nodes
 - `test/testvectors/`: the RFC 9591 test vectors

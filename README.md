@@ -1,6 +1,6 @@
 # go-frost
 
-> **Status: REFERENCE** · Last verified: 2026-12-23
+> **Status: REFERENCE** · Last verified: 2026-12-27
 > What go-frost is, how to install it, and how to make a first signature.
 
 go-frost is a Go implementation of FROST (Flexible Round-Optimized Schnorr Threshold signatures), as specified in [RFC 9591](https://www.rfc-editor.org/rfc/rfc9591.html).
@@ -13,7 +13,6 @@ go-frost is a Go implementation of FROST (Flexible Round-Optimized Schnorr Thres
 
 **This is an alpha version** (see [VERSION](VERSION)), and no security audit of it is recorded in this repository. Assess it yourself before you protect anything of value with it.
 
-- **In the code today**: two-round signing with 5 ciphersuites, key generation by a trusted dealer or by DKG, share refresh and share repair, a service layer, a command-line tool and C bindings.
 - **Not in the code**: a network transport. Your application carries the messages between the participants.
 - **Not stable yet**: the API can change in any release before 1.0. The [CHANGELOG](CHANGELOG.md) lists the changes.
 
@@ -23,9 +22,11 @@ FROST is a threshold signature scheme that enables a threshold number of partici
 
 - Two-round signing from RFC 9591, with its 5 ciphersuites
 - Key generation by a trusted dealer or by distributed key generation (DKG)
+- Share refresh and share repair
 - A service layer with typed errors for applications that hold the key packages in one process
 - Participant, aggregator and coordinator types for signing across machines
 - Authentication, error sanitization and misbehavior tracking that the application can add
+- The `frost` command-line tool and C bindings
 - Type safe: no `unsafe` in the library packages; it is confined to the C bindings in `cmd/libfrost`
 
 ### Supported Ciphersuites
@@ -102,9 +103,23 @@ selection by name, not on the implementations.
 
 ## Install
 
+Add the library to your Go module:
+
 ```bash
 go get github.com/jeremyhahn/go-frost
 ```
+
+For a new module, follow [Installation and first signature](docs/getting-started/installation.md).
+
+To get the `frost` command, build it in a clone of the repository:
+
+```bash
+git clone https://github.com/jeremyhahn/go-frost
+cd go-frost
+make build
+```
+
+`make build` writes the binary to the repository root. Put it on your `PATH`.
 
 ### Requirements
 
@@ -166,13 +181,26 @@ func main() {
 }
 ```
 
+Save it as `main.go` in your module, then run it:
+
+```bash
+go mod tidy
+go run main.go
+```
+
+Output:
+
+```text
+Signature verified successfully!
+```
+
 ### CLI: Distributed Threshold Signing
 
 With the `frost` CLI, participants on different machines sign together. No
 participant needs a file that holds another participant's share.
 
-You need [`jq`](https://jqlang.org/) and the `frost` binary on your `PATH`.
-`make build` writes the binary to the repository root.
+You need [`jq`](https://jqlang.org/) and the `frost` binary on your `PATH`: see
+[Install](#install).
 
 This walkthrough runs on one machine, in an empty directory, with one
 subdirectory per role. Each `mv` or `cp` between subdirectories stands for
@@ -250,6 +278,21 @@ test "$(jq -r .message frost-signature.json)" = "Hello FROST" \
   && echo "Message matches"
 ```
 
+Each `frost` command prints what it did. `frost aggregate` and the verifier's
+commands print this. The signature is different in each run:
+
+```text
+Signature aggregation completed successfully
+Message: Hello FROST
+Signature: aa6fdd2c07d3e954a03221dd951c1039731d9a50991663bf408fac76e73b185016345bf9f1f2dec3ac64b0804a70edffb51fab48e40076d63d64b9c999bc510b
+Signature saved to: frost-signature.json
+Signature verification SUCCEEDED
+Message: Hello FROST
+Signature: aa6fdd2c07d3e954a03221dd951c1039731d9a50991663bf408fac76e73b185016345bf9f1f2dec3ac64b0804a70edffb51fab48e40076d63d64b9c999bc510b
+Group key matches
+Message matches
+```
+
 What each role must do:
 
 - **Dealer**: the dealer sees every share, so run `keygen` on a machine you
@@ -299,12 +342,10 @@ Documentation is in the [docs/](docs/) directory:
 
 ## Development
 
-```bash
-# Clone the repository
-git clone https://github.com/jeremyhahn/go-frost
-cd go-frost
+Run these in a clone of the repository:
 
-# Build
+```bash
+# Build the frost command
 make build
 
 # Run unit tests
