@@ -269,8 +269,7 @@ func WithSecret(secret *SecretBytes, fn func([]byte) error) error {
 	return secret.withOpen(fn)
 }
 
-// ZeroBytes overwrites a byte slice with zeros using a constant-time
-// copy to prevent compiler optimizations from eliding the write.
+// ZeroBytes overwrites b with zeros.
 func ZeroBytes(b []byte) {
 	if len(b) == 0 {
 		return
