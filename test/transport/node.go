@@ -354,10 +354,11 @@ func (n *Node) handleRoundTwo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Retrieve session
-	n.mu.RLock()
+	// Take the session out, so that its nonces serve one request only
+	n.mu.Lock()
 	session, exists := n.sessions[req.SessionID]
-	n.mu.RUnlock()
+	delete(n.sessions, req.SessionID)
+	n.mu.Unlock()
 
 	if !exists {
 		http.Error(w, "Session not found", http.StatusNotFound)

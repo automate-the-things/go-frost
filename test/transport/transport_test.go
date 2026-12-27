@@ -12,9 +12,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -134,7 +136,8 @@ func ownLoopback(t *testing.T) string {
 	return addr
 }
 
-// requireStopped fails the test unless the serving goroutine of a node has ended and its address refuses connections.
+// requireStopped fails the test unless the serving goroutine of a node has ended, its listener is closed and its address
+// refuses connections. On 127.0.0.1 another process can take over the released port, so the address is not dialed there.
 func requireStopped(t *testing.T, node *Node) {
 	t.Helper()
 	select {
@@ -142,10 +145,15 @@ func requireStopped(t *testing.T, node *Node) {
 	default:
 		t.Error("The serving goroutine still runs")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), waitTimeout)
-	defer cancel()
-	if err := node.checkHealth(ctx); !isConnRefused(err) {
-		t.Errorf("Expected a refused connection, got: %v", err)
+	if ln, ok := node.listener.(*net.TCPListener); !ok || !errors.Is(ln.SetDeadline(time.Time{}), net.ErrClosed) {
+		t.Error("The listener is still open")
+	}
+	if !strings.HasPrefix(node.Addr(), "127.0.0.1:") {
+		ctx, cancel := context.WithTimeout(t.Context(), waitTimeout)
+		defer cancel()
+		if err := node.checkHealth(ctx); !isConnRefused(err) {
+			t.Errorf("Expected a refused connection, got: %v", err)
+		}
 	}
 	if t.Failed() {
 		t.FailNow()
@@ -227,14 +235,21 @@ func listen(t *testing.T) net.Listener {
 	return ln
 }
 
-// unusedAddr returns a loopback address nothing listens on, for tests that need an unreachable peer.
-func unusedAddr(t *testing.T) string {
+// refuseDial makes the transport of a coordinator refuse connections to addr, with the error of a refused connection of
+// the platform. Connections to other addresses are real.
+func refuseDial(t *testing.T, nc *NetworkCoordinator, addr string) {
 	t.Helper()
-	ln := listen(t)
-	if err := ln.Close(); err != nil {
-		t.Fatalf("release reserved address: %v", err)
+	refused := syscall.ECONNREFUSED
+	if runtime.GOOS == "windows" {
+		refused = syscall.Errno(10061) // WSAECONNREFUSED: syscall.ECONNREFUSED has another value there
 	}
-	return ln.Addr().String()
+	var dialer net.Dialer
+	transportOf(t, nc).DialContext = func(ctx context.Context, network, target string) (net.Conn, error) {
+		if target == addr {
+			return nil, &net.OpError{Op: "dial", Net: network, Err: os.NewSyscallError("connect", refused)}
+		}
+		return dialer.DialContext(ctx, network, target)
+	}
 }
 
 // stalledAddr returns a loopback address that takes connections and never answers.
@@ -261,6 +276,19 @@ func requireVerifies(t *testing.T, nc *NetworkCoordinator, verifier frost.Identi
 	}
 }
 
+// sign calls Sign of a coordinator, bounded by callTimeout.
+func sign(nc *NetworkCoordinator, participants []frost.Identifier, message []byte) (frost.Signature, error) {
+	var signature frost.Signature
+	err := bounded("Sign", func() (err error) {
+		signature, err = nc.Sign(participants, message)
+		return err
+	})
+	if err != nil {
+		return frost.Signature{}, err
+	}
+	return signature, nil
+}
+
 // signAndVerify signs with the given participants and has the verifier node check the signature.
 func signAndVerify(
 	t *testing.T,
@@ -270,7 +298,7 @@ func signAndVerify(
 	message []byte,
 ) frost.Signature {
 	t.Helper()
-	signature, err := nc.Sign(participants, message)
+	signature, err := sign(nc, participants, message)
 	if err != nil {
 		t.Fatalf("Distributed signing failed: %v", err)
 	}
@@ -321,7 +349,7 @@ func TestMultipleDistributedSessions(t *testing.T) {
 	var wg sync.WaitGroup
 	for i, message := range messages {
 		wg.Go(func() {
-			sig, err := coordinator.Sign([]frost.Identifier{1, 2}, message)
+			sig, err := sign(coordinator, []frost.Identifier{1, 2}, message)
 			if err != nil {
 				t.Errorf("concurrent signing %d failed: %v", i, err)
 				return
@@ -389,8 +417,10 @@ func TestNodeFailureHandling(t *testing.T) {
 
 	// Try to sign with node 1 and unavailable node 2
 	addrs := addrsOf(c.nodes...)
-	addrs[2] = unusedAddr(t)
-	_, err := c.coordinator(t, addrs).Sign([]frost.Identifier{1, 2}, message)
+	addrs[2] = "127.0.0.1:1" // never dialed
+	coordinator := c.coordinator(t, addrs)
+	refuseDial(t, coordinator, addrs[2])
+	_, err := sign(coordinator, []frost.Identifier{1, 2}, message)
 	if err == nil {
 		t.Fatal("Expected signing to fail with unavailable node")
 	}
@@ -402,8 +432,8 @@ func TestNodeFailureHandling(t *testing.T) {
 	signAndVerify(t, c.coordinator(t, addrsOf(c.nodes...)), []frost.Identifier{1, 3}, 3, message)
 }
 
-// TestNetworkTimeout tests that a node that never answers ends the signing with a timeout,
-// and that signing works afterwards when every node answers.
+// TestNetworkTimeout tests that the client's timeout ends the signing with a node that never answers, long before the
+// default timeout, and that signing works afterwards when every node answers.
 func TestNetworkTimeout(t *testing.T) {
 	c := startCluster(t, 2, 3, 1, 2)
 	message := []byte("Timeout test")
@@ -414,13 +444,14 @@ func TestNetworkTimeout(t *testing.T) {
 	shortTimeoutCoordinator := c.coordinator(t, addrs)
 	shortTimeoutCoordinator.client.Timeout = 100 * time.Millisecond
 
-	_, err := shortTimeoutCoordinator.Sign(signingParticipants, message)
+	// Only the node that never answers, because on a slow machine a request to node 1 can exceed the short timeout too.
+	_, err := sign(shortTimeoutCoordinator, []frost.Identifier{2}, message)
 	if err == nil {
 		t.Fatal("Expected signing to fail with a node that never answers")
 	}
 	var netErr net.Error
-	if !errors.As(err, &netErr) || !netErr.Timeout() {
-		t.Errorf("Expected a timeout, got: %v", err)
+	if !errors.As(err, &netErr) || !netErr.Timeout() || !strings.Contains(err.Error(), "participant 2 /round1: ") {
+		t.Errorf("Expected a timeout of participant 2 in round 1, got: %v", err)
 	}
 
 	// A coordinator with the normal timeout and the real address of node 2 works
@@ -441,8 +472,8 @@ func TestSessionIsolation(t *testing.T) {
 	var sig1, sig2 frost.Signature
 	var err1, err2 error
 	var wg sync.WaitGroup
-	wg.Go(func() { sig1, err1 = coordinator1.Sign(signingParticipants, message1) })
-	wg.Go(func() { sig2, err2 = coordinator2.Sign(signingParticipants, message2) })
+	wg.Go(func() { sig1, err1 = sign(coordinator1, signingParticipants, message1) })
+	wg.Go(func() { sig2, err2 = sign(coordinator2, signingParticipants, message2) })
 	wg.Wait()
 
 	if err := errors.Join(err1, err2); err != nil {
@@ -455,6 +486,24 @@ func TestSessionIsolation(t *testing.T) {
 	// Verify signatures are different
 	if sig1.R.Equal(sig2.R) {
 		t.Error("Parallel session signatures should have different R values")
+	}
+}
+
+// TestRoundTwoTakesSessionOnce tests that a node answers only one round 2 request of a session.
+func TestRoundTwoTakesSessionOnce(t *testing.T) {
+	c := startCluster(t, 2, 3, 1, 2)
+	coordinator := c.coordinator(t, addrsOf(c.nodes...))
+	participants := []frost.Identifier{1, 2}
+	commitments, err := coordinator.collectCommitments("session", participants)
+	if err != nil {
+		t.Fatalf("Round 1 failed: %v", err)
+	}
+	if _, err := coordinator.collectSignatureShares("session", participants, []byte("first"), commitments); err != nil {
+		t.Fatalf("Round 2 failed: %v", err)
+	}
+	_, err = coordinator.collectSignatureShares("session", participants, []byte("second"), commitments)
+	if err == nil || !strings.Contains(err.Error(), "/round2: status 404: Session not found") {
+		t.Errorf("Expected an unknown session, got: %v", err)
 	}
 }
 
@@ -584,7 +633,7 @@ func TestNodeStartConcurrently(t *testing.T) {
 func TestNodeStop(t *testing.T) {
 	c := startCluster(t, 2, 3, 1)
 	node := c.nodes[0]
-	if err := node.Stop(); err != nil {
+	if err := bounded("Stop", node.Stop); err != nil {
 		t.Fatalf("Stop failed: %v", err)
 	}
 	requireStopped(t, node)
@@ -682,10 +731,10 @@ func TestNodeStartHealthCheckFails(t *testing.T) {
 			node.startupTimeout = tc.startupTimeout
 			handle(node, "/health", tc.health)
 
-			err := node.Start()
+			err := bounded("Start", node.Start)
 			if err == nil {
 				t.Cleanup(func() {
-					if err := node.Stop(); err != nil {
+					if err := bounded("Stop", node.Stop); err != nil {
 						t.Errorf("Failed to stop node: %v", err)
 					}
 				})
@@ -705,16 +754,18 @@ func TestNodeStartHealthCheckFails(t *testing.T) {
 func TestNodeStopReturnsServeError(t *testing.T) {
 	c := startCluster(t, 2, 3, 1)
 	node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
-	if err := node.Start(); err != nil {
+	if err := bounded("Start", node.Start); err != nil {
 		t.Fatalf("Failed to start node: %v", err)
 	}
 	if err := node.listener.Close(); err != nil {
 		t.Errorf("close the listener of the node: %v", err)
 	}
 	// Stop must find a server that has failed: a shutdown that comes first ends it without an error.
-	<-node.served
+	if !waitFor(node.served) {
+		t.Fatalf("The serving goroutine did not end within %v after its listener was closed", waitTimeout)
+	}
 
-	err := node.Stop()
+	err := bounded("Stop", node.Stop)
 	if !errors.Is(err, net.ErrClosed) || !strings.Contains(err.Error(), "node 2: serve: ") {
 		t.Errorf("Expected the serve error of the closed listener, got: %v", err)
 	}
@@ -753,7 +804,7 @@ func TestNodeStopClosesOpenConnections(t *testing.T) {
 		t.Fatal("The request did not reach the handler")
 	}
 
-	err = node.Stop()
+	err = bounded("Stop", node.Stop)
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "node 2: shutdown: ") {
 		t.Errorf("Expected an exceeded shutdown deadline, got: %v", err)
 	}
@@ -1012,7 +1063,7 @@ func TestSignCancelsRequests(t *testing.T) {
 	}
 
 	c := &cluster{suite: ristretto255_sha512.New(), minSigners: 2}
-	_, err := c.coordinator(t, addrs).Sign([]frost.Identifier{1, 2}, []byte("message"))
+	_, err := sign(c.coordinator(t, addrs), []frost.Identifier{1, 2}, []byte("message"))
 	if err == nil || !strings.Contains(err.Error(), "participant 2 /round1: status 500: request failed") {
 		t.Errorf("Expected the failure of participant 2, got: %v", err)
 	}
