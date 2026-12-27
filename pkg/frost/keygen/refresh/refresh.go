@@ -1,18 +1,14 @@
 // Package refresh implements key refresh for FROST.
 //
 // Key refresh allows participants to update their secret shares without changing
-// the group public key. This is useful for:
-//   - Proactive security: Periodically refreshing shares limits the window
-//     of vulnerability if a share is compromised
-//   - Adding/removing participants: Combined with share redistribution
+// the group public key. This is useful for proactive security: periodically
+// refreshing shares limits the window of vulnerability if a share is compromised.
 //
 // The refresh process works by adding shares of a "zero" polynomial to each
 // participant's existing share. Since the polynomial evaluates to zero at x=0,
 // the sum of all a_0 coefficients remains unchanged, preserving the group secret.
 //
-// Two approaches are supported:
-//  1. Trusted Dealer Refresh: A trusted party generates and distributes refresh shares
-//  2. DKG-Based Refresh: Participants jointly generate refresh shares (more secure)
+// The refresh shares are generated and distributed by a trusted dealer.
 package refresh
 
 import (

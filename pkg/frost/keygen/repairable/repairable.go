@@ -195,6 +195,7 @@ func RepairShareStep2(deltas []group.Scalar) group.Scalar {
 // Inputs:
 //   - sigmas: All sigma values received from helpers
 //   - identifier: The recovering participant's identifier
+//   - groupPublicKey: The group public key to store in the key package
 //   - commitment: The original VSS commitment (for verification)
 //   - suite: The ciphersuite to use
 //
@@ -254,8 +255,6 @@ func computeLagrangeCoefficient(
 	xi group.Scalar,
 	grp group.Group,
 ) (group.Scalar, error) {
-	polyHelper := helpers.NewPolynomialHelper(grp)
-
 	// Find xi in xCoords
 	var xiIndex = -1
 	for i, coord := range xCoords {
@@ -269,8 +268,6 @@ func computeLagrangeCoefficient(
 		return nil, frost.NewParameterError("xi", "not found in xCoords", frost.ErrInvalidParameters)
 	}
 
-	// Use the polynomial helper to compute the Lagrange coefficient
-	// We need to compute at point x instead of 0
 	// L_i(x) = product((x - x_j) / (x_i - x_j)) for all j != i
 
 	// Initialize numerator and denominator to 1
@@ -304,10 +301,6 @@ func computeLagrangeCoefficient(
 	if err != nil {
 		return nil, frost.NewParameterError("denominator", "inversion failed", err)
 	}
-
-	// If polynomial helper has DeriveInterpolatingValue, we could potentially use it
-	// but it computes at x=0. For general x, we need the above computation.
-	_ = polyHelper // Used for potential future optimization
 
 	return numerator.Mul(denominatorInv), nil
 }

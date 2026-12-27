@@ -1,7 +1,3 @@
-// Package keygen implements key generation for FROST.
-//
-// This package implements the trusted dealer key generation approach using
-// Verifiable Secret Sharing (VSS) as specified in RFC 9591 Appendix C.
 package keygen
 
 import (
