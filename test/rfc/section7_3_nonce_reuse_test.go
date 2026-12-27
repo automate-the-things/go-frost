@@ -8,6 +8,7 @@ import (
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
+	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 	"github.com/jeremyhahn/go-frost/pkg/frost/security"
 )
 
@@ -73,15 +74,28 @@ func TestSection7_3_NonceCommitmentTracking(t *testing.T) {
 }
 
 func TestSection7_3_NonceReuseDetection(t *testing.T) {
-	tracker := security.NewDefaultFrostNonceTracker()
 	commitments := trackerCommitments(t)
-	requireRecorded(t, tracker, "session", 1, commitments[0])
-	requireReuse(t, tracker, "session", 1, commitments[0])
+	recorded, fresh := commitments[0], commitments[1]
 
 	// Reuse of one of the two nonces is enough
-	hidingReused := commitments[1]
-	hidingReused.HidingNonceCommitment = commitments[0].HidingNonceCommitment
-	requireReuse(t, tracker, "session", 1, hidingReused)
+	for _, tc := range []struct {
+		name            string
+		hiding, binding group.Element
+	}{
+		{"BothReused", recorded.HidingNonceCommitment, recorded.BindingNonceCommitment},
+		{"HidingReused", recorded.HidingNonceCommitment, fresh.BindingNonceCommitment},
+		{"BindingReused", fresh.HidingNonceCommitment, recorded.BindingNonceCommitment},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := security.NewDefaultFrostNonceTracker()
+			requireRecorded(t, tracker, "session", 1, recorded)
+			requireReuse(t, tracker, "session", 1, frost.SigningCommitments{
+				Identifier:             1,
+				HidingNonceCommitment:  tc.hiding,
+				BindingNonceCommitment: tc.binding,
+			})
+		})
+	}
 }
 
 // TestSection7_3_SessionIsolation checks that the tracker compares commitments
