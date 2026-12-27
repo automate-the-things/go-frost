@@ -29,7 +29,8 @@ unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 unset VERSION RELEASE_REMOTE REPO_NAME AGENT_GIT MAKEFLAGS MFLAGS
 
 # Stub signing wrapper. Records its argv, fails on demand for one git
-# subcommand (STUB_FAIL_ON) after running STUB_BEFORE_FAIL, sends its caller TERM before running one
+# subcommand (STUB_FAIL_ON), runs STUB_AT_COMMIT as another process would before
+# a commit, sends its caller TERM before running one
 # (STUB_TERM_ON), and otherwise runs git as a fixed agent identity so a commit
 # or tag made outside the wrapper is distinguishable.
 stubdir="$work/stubbin"
@@ -39,8 +40,13 @@ cat >"$stubdir/agent-git.sh" <<'EOF'
 printf '%s\n' "$*" >>"$STUB_LOG"
 repo="$1"
 shift
+if [ "$1" = commit ]; then
+  (
+    unset GIT_DIR GIT_INDEX_FILE
+    eval "${STUB_AT_COMMIT:-}"
+  )
+fi
 if [ -n "${STUB_FAIL_ON:-}" ] && [ "$1" = "$STUB_FAIL_ON" ]; then
-  eval "${STUB_BEFORE_FAIL:-}"
   echo "stub agent-git.sh: refusing $1 for $repo" >&2
   exit 1
 fi
@@ -79,7 +85,7 @@ new_case() {
   wt="$case_dir/work"
   export STUB_LOG="$case_dir/agent-git.log"
   : >"$STUB_LOG"
-  unset STUB_FAIL_ON STUB_TERM_ON STUB_BEFORE_FAIL
+  unset STUB_FAIL_ON STUB_TERM_ON STUB_AT_COMMIT
   git init -q --bare "$remote"
   git init -q -b main "$wt"
   cp "$repo_root/Makefile" "$wt/Makefile"
@@ -391,16 +397,16 @@ with_fragment 17-a.md $'### Added\n- a\n'
 assemble VERSION=v0.4.0-alpha "AGENT_GIT=$case_dir/missing/agent-git.sh"
 expect_assemble_refused "AGENT_GIT does not point at an executable"
 
-# expect_restored_then_rerun: a failed assembly made no commit, left the index
+# expect_untouched_then_rerun: a failed assembly made no commit, left the index
 # and the tree at HEAD, and a second run with a working wrapper succeeds.
-expect_restored_then_rerun() {
+expect_untouched_then_rerun() {
   local status
   if [ "$rc" -eq 0 ]; then fail "$case_name: succeeded"; fi
   [ "$(git -C "$wt" rev-parse HEAD)" = "$head_before" ] ||
     fail "$case_name: a commit was made"
   status="$(git -C "$wt" status --porcelain)"
-  [ -z "$status" ] || fail "$case_name: tree or index not restored: $status"
-  [ -f "$wt/changelog.d/17-a.md" ] || fail "$case_name: fragment not restored"
+  [ -z "$status" ] || fail "$case_name: tree or index changed: $status"
+  [ -f "$wt/changelog.d/17-a.md" ] || fail "$case_name: fragment removed"
   expect_nothing_published
   assemble VERSION=v0.4.0-alpha
   if [ "$rc" -ne 0 ]; then
@@ -411,21 +417,55 @@ expect_restored_then_rerun() {
   fi
 }
 
+# expect_output <needle>: the last run printed <needle>.
+expect_output() {
+  case "$out" in
+  *"$1"*) ;;
+  *) fail "$case_name: output lacks \"$1\": $out" ;;
+  esac
+}
+
+# assemble_with_git <subcommand> <shell text>: assembles with a git on PATH that
+# runs the text before that subcommand.
+assemble_with_git() {
+  mkdir -p "$case_dir/bin"
+  printf '#!/bin/sh\nif [ "$1" = "%s" ]; then %s; fi\nexec "%s" "$@"\n' \
+    "$1" "$2" "$(command -v git)" >"$case_dir/bin/git"
+  chmod +x "$case_dir/bin/git"
+  PATH="$case_dir/bin:$PATH" assemble VERSION=v0.4.0-alpha
+}
+
+# assemble_during_commit <shell text>: assembles, and the text runs in the work
+# tree while the commit is being made.
+assemble_during_commit() {
+  export STUB_AT_COMMIT="$1"
+  assemble VERSION=v0.4.0-alpha
+  unset STUB_AT_COMMIT
+}
+
+# assemble_failing_after <shell text>: as assemble_during_commit, and the commit
+# then fails.
+assemble_failing_after() {
+  export STUB_FAIL_ON=commit
+  assemble_during_commit "$1"
+  unset STUB_FAIL_ON
+  if [ "$rc" -eq 0 ]; then fail "$case_name: succeeded"; fi
+}
+
+# The tree and the index are still as in HEAD when the commit is made.
 new_case assemble-commit-fails "$CHANGELOG_UNRELEASED"
 with_fragment 17-a.md $'### Added\n- a\n'
-export STUB_FAIL_ON=commit
-assemble VERSION=v0.4.0-alpha
-unset STUB_FAIL_ON
-expect_restored_then_rerun
+assemble_failing_after 'git status --porcelain >../at-commit'
+[ -f "$case_dir/at-commit" ] && [ -z "$(cat "$case_dir/at-commit")" ] ||
+  fail "assemble-commit-fails: tree or index written before the commit"
+expect_untouched_then_rerun
 pass assemble-commit-fails
 
-# A signal between the first write and the commit restores the same way.
+# A signal before the commit leaves nothing to undo.
 new_case assemble-interrupted "$CHANGELOG_UNRELEASED"
 with_fragment 17-a.md $'### Added\n- a\n'
-export STUB_TERM_ON=rm
-assemble VERSION=v0.4.0-alpha
-unset STUB_TERM_ON
-expect_restored_then_rerun
+assemble_with_git read-tree 'kill -TERM "$PPID"'
+expect_untouched_then_rerun
 pass assemble-interrupted
 
 # A signal that arrives while the commit is being made must not undo it.
@@ -434,104 +474,156 @@ with_fragment 17-a.md $'### Added\n- a\n'
 export STUB_TERM_ON=commit
 assemble VERSION=v0.4.0-alpha
 unset STUB_TERM_ON
+if [ "$rc" -eq 0 ]; then fail "assemble-interrupted-in-commit: the signal was swallowed"; fi
+expect_output "Error 143"
+case "$out" in
+*ERROR* | *WARNING* | *conflict* | *"not committed"*)
+  fail "assemble-interrupted-in-commit: a failure is reported for a commit that was made: $out"
+  ;;
+esac
 [ "$(git -C "$wt" rev-parse HEAD~1)" = "$head_before" ] ||
   fail "assemble-interrupted-in-commit: the commit was not kept"
 [ -z "$(git -C "$wt" status --porcelain)" ] ||
   fail "assemble-interrupted-in-commit: tree or index differs from the commit"
 pass assemble-interrupted-in-commit
 
-# A git-ignored fragment cannot be removed by git; the tracked ones come back.
+# A git-ignored fragment is in no commit, so it could not be recovered.
 new_case assemble-ignored-fragment "$CHANGELOG_UNRELEASED"
 with_fragment 17-a.md $'### Added\n- a\n'
 printf 'changelog.d/30-*\n' >>"$wt/.git/info/exclude"
 printf '### Fixed\n- ignored\n' >"$wt/changelog.d/30-ignored.md"
 assemble VERSION=v0.4.0-alpha
+expect_output "changelog.d/30-ignored.md is not a tracked file"
+[ -z "$(cat "$STUB_LOG")" ] || fail "assemble-ignored-fragment: agent-git.sh was called"
 [ -f "$wt/changelog.d/30-ignored.md" ] ||
   fail "assemble-ignored-fragment: the ignored file was removed"
 rm -f "${wt:?}/changelog.d/30-ignored.md"
-expect_restored_then_rerun
+expect_untouched_then_rerun
 pass assemble-ignored-fragment
+
+# status.showUntrackedFiles=no hides an untracked CHANGELOG.md from git status.
+new_case assemble-untracked-changelog "$CHANGELOG_UNRELEASED"
+with_fragment 17-a.md $'### Added\n- a\n'
+fixture_git -C "$wt" rm -q --cached CHANGELOG.md
+fixture_git -C "$wt" commit -q -m "untrack CHANGELOG.md"
+head_before="$(git -C "$wt" rev-parse HEAD)"
+git -C "$wt" config status.showUntrackedFiles no
+assemble VERSION=v0.4.0-alpha
+expect_assemble_refused "CHANGELOG.md is not a tracked file"
+printf '%s' "$CHANGELOG_UNRELEASED" | cmp -s - "$wt/CHANGELOG.md" ||
+  fail "assemble-untracked-changelog: the file was changed"
+git -C "$wt" diff --cached --quiet ||
+  fail "assemble-untracked-changelog: something was staged"
 
 # git status that fails without output is not a clean tree.
 new_case assemble-status-fails "$CHANGELOG_UNRELEASED"
 with_fragment 17-a.md $'### Added\n- a\n'
-mkdir -p "$case_dir/bin"
-printf '#!/bin/sh\n[ "$1" != status ] || exit 1\nexec "%s" "$@"\n' "$(command -v git)" >"$case_dir/bin/git"
-chmod +x "$case_dir/bin/git"
 printf 'local edit\n' >>"$wt/CHANGELOG.md"
 cp "$wt/CHANGELOG.md" "$case_dir/edited"
-export STUB_FAIL_ON=commit
-PATH="$case_dir/bin:$PATH" assemble VERSION=v0.4.0-alpha
-unset STUB_FAIL_ON
+assemble_with_git status 'exit 1'
 if [ "$rc" -eq 0 ]; then fail "assemble-status-fails: succeeded"; fi
 cmp -s "$wt/CHANGELOG.md" "$case_dir/edited" ||
   fail "assemble-status-fails: the local edit was lost"
 [ -z "$(cat "$STUB_LOG")" ] || fail "assemble-status-fails: agent-git.sh was called"
 pass assemble-status-fails
 
-# assemble_failing_after <shell text>: the text runs in the work tree in place
-# of the commit, which then fails.
-assemble_failing_after() {
-  export STUB_FAIL_ON=commit STUB_BEFORE_FAIL="$1"
-  assemble VERSION=v0.4.0-alpha
-  unset STUB_FAIL_ON STUB_BEFORE_FAIL
-  if [ "$rc" -eq 0 ]; then fail "$case_name: succeeded"; fi
+edit_both='echo edit >>CHANGELOG.md; echo edit >>changelog.d/17-a.md'
+
+# expect_edits_kept: both files still end in the line edit_both added.
+expect_edits_kept() {
+  local f
+  for f in CHANGELOG.md changelog.d/17-a.md; do
+    [ "$(tail -n 1 "$wt/$f")" = edit ] || fail "$case_name: the edit of $f was lost"
+  done
 }
+
+new_case assemble-edits-commit-fails "$CHANGELOG_UNRELEASED"
+with_fragment 17-a.md $'### Added\n- a\n'
+assemble_failing_after "$edit_both"
+expect_edits_kept
+git -C "$wt" diff --cached --quiet "$head_before" ||
+  fail "assemble-edits-commit-fails: something was staged"
+pass assemble-edits-commit-fails
+
+# The commit stands without the edits, and nothing staged would revert it.
+new_case assemble-edits-commit-succeeds "$CHANGELOG_UNRELEASED"
+with_fragment 17-a.md $'### Added\n- a\n'
+with_fragment 18-b.md $'### Added\n- b\n'
+assemble_during_commit "$edit_both"
+if [ "$rc" -ne 0 ]; then fail "assemble-edits-commit-succeeds: failed: $out"; fi
+expect_edits_kept
+expect_output "kept: CHANGELOG.md changelog.d/17-a.md"
+[ "$(git -C "$wt" rev-parse HEAD~1)" = "$head_before" ] ||
+  fail "assemble-edits-commit-succeeds: not exactly one commit"
+case "$(git -C "$wt" show HEAD:CHANGELOG.md)" in
+*edit*) fail "assemble-edits-commit-succeeds: the edit was committed" ;;
+esac
+[ "$(git -C "$wt" status --porcelain)" = " M CHANGELOG.md
+?? changelog.d/17-a.md" ] ||
+  fail "assemble-edits-commit-succeeds: unexpected status: $(git -C "$wt" status --porcelain)"
+pass assemble-edits-commit-succeeds
+
+# An edit that was also staged is kept in the index as well.
+new_case assemble-staged-edit "$CHANGELOG_UNRELEASED"
+with_fragment 17-a.md $'### Added\n- a\n'
+assemble_during_commit 'echo edit >>CHANGELOG.md; git add CHANGELOG.md'
+if [ "$rc" -ne 0 ]; then fail "assemble-staged-edit: failed: $out"; fi
+expect_output "kept: CHANGELOG.md"
+[ "$(git -C "$wt" show :CHANGELOG.md | tail -n 1)" = edit ] &&
+  [ "$(tail -n 1 "$wt/CHANGELOG.md")" = edit ] ||
+  fail "assemble-staged-edit: the staged edit was lost"
+pass assemble-staged-edit
+
 other_commit='git -c user.name=other -c user.email=other@example.invalid -c commit.gpgsign=false commit -q -m other --only'
 
-# A commit of an unrelated path moves HEAD but is not the assembly.
 new_case assemble-other-commit "$CHANGELOG_UNRELEASED"
 with_fragment 17-a.md $'### Added\n- a\n'
 assemble_failing_after "echo other >VERSION; $other_commit VERSION"
 [ "$(git -C "$wt" log -1 --format=%s)" = other ] ||
   fail "assemble-other-commit: the other commit is not HEAD"
 git -C "$wt" diff --quiet "$head_before" -- CHANGELOG.md changelog.d ||
-  fail "assemble-other-commit: CHANGELOG.md or changelog.d/ not restored"
+  fail "assemble-other-commit: CHANGELOG.md or changelog.d/ changed"
 [ -z "$(git -C "$wt" status --porcelain)" ] ||
-  fail "assemble-other-commit: tree or index not restored"
+  fail "assemble-other-commit: tree or index changed"
 pass assemble-other-commit
 
-# A path another commit changed is left alone and named; the rest is restored.
-new_case assemble-conflicting-commit "$CHANGELOG_UNRELEASED"
-with_fragment 17-a.md $'### Added\n- a\n'
-assemble_failing_after "echo other >CHANGELOG.md; $other_commit CHANGELOG.md"
-case "$out" in
-*"another version"*": CHANGELOG.md"*) ;;
-*) fail "assemble-conflicting-commit: the conflict is not named: $out" ;;
-esac
-case "$out" in *"as they were"*) fail "assemble-conflicting-commit: reported as restored" ;; esac
-[ "$(cat "$wt/CHANGELOG.md")" = other ] ||
-  fail "assemble-conflicting-commit: the other version was overwritten"
-[ -z "$(git -C "$wt" status --porcelain)" ] ||
-  fail "assemble-conflicting-commit: fragment not restored"
-pass assemble-conflicting-commit
+# HEAD moved while the assembly ran: nothing is committed on top of it or over it.
+for f in VERSION CHANGELOG.md; do
+  new_case "assemble-head-moved-$f" "$CHANGELOG_UNRELEASED"
+  with_fragment 17-a.md $'### Added\n- a\n'
+  assemble_during_commit "echo other >$f; $other_commit $f"
+  if [ "$rc" -eq 0 ]; then fail "$case_name: succeeded"; fi
+  expect_output "HEAD moved"
+  [ "$(git -C "$wt" log -1 --format=%s)" = other ] ||
+    fail "$case_name: the other commit is not HEAD"
+  [ "$(git -C "$wt" show "HEAD:$f")" = other ] && [ "$(cat "$wt/$f")" = other ] ||
+    fail "$case_name: the other commit's content was reverted"
+  [ -z "$(git -C "$wt" status --porcelain)" ] ||
+    fail "$case_name: tree or index changed"
+  pass "$case_name"
+done
 
-# A path whose object cannot be read is named, not reported as restored.
-new_case assemble-restore-fails "$CHANGELOG_UNRELEASED"
-with_fragment 17-a.md $'### Added\n- a\n'
-blob="$(git -C "$wt" rev-parse HEAD:changelog.d/17-a.md)"
-assemble_failing_after "rm -f '${wt:?}/.git/objects/${blob:0:2}/${blob:2}'"
-case "$out" in
-*"could not be restored"*": changelog.d/17-a.md"*) ;;
-*) fail "assemble-restore-fails: the path is not named: $out" ;;
-esac
-case "$out" in *"as they were"*) fail "assemble-restore-fails: reported as restored" ;; esac
-git -C "$wt" diff --quiet "$head_before" -- CHANGELOG.md ||
-  fail "assemble-restore-fails: CHANGELOG.md not restored"
-pass assemble-restore-fails
-
-# Edits of other files, staged or not, are not the restore's to undo.
-new_case assemble-unrelated-edits "$CHANGELOG_UNRELEASED"
-with_fragment 17-a.md $'### Added\n- a\n'
-assemble_failing_after 'echo staged >VERSION; git add VERSION; echo unstaged >changelog.d/.gitkeep'
-[ "$(git -C "$wt" status --porcelain)" = "M  VERSION
+# Edits of other files, staged or not, are neither undone nor committed.
+unrelated='echo staged >VERSION; git add VERSION; echo unstaged >changelog.d/.gitkeep'
+for commit in fails succeeds; do
+  new_case "assemble-unrelated-edits-$commit" "$CHANGELOG_UNRELEASED"
+  with_fragment 17-a.md $'### Added\n- a\n'
+  if [ "$commit" = fails ]; then
+    assemble_failing_after "$unrelated"
+  else
+    assemble_during_commit "$unrelated"
+    [ "$(git -C "$wt" diff --name-only "$head_before" HEAD)" = "CHANGELOG.md
+changelog.d/17-a.md" ] || fail "$case_name: the commit does not hold exactly the assembled paths"
+  fi
+  [ "$(git -C "$wt" status --porcelain)" = "M  VERSION
  M changelog.d/.gitkeep" ] ||
-  fail "assemble-unrelated-edits: unexpected status: $(git -C "$wt" status --porcelain)"
-[ "$(git -C "$wt" show :VERSION)" = staged ] && [ "$(cat "$wt/VERSION")" = staged ] ||
-  fail "assemble-unrelated-edits: the staged edit was lost"
-[ "$(cat "$wt/changelog.d/.gitkeep")" = unstaged ] ||
-  fail "assemble-unrelated-edits: the unstaged edit was lost"
-pass assemble-unrelated-edits
+    fail "$case_name: unexpected status: $(git -C "$wt" status --porcelain)"
+  [ "$(git -C "$wt" show :VERSION)" = staged ] && [ "$(cat "$wt/VERSION")" = staged ] ||
+    fail "$case_name: the staged edit was lost"
+  [ "$(cat "$wt/changelog.d/.gitkeep")" = unstaged ] ||
+    fail "$case_name: the unstaged edit was lost"
+  pass "$case_name"
+done
 
 for var in VERSION REPO_NAME AGENT_GIT CL_VERSION CL_REPO CL_AGENT_GIT; do
   new_case "assemble-inject-$var" "$CHANGELOG_UNRELEASED"

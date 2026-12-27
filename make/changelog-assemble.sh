@@ -21,9 +21,30 @@ printf '%s' "$ver" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]
   die "VERSION is not of the form vX.Y.Z-alpha (no leading zeroes): $ver"
 test -n "$repo" || die 'REPO_NAME is empty'
 test -x "$agent_git" || die 'AGENT_GIT does not point at an executable agent-git.sh'
-status="$(git status --porcelain)" || die 'git status failed; cannot tell whether the working tree is clean'
+status="$(GIT_OPTIONAL_LOCKS=0 git status --porcelain)" || die 'git status failed; cannot tell whether the working tree is clean'
 test -z "$status" || die 'working tree not clean'
-test -f CHANGELOG.md || die 'no CHANGELOG.md'
+start="$(git rev-parse HEAD)" || die 'cannot read HEAD'
+
+fragments=""
+if [ -d changelog.d ]; then
+  fragments="$(find changelog.d -mindepth 1 -maxdepth 1 -type f ! -name .gitkeep | LC_ALL=C sort)"
+fi
+case "$fragments" in
+*[[:blank:]]*) die 'a changelog.d/ file name contains whitespace; rename it' ;;
+esac
+for f in $fragments CHANGELOG.md; do # last, so $entry stays its mode and blob
+  entry="$(git ls-tree "$start" -- "$f")" || die "cannot look up $f in $start"
+  test -n "$entry" || die "$f is not a tracked file of HEAD; commit or remove it first"
+done
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp:?}"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Everything is read from the starting commit, never from the working tree.
+git cat-file blob "$start:CHANGELOG.md" >"$tmp/old"
 
 bare="${ver#v}"
 heading="## [$bare]"
@@ -50,73 +71,13 @@ FENCE_AWK='
 awk -v h="$heading" "$FENCE_AWK"'
   { c = code($0) }
   !c && index($0, h) == 1 { found = 1 }
-  END { exit found ? 0 : 1 }' CHANGELOG.md &&
+  END { exit found ? 0 : 1 }' "$tmp/old" &&
   die "CHANGELOG.md already has a \"$heading\" section"
 awk -v u="$unreleased" "$FENCE_AWK"'
   { c = code($0) }
   !c && $0 == u { found = 1 }
-  END { exit found ? 0 : 1 }' CHANGELOG.md ||
+  END { exit found ? 0 : 1 }' "$tmp/old" ||
   die "CHANGELOG.md has no \"$unreleased\" heading to assemble below"
-
-fragments=""
-if [ -d changelog.d ]; then
-  fragments="$(find changelog.d -mindepth 1 -maxdepth 1 -type f ! -name .gitkeep | LC_ALL=C sort)"
-fi
-case "$fragments" in
-*[[:blank:]]*) die 'a changelog.d/ file name contains whitespace; rename it' ;;
-esac
-
-# The tree was clean, so the starting commit holds what this script overwrites.
-# Only the tracked files it touches are restored.
-start="$(git rev-parse HEAD)" || die 'cannot read HEAD'
-tracked=""
-for f in CHANGELOG.md $fragments; do
-  entry="$(git ls-tree "$start" -- "$f")" || die "cannot look up $f in $start"
-  test -z "$entry" || tracked="$tracked $f"
-done
-writing=""
-
-# Decides per path: unchanged in HEAD, restore it; changed there, leave it. When
-# HEAD holds every path as assembled, the commit was made and there is no error.
-restore() {
-  failed="" changed="" committed=1
-  head="$(git rev-parse HEAD)" || head=""
-  for f in $tracked; do
-    if ! was="$(git ls-tree "$start" -- "$f")" || ! now="$(git ls-tree "$head" -- "$f")"; then
-      committed="" failed="$failed $f"
-    elif [ "$now" = "$was" ]; then
-      committed=""
-      git --literal-pathspecs checkout -q "$start" -- "$f" || failed="$failed $f"
-    else
-      changed="$changed $f"
-      case "$f:$now" in
-      CHANGELOG.md:*" $assembled"* | changelog.d/*:) ;;
-      *) committed="" ;;
-      esac
-    fi
-  done
-  test -z "$committed" || return 0
-  test -z "$failed" ||
-    printf 'ERROR: these files could not be restored from %s:%s\n' "$start" "$failed" >&2
-  test -z "$changed" ||
-    printf 'ERROR: conflict, HEAD holds another version of these files, left alone:%s\n' "$changed" >&2
-  test -n "$failed$changed" ||
-    echo 'ERROR: not committed; CHANGELOG.md and changelog.d/ are as they were' >&2
-}
-
-tmp=""
-cleanup() {
-  rc=$?
-  trap '' HUP INT TERM
-  test -z "$writing" || restore
-  test -z "$tmp" || rm -rf "${tmp:?}"
-  exit "$rc"
-}
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-tmp="$(mktemp -d)"
 
 # 1. The Unreleased body: lines after the heading, up to the next `## `
 #    outside a fence.
@@ -124,14 +85,14 @@ awk -v u="$unreleased" "$FENCE_AWK"'
   { c = code($0) }
   !inside && !c && $0 == u { inside = 1; next }
   inside && !c && /^## / { exit }
-  inside { print }' CHANGELOG.md >"$tmp/body"
+  inside { print }' "$tmp/old" >"$tmp/body"
 
 # 2. Fragments, each preceded by a control-character separator line so subsections and missing newlines cannot merge entries.
 sep="$(printf '\001')"
 for f in $fragments; do
   {
     printf '%s\n' "$sep"
-    cat "$f"
+    git cat-file blob "$start:$f"
     printf '\n'
   } >>"$tmp/body"
 done
@@ -199,16 +160,53 @@ awk -v u="$unreleased" -v h="$heading - $date" -v sect="$tmp/section" "$FENCE_AW
   }
   skipping && !c && /^## / { skipping = 0; print "" }
   skipping { next }
-  { print }' CHANGELOG.md >"$tmp/CHANGELOG.md"
+  { print }' "$tmp/old" >"$tmp/CHANGELOG.md"
 
-# 5. One commit, through the signing wrapper; until it is made, any exit restores.
-assembled="$(git hash-object --path=CHANGELOG.md "$tmp/CHANGELOG.md")" || die 'cannot hash the assembled CHANGELOG.md'
-writing=1
-cat "$tmp/CHANGELOG.md" >CHANGELOG.md
-for f in $fragments; do
-  "$agent_git" "$repo" rm -q -- "$f"
+# 5. One commit on $start, through the signing wrapper, in a private git directory:
+#    its own HEAD and index, the repository's objects and configuration.
+mkdir "$tmp/git"
+git rev-parse --path-format=absolute --git-common-dir >"$tmp/git/commondir"
+printf '%s\n' "$start" >"$tmp/git/HEAD"
+private() { GIT_DIR="$tmp/git" GIT_INDEX_FILE="$tmp/git/index" "$@"; }
+private git read-tree "$start"
+blob="$(git hash-object -w --no-filters "$tmp/CHANGELOG.md")"
+private git update-index --cacheinfo "${entry%% *},$blob,CHANGELOG.md"
+private git update-index --force-remove -- $fragments
+
+# From here a signal is acted on at the end, so a commit is never half applied.
+sig=""
+trap 'sig=129' HUP
+trap 'sig=130' INT
+trap 'sig=143' TERM
+msg="chore(release): assemble CHANGELOG for $ver"
+private "$agent_git" "$repo" commit -m "$msg" ||
+  die 'not committed; CHANGELOG.md and changelog.d/ were not touched'
+new="$(private git rev-parse HEAD)"
+test "$(git rev-parse "$new^")" = "$start" || die 'the signing wrapper returned without making the commit'
+
+# 6. Publish it only if HEAD is still $start: update-ref compares and swaps.
+"$agent_git" "$repo" update-ref -m "commit: $msg" HEAD "$new" "$start" ||
+  test "$(git rev-parse HEAD)" = "$new" ||
+  die "not committed: HEAD moved from $start or could not be updated; nothing was touched, run it again"
+
+# 7. Bring the index and the files along, except where they no longer hold what
+#    $start holds: that is an edit made meanwhile.
+kept="" stale=""
+for f in CHANGELOG.md $fragments; do
+  if ! git --literal-pathspecs diff --cached --quiet "$start" -- "$f"; then
+    kept="$kept $f"
+  elif ! git --literal-pathspecs diff --quiet "$start" -- "$f"; then
+    kept="$kept $f"
+    git --literal-pathspecs reset -q "$new" -- "$f" || stale="$stale $f"
+  elif [ "$f" = CHANGELOG.md ]; then
+    git checkout -q "$new" -- "$f" || stale="$stale $f"
+  else
+    git --literal-pathspecs rm -qf -- "$f" || stale="$stale $f"
+  fi
 done
-"$agent_git" "$repo" add CHANGELOG.md
-"$agent_git" "$repo" commit -m "chore(release): assemble CHANGELOG for $ver"
-writing=""
 echo "Assembled CHANGELOG section $heading - $date; now run: make release-alpha VERSION=$ver"
+test -z "$kept" || echo "WARNING: committed; edits made meanwhile were kept:$kept" >&2
+test -z "$kept$stale" ||
+  echo "To finish by hand: save the edits, git reset --$kept$stale, git checkout -- CHANGELOG.md, and delete the fragments listed" >&2
+test -z "$stale" || die "committed, but the index or the file could not be updated:$stale"
+exit "${sig:-0}"
