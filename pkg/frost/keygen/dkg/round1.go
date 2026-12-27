@@ -7,6 +7,7 @@ import (
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 	"github.com/jeremyhahn/go-frost/pkg/frost/helpers"
+	"github.com/jeremyhahn/go-frost/pkg/frost/internal/encoding"
 	"github.com/jeremyhahn/go-frost/pkg/secmem"
 )
 
@@ -124,7 +125,7 @@ func computeChallenge(
 	var buf bytes.Buffer
 
 	// Serialize identifier using group's byte order
-	idBytes := helpers.EncodeIdentifier(suite.Group(), identifier)
+	idBytes := encoding.EncodeIdentifier(suite.Group(), identifier)
 	buf.Write(idBytes)
 	secmem.ZeroBytes(idBytes)
 
