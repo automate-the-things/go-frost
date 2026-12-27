@@ -429,10 +429,21 @@ expect_output() {
 # runs the text before that subcommand.
 assemble_with_git() {
   mkdir -p "$case_dir/bin"
-  printf '#!/bin/sh\nif [ "$1" = "%s" ]; then %s; fi\nexec "%s" "$@"\n' \
+  printf '#!/bin/sh\ncase " $* " in *" %s "*) %s ;; esac\nexec "%s" "$@"\n' \
     "$1" "$2" "$(command -v git)" >"$case_dir/bin/git"
   chmod +x "$case_dir/bin/git"
   PATH="$case_dir/bin:$PATH" assemble VERSION=v0.4.0-alpha
+}
+
+# assemble_in_group: assembles in a process group of its own, so that a command it
+# runs can signal the whole group with kill 0, as a terminal interrupt does.
+assemble_in_group() {
+  rc=0
+  out="$(
+    set -m
+    (cd "$wt" && PATH="$stubdir:$PATH" exec make --no-print-directory changelog-assemble VERSION=v0.4.0-alpha) </dev/null 2>&1 &
+    wait "$!"
+  )" || rc=$?
 }
 
 # assemble_during_commit <shell text>: assembles, and the text runs in the work
@@ -468,24 +479,59 @@ assemble_with_git read-tree 'kill -TERM "$PPID"'
 expect_untouched_then_rerun
 pass assemble-interrupted
 
-# A signal that arrives while the commit is being made must not undo it.
+# A signal while the commit is being made publishes nothing, also when the wrapper
+# outlives it and makes the commit.
 new_case assemble-interrupted-in-commit "$CHANGELOG_UNRELEASED"
 with_fragment 17-a.md $'### Added\n- a\n'
 export STUB_TERM_ON=commit
 assemble VERSION=v0.4.0-alpha
 unset STUB_TERM_ON
-if [ "$rc" -eq 0 ]; then fail "assemble-interrupted-in-commit: the signal was swallowed"; fi
-expect_output "Error 143"
-case "$out" in
-*ERROR* | *WARNING* | *conflict* | *"not committed"*)
-  fail "assemble-interrupted-in-commit: a failure is reported for a commit that was made: $out"
-  ;;
-esac
-[ "$(git -C "$wt" rev-parse HEAD~1)" = "$head_before" ] ||
-  fail "assemble-interrupted-in-commit: the commit was not kept"
-[ -z "$(git -C "$wt" status --porcelain)" ] ||
-  fail "assemble-interrupted-in-commit: tree or index differs from the commit"
+expect_untouched_then_rerun
 pass assemble-interrupted-in-commit
+
+# A run started in the background may inherit an ignored INT, which cannot be undone.
+signals=TERM
+if sh -c 'kill -INT "$$"'; then echo "skip: INT is ignored here, only TERM is tested"; else signals="TERM INT"; fi
+
+for sig in $signals; do
+  new_case "assemble-group-$sig-in-commit" "$CHANGELOG_UNRELEASED"
+  with_fragment 17-a.md $'### Added\n- a\n'
+  export STUB_AT_COMMIT="kill -$sig 0; sleep 1"
+  assemble_in_group
+  unset STUB_AT_COMMIT
+  expect_untouched_then_rerun
+  pass "$case_name"
+done
+
+# A signal that stops git halfway through the update is reported with the files it
+# left, and both commands that are printed work. The filter runs while git writes
+# CHANGELOG.md, after it has removed the fragment.
+ways=""
+for sig in $signals; do ways="$ways $sig-merge $sig-restore"; done
+for way in $ways; do
+  sig="${way%-*}"
+  way="${way#*-}"
+  new_case "assemble-group-$sig-in-merge-then-$way" "$CHANGELOG_UNRELEASED"
+  with_fragment 17-a.md $'### Added\n- a\n'
+  printf 'CHANGELOG.md filter=stop\n' >"$wt/.git/info/attributes"
+  git -C "$wt" config filter.stop.smudge "kill -$sig 0; sleep 1; cat"
+  assemble_in_group
+  : >"$wt/.git/info/attributes"
+  if [ "$rc" -eq 0 ]; then fail "$case_name: succeeded"; fi
+  [ "$(git -C "$wt" rev-parse HEAD)" = "$head_before" ] || fail "$case_name: a commit was published"
+  expect_output "$(git -C "$wt" status --porcelain)"
+  expect_output " D changelog.d/17-a.md"
+  expect_output "nothing was published"
+  printed="$(printf '%s\n' "$out" | grep "^  git $way ")" || fail "$case_name: no git $way command printed"
+  (cd "$wt" && eval "$printed") >/dev/null 2>&1 || fail "$case_name: the printed command failed: $printed"
+  if [ "$way" = merge ]; then
+    [ "$(git -C "$wt" rev-parse HEAD~1)" = "$head_before" ] && [ -z "$(git -C "$wt" status --porcelain)" ] ||
+      fail "$case_name: the printed command did not finish the release"
+  else
+    expect_untouched_then_rerun
+  fi
+  pass "$case_name"
+done
 
 # A git-ignored fragment is in no commit, so it could not be recovered.
 new_case assemble-ignored-fragment "$CHANGELOG_UNRELEASED"
@@ -545,34 +591,112 @@ git -C "$wt" diff --cached --quiet "$head_before" ||
   fail "assemble-edits-commit-fails: something was staged"
 pass assemble-edits-commit-fails
 
-# The commit stands without the edits, and nothing staged would revert it.
-new_case assemble-edits-commit-succeeds "$CHANGELOG_UNRELEASED"
-with_fragment 17-a.md $'### Added\n- a\n'
-with_fragment 18-b.md $'### Added\n- b\n'
-assemble_during_commit "$edit_both"
-if [ "$rc" -ne 0 ]; then fail "assemble-edits-commit-succeeds: failed: $out"; fi
-expect_edits_kept
-expect_output "kept: CHANGELOG.md changelog.d/17-a.md"
-[ "$(git -C "$wt" rev-parse HEAD~1)" = "$head_before" ] ||
-  fail "assemble-edits-commit-succeeds: not exactly one commit"
-case "$(git -C "$wt" show HEAD:CHANGELOG.md)" in
-*edit*) fail "assemble-edits-commit-succeeds: the edit was committed" ;;
-esac
-[ "$(git -C "$wt" status --porcelain)" = " M CHANGELOG.md
-?? changelog.d/17-a.md" ] ||
-  fail "assemble-edits-commit-succeeds: unexpected status: $(git -C "$wt" status --porcelain)"
-pass assemble-edits-commit-succeeds
+# snapshot: refs, HEAD, index and files of the work tree it runs in.
+snapshot='{ git for-each-ref; git symbolic-ref -q HEAD; git rev-parse HEAD; git write-tree; git status --porcelain; tail -n +1 CHANGELOG.md changelog.d/*; }'
 
-# An edit that was also staged is kept in the index as well.
-new_case assemble-staged-edit "$CHANGELOG_UNRELEASED"
+# assemble_refused_after <shell text>: the text runs while the commit is being made;
+# the assembly is refused and leaves everything as the text left it.
+assemble_refused_after() {
+  assemble_during_commit "$1; $snapshot >../during 2>&1"
+  if [ "$rc" -eq 0 ]; then fail "$case_name: succeeded"; fi
+  expect_output "nothing was published"
+  (cd "$wt" && eval "$snapshot") >"$case_dir/after" 2>&1 || true
+  diff "$case_dir/during" "$case_dir/after" >&2 ||
+    fail "$case_name: refs, index or files changed on a refused assembly"
+  expect_nothing_published
+}
+
+# An edit of an assembled file, staged or not, is in the way: nothing is published.
+while read -r name edit; do
+  new_case "assemble-edit-$name" "$CHANGELOG_UNRELEASED"
+  with_fragment 17-a.md $'### Added\n- a\n'
+  with_fragment 18-b.md $'### Added\n- b\n'
+  assemble_refused_after "$edit"
+  [ "$(git -C "$wt" rev-parse HEAD)" = "$head_before" ] || fail "$case_name: HEAD moved"
+  pass "$case_name"
+done <<EOF
+both $edit_both
+both-staged $edit_both; git add -A
+changelog echo edit >>CHANGELOG.md
+changelog-staged echo edit >>CHANGELOG.md; git add -A
+fragment echo edit >>changelog.d/17-a.md
+fragment-staged echo edit >>changelog.d/17-a.md; git add -A
+EOF
+
+# Another branch, or none, is checked out meanwhile: no branch gets the release.
+while read -r name move; do
+  new_case "assemble-$name" "$CHANGELOG_UNRELEASED"
+  with_fragment 17-a.md $'### Added\n- a\n'
+  git -C "$wt" branch older HEAD~1
+  assemble_refused_after "$move"
+  expect_output "HEAD moved"
+  pass "$case_name"
+done <<'EOF'
+switch-same-commit git switch -q -c other
+switch-older-commit git switch -q older
+switch-detached git switch -q --detach
+reset-older-commit git reset -q --hard HEAD~1
+EOF
+
+# When the branch moves, the index already holds the release, so a commit made in
+# another terminal cannot reverse it.
+new_case assemble-index-at-publish "$CHANGELOG_UNRELEASED"
 with_fragment 17-a.md $'### Added\n- a\n'
-assemble_during_commit 'echo edit >>CHANGELOG.md; git add CHANGELOG.md'
-if [ "$rc" -ne 0 ]; then fail "assemble-staged-edit: failed: $out"; fi
-expect_output "kept: CHANGELOG.md"
-[ "$(git -C "$wt" show :CHANGELOG.md | tail -n 1)" = edit ] &&
-  [ "$(tail -n 1 "$wt/CHANGELOG.md")" = edit ] ||
-  fail "assemble-staged-edit: the staged edit was lost"
-pass assemble-staged-edit
+cat >"$wt/.git/hooks/reference-transaction" <<'EOF'
+#!/bin/sh
+[ "$1" = committed ] && grep -q ' refs/heads/main$' || exit 0
+git diff-index --cached --name-only refs/heads/main >../at-publish
+EOF
+chmod +x "$wt/.git/hooks/reference-transaction"
+assemble VERSION=v0.4.0-alpha
+if [ "$rc" -ne 0 ]; then fail "assemble-index-at-publish: failed: $out"; fi
+[ -f "$case_dir/at-publish" ] && [ -z "$(cat "$case_dir/at-publish")" ] ||
+  fail "assemble-index-at-publish: the index did not hold the release: $(cat "$case_dir/at-publish")"
+[ -z "$(git -C "$wt" status --porcelain)" ] ||
+  fail "assemble-index-at-publish: index or tree differs from the commit"
+pass assemble-index-at-publish
+
+# A hook that stages something else changes the commit: it is not published.
+while read -r name hook; do
+  new_case "assemble-hook-$name" "$CHANGELOG_UNRELEASED"
+  with_fragment 17-a.md $'### Added\n- a\n'
+  printf 'generated\n' >"$wt/.git/info/exclude"
+  printf '#!/bin/sh\n%s\n' "$hook" >"$wt/.git/hooks/pre-commit"
+  chmod +x "$wt/.git/hooks/pre-commit"
+  assemble VERSION=v0.4.0-alpha
+  expect_output "did not make exactly the prepared commit"
+  rm -f "${wt:?}/.git/hooks/pre-commit"
+  expect_untouched_then_rerun
+  pass "$case_name"
+done <<'EOF'
+adds-all git add -A
+adds-generated echo x >generated; git add -f generated
+EOF
+
+# A fragment deleted at any moment is in the release, or there is no release.
+for moment in rev-parse ls-tree commit; do
+  new_case "assemble-fragment-deleted-at-$moment" "$CHANGELOG_UNRELEASED"
+  with_fragment 17-a.md $'### Added\n- a\n'
+  with_fragment 18-b.md $'### Added\n- b\n'
+  assemble_with_git "$moment" 'rm -f changelog.d/17-a.md'
+  if [ "$rc" -ne 0 ]; then
+    [ "$(git -C "$wt" rev-parse HEAD)" = "$head_before" ] || fail "$case_name: failed, but published"
+  else
+    git -C "$wt" show HEAD:CHANGELOG.md | grep -qx -- '- a' ||
+      fail "$case_name: the deleted fragment is missing from the release"
+    [ -z "$(git -C "$wt" status --porcelain)" ] || fail "$case_name: index or tree differs from the commit"
+  fi
+  pass "$case_name"
+done
+
+# A failing git diff is not taken for an edit.
+new_case assemble-diff-fails "$CHANGELOG_UNRELEASED"
+with_fragment 17-a.md $'### Added\n- a\n'
+assemble_with_git diff 'exit 128'
+if [ "$rc" -ne 0 ]; then fail "assemble-diff-fails: failed: $out"; fi
+[ -z "$(git -C "$wt" status --porcelain)" ] ||
+  fail "assemble-diff-fails: index or tree differs from the commit"
+pass assemble-diff-fails
 
 other_commit='git -c user.name=other -c user.email=other@example.invalid -c commit.gpgsign=false commit -q -m other --only'
 
