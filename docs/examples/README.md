@@ -8,12 +8,19 @@
 | Task | Program |
 |---|---|
 | Generate keys, sign and verify in one process | [First signature](../getting-started/installation.md#your-first-frost-signature) |
+| Generate keys, sign and handle too few signers with the service | [Service API](../service-api/user.md) |
+| Create key shares with a trusted dealer and check one | [Trusted dealer key generation](../trusted-dealer-keygen/user.md) |
+| Choose a ciphersuite by name at run time | [Ciphersuite selection](../ciphersuite-selection/user.md) |
 | Run both rounds with separate signers and check each share | [Two-round signing](../two-round-signing/user.md) |
 | Sign through a coordinator in one process | [Below](#sign-through-a-coordinator) |
+| Run round one before the message is known | [Nonce preprocessing](../nonce-preprocessing/user.md) |
+| Hash a large message before signing | [Pre-hashing](../pre-hashing/user.md) |
 | Find the signer that sent a bad share | [Identifiable abort](../identifiable-abort/engineering.md) |
 | Verify many signatures together | [Batch verification](../batch-verification/user.md) |
 | Sign under a randomized public key | [Rerandomized signing](../rerandomized-signing/user.md) |
 | Store and load key packages | [Keystore](../keystore/user.md) |
+| Turn protocol values into bytes and back | [Versioned serialization](../versioned-serialization/user.md) |
+| Sign a commitment with an Ed25519 key and check it | [Crypto signer](../crypto-signer/user.md) |
 | Sanitize an error | [Error sanitization](../error-sanitization/user.md) |
 | Sign on several machines from a shell | [`frost` CLI](../frost-cli/cli.md#example-a-2-of-3-signature) |
 

@@ -32,7 +32,7 @@ All of them implement the same `ciphersuite.Ciphersuite` interface, so the rest 
 To choose by name, for example from a configuration file:
 
 ```go
-// Fragment. Import: pkg/frost/ciphersuite/suites.
+// Fragment. Import: github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/suites.
 suite, err := suites.ByName("p256")
 if err != nil {
     return err
