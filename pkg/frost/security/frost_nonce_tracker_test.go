@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -62,17 +63,15 @@ func TestFrostNonceTracker_DetectHidingNonceReuse(t *testing.T) {
 
 	// Create commitments with same hiding nonce
 	hidingNonce := suite.Group().NewScalar()
-	bindingNonce1 := suite.Group().NewScalar()
-	bindingNonce2 := suite.Group().NewScalar()
 
 	commitments1 := frost.SigningCommitments{
 		HidingNonceCommitment:  suite.Group().ScalarBaseMult(hidingNonce),
-		BindingNonceCommitment: suite.Group().ScalarBaseMult(bindingNonce1),
+		BindingNonceCommitment: randomNonceCommitment(t),
 	}
 
 	commitments2 := frost.SigningCommitments{
 		HidingNonceCommitment:  suite.Group().ScalarBaseMult(hidingNonce), // REUSED!
-		BindingNonceCommitment: suite.Group().ScalarBaseMult(bindingNonce2),
+		BindingNonceCommitment: randomNonceCommitment(t),
 	}
 
 	// First recording should succeed
@@ -102,17 +101,15 @@ func TestFrostNonceTracker_DetectBindingNonceReuse(t *testing.T) {
 	participantID := frost.Identifier(1)
 
 	// Create commitments with same binding nonce
-	hidingNonce1 := suite.Group().NewScalar()
-	hidingNonce2 := suite.Group().NewScalar()
 	bindingNonce := suite.Group().NewScalar()
 
 	commitments1 := frost.SigningCommitments{
-		HidingNonceCommitment:  suite.Group().ScalarBaseMult(hidingNonce1),
+		HidingNonceCommitment:  randomNonceCommitment(t),
 		BindingNonceCommitment: suite.Group().ScalarBaseMult(bindingNonce),
 	}
 
 	commitments2 := frost.SigningCommitments{
-		HidingNonceCommitment:  suite.Group().ScalarBaseMult(hidingNonce2),
+		HidingNonceCommitment:  randomNonceCommitment(t),
 		BindingNonceCommitment: suite.Group().ScalarBaseMult(bindingNonce), // REUSED!
 	}
 
@@ -144,6 +141,28 @@ func randomNonceCommitment(t *testing.T) group.Element {
 	return grp.ScalarBaseMult(nonce)
 }
 
+// requireRefused checks that err names the refused commitment, "hiding" or
+// "binding", and wraps the error of the store.
+func requireRefused(t *testing.T, err error, refused string, want error) {
+	t.Helper()
+	if !errors.Is(err, want) {
+		t.Errorf("expected %v, got: %v", want, err)
+	} else if !strings.HasPrefix(err.Error(), refused+" commitment recording failed") {
+		t.Errorf("expected the %s commitment to be refused, got: %v", refused, err)
+	}
+}
+
+func requireSessionCount(t *testing.T, tracker *FrostNonceTracker, sessionID string, want int) {
+	t.Helper()
+	count, err := tracker.SessionCommitmentCount(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("SessionCommitmentCount failed: %v", err)
+	}
+	if count != want {
+		t.Errorf("expected %d commitments, got %d", want, count)
+	}
+}
+
 // TestFrostNonceTracker_RefusedCallRecordsNothing tests that a call with one
 // reused commitment does not record the other one.
 func TestFrostNonceTracker_RefusedCallRecordsNothing(t *testing.T) {
@@ -160,26 +179,15 @@ func TestFrostNonceTracker_RefusedCallRecordsNothing(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name            string
+		name, refused   string
 		hiding, binding group.Element
 	}{
-		{"both reused", recorded.HidingNonceCommitment, recorded.BindingNonceCommitment},
-		{"hiding reused", recorded.HidingNonceCommitment, fresh.BindingNonceCommitment},
-		{"binding reused", fresh.HidingNonceCommitment, recorded.BindingNonceCommitment},
+		{"both reused", "hiding", recorded.HidingNonceCommitment, recorded.BindingNonceCommitment},
+		{"hiding reused", "hiding", recorded.HidingNonceCommitment, fresh.BindingNonceCommitment},
+		{"binding reused", "binding", fresh.HidingNonceCommitment, recorded.BindingNonceCommitment},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tracker := NewDefaultFrostNonceTracker()
-			requireCount := func(want int) {
-				t.Helper()
-				count, err := tracker.SessionCommitmentCount(ctx, sessionID)
-				if err != nil {
-					t.Fatalf("SessionCommitmentCount failed: %v", err)
-				}
-				if count != want {
-					t.Errorf("expected %d commitments, got %d", want, count)
-				}
-			}
-
 			if err := tracker.RecordSigningCommitments(ctx, sessionID, participantID, recorded); err != nil {
 				t.Fatalf("RecordSigningCommitments failed: %v", err)
 			}
@@ -187,15 +195,13 @@ func TestFrostNonceTracker_RefusedCallRecordsNothing(t *testing.T) {
 				HidingNonceCommitment:  tc.hiding,
 				BindingNonceCommitment: tc.binding,
 			})
-			if !errors.Is(err, ErrCommitmentReused) {
-				t.Errorf("expected ErrCommitmentReused, got: %v", err)
-			}
-			requireCount(2)
+			requireRefused(t, err, tc.refused, ErrCommitmentReused)
+			requireSessionCount(t, tracker, sessionID, 2)
 
 			if err := tracker.RecordSigningCommitments(ctx, sessionID, participantID, fresh); err != nil {
 				t.Errorf("fresh commitments were refused: %v", err)
 			}
-			requireCount(4)
+			requireSessionCount(t, tracker, sessionID, 4)
 		})
 	}
 }
@@ -206,57 +212,129 @@ func TestFrostNonceTracker_RefusedCallRecordsNothing(t *testing.T) {
 func TestFrostNonceTracker_ConcurrentRecording(t *testing.T) {
 	const participantID = frost.Identifier(1)
 	const callers = 8
-	const rounds = 50
+	const rounds = 200
 	ctx := context.Background()
 
 	same := make([]frost.SigningCommitments, callers)
+	sameHiding := make([]frost.SigningCommitments, callers)
 	sameBinding := make([]frost.SigningCommitments, callers)
 	hiding, binding := randomNonceCommitment(t), randomNonceCommitment(t)
 	for i := range callers {
 		same[i] = frost.SigningCommitments{HidingNonceCommitment: hiding, BindingNonceCommitment: binding}
+		sameHiding[i] = frost.SigningCommitments{
+			HidingNonceCommitment: hiding, BindingNonceCommitment: randomNonceCommitment(t),
+		}
 		sameBinding[i] = frost.SigningCommitments{
 			HidingNonceCommitment: randomNonceCommitment(t), BindingNonceCommitment: binding,
 		}
 	}
 
-	for name, commitments := range map[string][]frost.SigningCommitments{
-		"same commitments":        same,
-		"same binding commitment": sameBinding,
+	config := DefaultProductionConfig()
+	for trackersName, trackers := range map[string][]*FrostNonceTracker{
+		"one tracker":                       {NewDefaultFrostNonceTracker()},
+		"two trackers of one configuration": {config.GetOrCreateNonceTracker(), config.GetOrCreateNonceTracker()},
+		// The struct has the methods of the interface only, so no pair write
+		"one tracker of another store": {NewFrostNonceTracker(struct{ CommitmentTracker }{NewInMemoryCommitmentTracker()})},
 	} {
-		t.Run(name, func(t *testing.T) {
-			tracker := NewDefaultFrostNonceTracker()
-			for round := range rounds {
-				sessionID := fmt.Sprintf("test-session-concurrent-%d", round)
-				errs := make([]error, callers)
-				start := make(chan struct{})
-				var wg sync.WaitGroup
-				for i := range callers {
-					wg.Go(func() {
-						<-start
-						errs[i] = tracker.RecordSigningCommitments(ctx, sessionID, participantID, commitments[i])
-					})
-				}
-				close(start)
-				wg.Wait()
-
-				successes := 0
-				for _, err := range errs {
-					if err == nil {
-						successes++
-					} else if !errors.Is(err, ErrCommitmentReused) {
-						t.Errorf("expected ErrCommitmentReused, got: %v", err)
+		for _, tc := range []struct {
+			name, refused string
+			commitments   []frost.SigningCommitments
+		}{
+			{"same commitments", "hiding", same},
+			{"same hiding commitment", "hiding", sameHiding},
+			{"same binding commitment", "binding", sameBinding},
+		} {
+			t.Run(trackersName+"/"+tc.name, func(t *testing.T) {
+				for round := range rounds {
+					sessionID := fmt.Sprintf("%s-%d", tc.name, round)
+					errs := make([]error, callers)
+					start := make(chan struct{})
+					var wg sync.WaitGroup
+					for i := range callers {
+						wg.Go(func() {
+							<-start
+							errs[i] = trackers[i%len(trackers)].RecordSigningCommitments(ctx, sessionID, participantID, tc.commitments[i])
+						})
 					}
+					close(start)
+					wg.Wait()
+
+					successes := 0
+					for _, err := range errs {
+						if err == nil {
+							successes++
+						} else {
+							requireRefused(t, err, tc.refused, ErrCommitmentReused)
+						}
+					}
+					if successes != 1 {
+						t.Errorf("expected 1 successful call, got %d", successes)
+					}
+					requireSessionCount(t, trackers[0], sessionID, 2)
 				}
-				if successes != 1 {
-					t.Errorf("expected 1 successful call, got %d", successes)
-				}
-				count, err := tracker.SessionCommitmentCount(ctx, sessionID)
-				if err != nil {
-					t.Fatalf("SessionCommitmentCount failed: %v", err)
-				}
-				if count != 2 {
-					t.Errorf("expected 2 commitments, got %d", count)
-				}
+			})
+		}
+	}
+}
+
+// failingStore is a store with a RecordCommitment of its own, which returns err
+// at the write with the number failAt. It embeds the in-memory store.
+type failingStore struct {
+	*InMemoryCommitmentTracker
+	failAt, writes int
+	err            error
+}
+
+func (s *failingStore) RecordCommitment(ctx context.Context, commitment CommitmentIdentifier) error {
+	s.writes++
+	if s.writes == s.failAt {
+		return s.err
+	}
+	return s.InMemoryCommitmentTracker.RecordCommitment(ctx, commitment)
+}
+
+// TestFrostNonceTracker_OtherStore tests the two separate writes to a store
+// without a pair write.
+func TestFrostNonceTracker_OtherStore(t *testing.T) {
+	const sessionID = "test-session-other-store"
+	const participantID = frost.Identifier(1)
+	errStore := errors.New("store failed")
+	commitments := frost.SigningCommitments{
+		HidingNonceCommitment:  randomNonceCommitment(t),
+		BindingNonceCommitment: randomNonceCommitment(t),
+	}
+
+	for _, tc := range []struct {
+		name          string
+		failAt        int
+		refused       string
+		writes, count int
+	}{
+		{"no write fails", 0, "", 2, 2},
+		{"first write fails", 1, "hiding", 1, 0},
+		{"second write fails", 2, "binding", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &failingStore{
+				InMemoryCommitmentTracker: NewInMemoryCommitmentTracker(), failAt: tc.failAt, err: errStore,
+			}
+			tracker := NewFrostNonceTracker(store)
+
+			err := tracker.RecordSigningCommitments(context.Background(), sessionID, participantID, commitments)
+			if tc.refused != "" {
+				requireRefused(t, err, tc.refused, errStore)
+			} else if err != nil {
+				t.Errorf("RecordSigningCommitments failed: %v", err)
+			}
+			if store.writes != tc.writes {
+				t.Errorf("expected %d writes to the store, got %d", tc.writes, store.writes)
+			}
+			requireSessionCount(t, tracker, sessionID, tc.count)
+
+			// A commitment that stays recorded is refused in the next call
+			if tc.count > 0 {
+				err = tracker.RecordSigningCommitments(context.Background(), sessionID, participantID, commitments)
+				requireRefused(t, err, "hiding", ErrCommitmentReused)
 			}
 		})
 	}
@@ -474,10 +552,9 @@ func TestFrostNonceTracker_AtomicCommitmentRecording(t *testing.T) {
 	participantID := frost.Identifier(1)
 
 	// Create first set of commitments
-	hidingNonce1 := suite.Group().NewScalar()
 	bindingNonce1 := suite.Group().NewScalar()
 	commitments1 := frost.SigningCommitments{
-		HidingNonceCommitment:  suite.Group().ScalarBaseMult(hidingNonce1),
+		HidingNonceCommitment:  randomNonceCommitment(t),
 		BindingNonceCommitment: suite.Group().ScalarBaseMult(bindingNonce1),
 	}
 
@@ -488,9 +565,8 @@ func TestFrostNonceTracker_AtomicCommitmentRecording(t *testing.T) {
 	}
 
 	// Create second set with same binding nonce (will fail)
-	hidingNonce2 := suite.Group().NewScalar()
 	commitments2 := frost.SigningCommitments{
-		HidingNonceCommitment:  suite.Group().ScalarBaseMult(hidingNonce2),
+		HidingNonceCommitment:  randomNonceCommitment(t),
 		BindingNonceCommitment: suite.Group().ScalarBaseMult(bindingNonce1), // REUSED!
 	}
 
