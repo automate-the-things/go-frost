@@ -143,264 +143,65 @@ func parseSigners(list string) ([]uint16, error) {
 	return ids, nil
 }
 
-// commitFiles writes the two files of the commit command. The nonces file is reserved
-// first, and its descriptor stays open until finish or rollback so that its identity
-// cannot be reused for another file.
-type commitFiles struct {
-	noncesPath string
-	nonces     *os.File
-	noncesInfo fs.FileInfo
+// openOutput checks --output before any nonce exists. It returns nil when nothing is at
+// path, and refuses an existing file. Anything else, such as /dev/stdout or a pipe, is
+// opened for writing and returned.
+func openOutput(path string) (*os.File, error) {
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
 
-	commitment []byte
-	stream     *os.File    // the opened output when it is not a regular file
-	temp       string      // the written commitment, to be renamed to dest
-	dest       string      // the output path with every symlink resolved
-	old        fs.FileInfo // the file at dest when it was checked, nil when there was none
-}
-
-// writeCommitFiles writes the nonces to a new file and then publishes the commitment.
-// On failure it removes the nonces and temporary files it created.
-func writeCommitFiles(noncesPath, commitmentPath string, nonces, commitment []byte) error {
-	c, err := reserveNonces(noncesPath)
+	exists := fmt.Errorf("%s already exists and commit never replaces a file; choose another --output path", path)
+	f, err := os.OpenFile(path, os.O_WRONLY, 0) //nolint:gosec // CLI intentionally writes user-specified files
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("%w (%w)", exists, err)
 	}
-	err = c.prepareCommitment(commitmentPath, commitment)
-	if err == nil {
-		err = c.writeNonces(nonces)
-	}
-	if err == nil {
-		err = c.publishCommitment()
-	}
-	if err == nil {
-		err = c.finish()
+	info, err := f.Stat()
+	if err == nil && info.Mode().IsRegular() {
+		err = exists
 	}
 	if err != nil {
-		return errors.Join(err, c.rollback())
+		return nil, errors.Join(err, f.Close())
 	}
-	return nil
+	return f, nil
 }
 
-// reserveNonces creates an empty nonces file with owner-only permissions. It never
-// opens an existing path, a dangling symlink included.
-func reserveNonces(path string) (*commitFiles, error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600) //nolint:gosec // CLI intentionally writes user-specified files
+// createFile creates path with owner-only permissions. It never opens an existing path,
+// a dangling symlink included.
+func createFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600) //nolint:gosec // CLI intentionally writes user-specified files
+}
+
+// writeCommitFiles writes the nonces to a new file and then the commitment to output, or
+// to a new file at commitmentPath when output is nil. It returns the files it created and
+// removes none of them, because the commitment may have been read already.
+func writeCommitFiles(noncesPath, commitmentPath string, output *os.File, nonces, commitment []byte) (created []string, err error) {
+	f, err := createFile(noncesPath)
 	if errors.Is(err, fs.ErrExist) {
-		return nil, fmt.Errorf("nonces file %s already exists; delete it once its signing round is finished or abandoned, or choose another --nonces path", path)
+		return nil, fmt.Errorf("nonces file %s already exists; delete it once its signing round is finished or abandoned, or choose another --nonces path", noncesPath)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("writing nonces file: %w", err)
 	}
-	c := &commitFiles{noncesPath: path, nonces: f}
-	if c.noncesInfo, err = f.Stat(); err != nil {
-		return nil, errors.Join(fmt.Errorf("writing nonces file: %w", err), c.rollback())
-	}
-	return c, nil
-}
-
-// prepareCommitment refuses an output that is the nonces file, then writes the commitment
-// to a temporary file next to its destination. An output that is not a regular file is
-// kept open for publishCommitment instead.
-func (c *commitFiles) prepareCommitment(path string, data []byte) error {
-	c.commitment = data
-	err := c.openOutput(path)
-	if err == nil && c.stream == nil {
-		err = c.writeTemporary()
-	}
-	if err != nil {
-		return fmt.Errorf("writing commitment file: %w", err)
-	}
-	return nil
-}
-
-// openOutput opens path without creating or truncating it, and sets either stream or
-// dest and old.
-func (c *commitFiles) openOutput(path string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY, 0) //nolint:gosec // CLI intentionally writes user-specified files
-	if errors.Is(err, fs.ErrNotExist) {
-		c.dest, err = resolveOutput(path)
-		return err
-	}
-	if err != nil {
-		return err
+	created = append(created, noncesPath)
+	_, err = f.Write(nonces)
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return created, fmt.Errorf("writing nonces file: %w", err)
 	}
 
-	info, err := f.Stat()
-	if err == nil && os.SameFile(info, c.noncesInfo) {
-		err = errors.New("--output and --nonces are the same file")
-	}
-	if err != nil {
-		return errors.Join(err, f.Close())
-	}
-	if !info.Mode().IsRegular() {
-		c.stream = f
-		return nil
-	}
-
-	c.old = info
-	if err := f.Close(); err != nil {
-		return err
-	}
-	c.dest, err = resolveOutput(path)
-	return err
-}
-
-// writeTemporary writes the commitment next to dest. The name does not match the
-// default pattern of collect-commitments.
-func (c *commitFiles) writeTemporary() error {
-	f, err := os.CreateTemp(filepath.Dir(c.dest), ".frost-commit-*.tmp")
-	if err != nil {
-		return err
-	}
-	c.temp = f.Name()
-
-	_, err = f.Write(c.commitment)
-	if err == nil && c.old != nil {
-		err = f.Chmod(c.old.Mode().Perm())
-	}
-	return errors.Join(err, f.Close())
-}
-
-// resolveOutput follows the symlinks of path, whose last target may be missing.
-func resolveOutput(path string) (string, error) {
-	const maxLinks = 40
-	for range maxLinks {
-		dir, base := filepath.Split(path)
-		if base == "" {
-			return "", fmt.Errorf("%s is not a file name", path)
+	if output == nil {
+		if output, err = createFile(commitmentPath); err != nil {
+			return created, fmt.Errorf("writing commitment file: %w", err)
 		}
-		if dir == "" {
-			dir = "."
-		}
-		dir, err := filepath.EvalSymlinks(dir)
-		if err != nil {
-			return "", err
-		}
-		path = filepath.Join(dir, base)
-
-		info, err := os.Lstat(path)
-		if errors.Is(err, fs.ErrNotExist) || (err == nil && info.Mode()&fs.ModeSymlink == 0) {
-			return path, nil
-		}
-		if err != nil {
-			return "", err
-		}
-		target, err := os.Readlink(path)
-		if err != nil {
-			return "", err
-		}
-		if !filepath.IsAbs(target) {
-			// filepath.Join would drop a ".." before the symlink in front of it is resolved.
-			target = dir + string(filepath.Separator) + target
-		}
-		path = target
+		created = append(created, commitmentPath)
 	}
-	return "", errors.New("too many levels of symbolic links")
-}
-
-// writeNonces writes the nonces through the descriptor of the reserved file.
-func (c *commitFiles) writeNonces(data []byte) error {
-	_, err := c.nonces.Write(data)
-	if err == nil {
-		err = c.nonces.Sync()
+	_, err = output.Write(commitment)
+	if err = errors.Join(err, output.Close()); err != nil {
+		return created, fmt.Errorf("writing commitment file: %w", err)
 	}
-	if err != nil {
-		return fmt.Errorf("writing nonces file: %w", err)
-	}
-	return nil
-}
-
-// publishCommitment puts the commitment at its destination, unless the nonces path or
-// the destination no longer holds the file seen earlier.
-func (c *commitFiles) publishCommitment() error {
-	err := c.checkNonces()
-	if err != nil {
-		return err
-	}
-	if c.stream != nil {
-		_, err = c.stream.Write(c.commitment)
-		err = errors.Join(err, c.stream.Close())
-		c.stream = nil
-	} else if err = c.checkDestination(); err == nil {
-		if err = os.Rename(c.temp, c.dest); err == nil {
-			c.temp = ""
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("writing commitment file: %w", err)
-	}
-	return nil
-}
-
-// checkDestination reports an error unless dest is as openOutput found it.
-func (c *commitFiles) checkDestination() error {
-	info, err := os.Lstat(c.dest)
-	if errors.Is(err, fs.ErrNotExist) && c.old == nil {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if c.old == nil || !os.SameFile(info, c.old) {
-		return fmt.Errorf("%s was changed by another process", c.dest)
-	}
-	return nil
-}
-
-// checkNonces reports an error unless the nonces path holds the reserved file.
-func (c *commitFiles) checkNonces() error {
-	info, err := os.Lstat(c.noncesPath)
-	if err != nil {
-		return fmt.Errorf("checking nonces file: %w", err)
-	}
-	if !os.SameFile(info, c.noncesInfo) {
-		return fmt.Errorf("nonces file %s was replaced by another process", c.noncesPath)
-	}
-	return nil
-}
-
-// finish checks that the published commitment still has its nonces and closes the nonces file.
-func (c *commitFiles) finish() error {
-	err := c.checkNonces()
-	if err == nil {
-		err = c.nonces.Close()
-	}
-	if err != nil {
-		return fmt.Errorf("the new commitment has no usable nonces, do not share it: %w", err)
-	}
-	return nil
-}
-
-// rollback empties the nonces file, removes it if its path still holds it, and removes
-// the temporary commitment file. It returns every cleanup error.
-func (c *commitFiles) rollback() error {
-	var errs []error
-	report := func(step string, err error) {
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", step, err))
-		}
-	}
-
-	report("emptying nonces file", c.nonces.Truncate(0))
-	info, err := os.Lstat(c.noncesPath)
-	created := err == nil && c.noncesInfo != nil && os.SameFile(info, c.noncesInfo)
-	report("closing nonces file", c.nonces.Close())
-	switch {
-	case created:
-		report("removing nonces file", os.Remove(c.noncesPath))
-	case err == nil:
-		report("removing nonces file", fmt.Errorf("%s is not the file this run created and was left in place", c.noncesPath))
-	case !errors.Is(err, fs.ErrNotExist):
-		report("removing nonces file", err)
-	}
-
-	if c.stream != nil {
-		report("closing commitment output", c.stream.Close())
-	}
-	if c.temp != "" {
-		report("removing temporary commitment file", os.Remove(c.temp))
-	}
-	return errors.Join(errs...)
+	return created, nil
 }
 
 func main() {
@@ -832,6 +633,15 @@ func commitCommand() {
 	if *outputNonces == "" {
 		*outputNonces = fmt.Sprintf("nonces-%d.json", participantID)
 	}
+	if filepath.Clean(*outputCommitment) == filepath.Clean(*outputNonces) {
+		fmt.Fprintf(os.Stderr, "Error: --output and --nonces are the same file\n")
+		os.Exit(1)
+	}
+	output, err := openOutput(*outputCommitment)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: commitment file: %v\n", err)
+		os.Exit(1)
+	}
 
 	// Read key packages
 	keysData, err := os.ReadFile(*keysFile)
@@ -956,10 +766,13 @@ func commitCommand() {
 		os.Exit(1)
 	}
 
-	err = writeCommitFiles(*outputNonces, *outputCommitment, noncesData, commitmentData)
+	created, err := writeCommitFiles(*outputNonces, *outputCommitment, output, noncesData, commitmentData)
 	secmem.ZeroBytes(noncesData)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		if len(created) > 0 {
+			fmt.Fprintf(os.Stderr, "This run failed: do not share the commitment, delete the files it created (%s) and run commit again\n", strings.Join(created, ", "))
+		}
 		os.Exit(1)
 	}
 
