@@ -1,6 +1,6 @@
 # FROST Transport Tests
 
-> **Status: REFERENCE** · Last verified: 2026-12-24
+> **Status: REFERENCE** · Last verified: 2026-12-27
 > The tests in `test/transport`: what they cover, how to run them and the HTTP protocol they use.
 
 These tests run the two FROST signing rounds over HTTP. Each participant is an HTTP server with its own key package and its own loopback port. All servers and the coordinator run inside the one test process, so the tests exercise the protocol and its serialization over real connections, not separate machines.
@@ -60,9 +60,9 @@ The container compiles and runs the tests when it starts, and downloads the Go m
 ### Adding a test
 
 1. Write the test in `transport_test.go`. The file already has the `integration` build tag.
-2. Create the key packages with `GenerateKeys`, and one `NewNode` for each participant on `127.0.0.1:0`, so that the system picks a free port.
+2. Create the key packages with `GenerateKeys`, and one `NewNode` for each participant on `127.0.0.1:0` (see [Ports](#ports)).
 3. Call `Start` on each node and defer its `Stop`.
-4. Create the coordinator with `NewNetworkCoordinator`. Take the addresses from `addrsOf`, after `Start`: only then is the port known. For a peer that must be unreachable, use `unusedAddr`.
+4. Create the coordinator with `NewNetworkCoordinator`. Take the addresses from `addrsOf`, after `Start`. For a peer that must be unreachable, use `unusedAddr`.
 5. Call `Sign`, then `VerifySignature` on a node, and check both results.
 6. Add the test to the table above.
 
@@ -77,13 +77,15 @@ No port is fixed. Nodes listen on `127.0.0.1:0`, the operating system picks a fr
 
 ## HTTP protocol
 
-Bodies are JSON. `/round1`, `/round2` and `/verify` accept only `POST` and answer any other method with status 405.
+Request bodies are JSON. Successful responses are JSON too, except from `/health`. Error responses are plain text. Byte values, such as the message and the commitments, are base64 strings in the JSON. The field names are in the request and response types in `node.go`.
+
+`/round1`, `/round2` and `/verify` accept only `POST` and answer any other method with status 405.
 
 | Endpoint | Request | Response |
 |---|---|---|
 | `/round1` | Session ID | The session ID, the node's identifier and its two nonce commitments |
 | `/round2` | Session ID, message, commitment list | The node's identifier and signature share |
-| `/verify` | Message, signature, group public key | `valid`, and `error` when verification fails |
+| `/verify` | Message, signature (`R` and `z` as separate fields), group public key | `valid`, and `error` when verification fails |
 | `/health` | None | `OK` as plain text |
 
 The coordinator contacts all signers of a round concurrently, and one failed request fails the signing. Its HTTP client times out after 30 seconds. Any node can answer `/verify`, whether or not it signed.
