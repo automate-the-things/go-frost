@@ -43,6 +43,12 @@ type suitePin struct {
 	badRErr      error
 	identityRErr error
 	badZErr      error // for a z of 0xff bytes
+
+	// Error texts as literals: a text taken from the errors above would
+	// follow a change of the production text.
+	badRText      string
+	identityRText string
+	badZText      string
 }
 
 func errInvalidEncoding(reason string) error {
@@ -61,13 +67,16 @@ var suitePins = []suitePin{
 			{"HDKG", "be119adc1f685bbc4ef2fdaa2af5149365f08d611ac55453bd4d931d89dbac09", "7b996ba4b42758b705f82a0faf6a0bb25a9ef0d3fb294e64d9499b59a54a8c0e"},
 			{"HID", "52d05a9df92730a9ee8f411328c3d30d54871941f106377f8ea69a084bafc40f", "a5160fc234dc01795ab61a77eb02f6478864d548c29746b11cf9b0ba5f3c4509"},
 		},
-		publicKey:    "0a5c0b6f86a603a1fe1784bc80e19c96c2adaba59ccb1a0ea1575b0a5e6b434f",
-		signature:    "f5c0731cbe3f32ebed6b58ae97f6b35522c211ee5fd808b79694472bbcb38f8e4bbd3b976d1747f2732907f7920fb70f5d8093fc001bfac17d43b1e7babd7205",
-		badR:         "02" + strings.Repeat("00", 31),
-		identityR:    "01" + strings.Repeat("00", 31),
-		badRErr:      errInvalidEncoding("invalid element encoding"),
-		identityRErr: frost.ErrIdentityElement,
-		badZErr:      errInvalidEncoding("invalid scalar encoding"),
+		publicKey:     "0a5c0b6f86a603a1fe1784bc80e19c96c2adaba59ccb1a0ea1575b0a5e6b434f",
+		signature:     "f5c0731cbe3f32ebed6b58ae97f6b35522c211ee5fd808b79694472bbcb38f8e4bbd3b976d1747f2732907f7920fb70f5d8093fc001bfac17d43b1e7babd7205",
+		badR:          "02" + strings.Repeat("00", 31),
+		identityR:     "01" + strings.Repeat("00", 31),
+		badRErr:       errInvalidEncoding("invalid element encoding"),
+		identityRErr:  frost.ErrIdentityElement,
+		badZErr:       errInvalidEncoding("invalid scalar encoding"),
+		badRText:      "verification failed for signature: failed to deserialize R: parameter data is invalid: invalid element encoding: deserialization failed",
+		identityRText: "verification failed for signature: failed to deserialize R: identity element not allowed",
+		badZText:      "verification failed for signature: failed to deserialize z: parameter data is invalid: invalid scalar encoding: deserialization failed",
 	},
 	{
 		id: "FROST-RISTRETTO255-SHA512-v1",
@@ -80,13 +89,16 @@ var suitePins = []suitePin{
 			{"HDKG", "414413f08d4716eee42e30e2e1632edc75292b1d3d3d6f384c00a35579168403", "6dfe0dc484fd20610251742d00a3149dfc715382154032038293c70de0ffd80c"},
 			{"HID", "6a413da02b2cbd7a1b13a51efa5229fa2213996bbe6dfbbeb4d8c03439102704", "550442b2c8aaf1b0ff4a70e2a07f46d8e12c75d5a2aa13b8a4276d37b5fe1101"},
 		},
-		publicKey:    "0a69c0d8d6e7f6c2af8cb3a8b40aab602ad69b92be411c4834ecec15b15c3e76",
-		signature:    "448de058be6cc0ed13b503c7b00734778e85997186d533ad1a964e3325c95b5caacdfd3a5bdf5268524f3f26c88662fa9420bac24bac2c3dc57da3f11c4d3103",
-		badR:         strings.Repeat("ff", 32),
-		identityR:    strings.Repeat("00", 32),
-		badRErr:      errInvalidEncoding("invalid element encoding"),
-		identityRErr: frost.ErrIdentityElement,
-		badZErr:      errInvalidEncoding("invalid scalar encoding"),
+		publicKey:     "0a69c0d8d6e7f6c2af8cb3a8b40aab602ad69b92be411c4834ecec15b15c3e76",
+		signature:     "448de058be6cc0ed13b503c7b00734778e85997186d533ad1a964e3325c95b5caacdfd3a5bdf5268524f3f26c88662fa9420bac24bac2c3dc57da3f11c4d3103",
+		badR:          strings.Repeat("ff", 32),
+		identityR:     strings.Repeat("00", 32),
+		badRErr:       errInvalidEncoding("invalid element encoding"),
+		identityRErr:  frost.ErrIdentityElement,
+		badZErr:       errInvalidEncoding("invalid scalar encoding"),
+		badRText:      "verification failed for signature: failed to deserialize R: parameter data is invalid: invalid element encoding: deserialization failed",
+		identityRText: "verification failed for signature: failed to deserialize R: identity element not allowed",
+		badZText:      "verification failed for signature: failed to deserialize z: parameter data is invalid: invalid scalar encoding: deserialization failed",
 	},
 	{
 		id: "FROST-ED448-SHAKE256-v1",
@@ -99,13 +111,16 @@ var suitePins = []suitePin{
 			{"HDKG", "d516ab7d80955d97af01aee0f739a8d63919cbfced2cbe9151c0b1e9f569d078bb594e856121cbaa7d6bad15ffa48fc1cfa59c2c0c0dc41000", "a0fa8ea057ae651d9351d888cc8bbbca9b301fff41904c61328d2c95fe6a1484ee5a01a7e3e857bc42d7c320325063db3170be5dfc6c760f00"},
 			{"HID", "ce8910bf5fc6164e24fc0978ee467bdd0a4302ed19a9a7abdb06390602eee881454e61ba08c0041e1656da122e0424a84abecc0d9120e21000", "9df18654e4abbb0330097db9858cec9d6cd5b4093e9bf28828ca71fac0df066c0be57ac5a9f9477a56a6281630e06539f880073f5ab0e53a00"},
 		},
-		publicKey:    "2c9d99e741c39997e4652eba03bb7e96d317f26c0ba969d8fa7a8703b7fdf078b059eb5d42dd0929983215548788840fe73d4a18c207262d00",
-		signature:    "6298d7d47bb0e19ab5ff8cd4eeb3888a16bb848f857d6de77281556a828631f195f906cb8076187e641a95812003e274431d97991774721b00b3fed8930ad18318a05b0c2a8c04fc850fcc837fac3f18868064a74327442b5adb75285a6f675c6583dcf8e241bb545498bd7e09364b393a00",
-		badR:         strings.Repeat("ff", 57),
-		identityR:    "01" + strings.Repeat("00", 56),
-		badRErr:      errInvalidEncoding("failed to decode point"),
-		identityRErr: frost.ErrIdentityElement,
-		badZErr:      errInvalidEncoding("scalar value >= group order"),
+		publicKey:     "2c9d99e741c39997e4652eba03bb7e96d317f26c0ba969d8fa7a8703b7fdf078b059eb5d42dd0929983215548788840fe73d4a18c207262d00",
+		signature:     "6298d7d47bb0e19ab5ff8cd4eeb3888a16bb848f857d6de77281556a828631f195f906cb8076187e641a95812003e274431d97991774721b00b3fed8930ad18318a05b0c2a8c04fc850fcc837fac3f18868064a74327442b5adb75285a6f675c6583dcf8e241bb545498bd7e09364b393a00",
+		badR:          strings.Repeat("ff", 57),
+		identityR:     "01" + strings.Repeat("00", 56),
+		badRErr:       errInvalidEncoding("failed to decode point"),
+		identityRErr:  frost.ErrIdentityElement,
+		badZErr:       errInvalidEncoding("scalar value >= group order"),
+		badRText:      "verification failed for signature: failed to deserialize R: parameter data is invalid: failed to decode point: deserialization failed",
+		identityRText: "verification failed for signature: failed to deserialize R: identity element not allowed",
+		badZText:      "verification failed for signature: failed to deserialize z: parameter data is invalid: scalar value >= group order: deserialization failed",
 	},
 	{
 		id: "FROST-P256-SHA256-v1",
@@ -118,13 +133,16 @@ var suitePins = []suitePin{
 			{"HDKG", "75bcb84e1f29407dd4ed85baa0dd6d3b016470380c72067a4d3d28476b9792af", "d3abfdbcbbe41e3716a458a3ea2818195d81fd8fb22cc49d840f4d6863ac1f21"},
 			{"HID", "33a11d5490596d559a3d3a855a6f0d014237bc6121fa03c53038369fdc717a7b", "030e6590e54cfbe26de9edaaaee6b3830ccbe1709b3602ea816231fb47c1ef72"},
 		},
-		publicKey:    "03de6d19f074ee82bdc95ff008da078d9620c144f9aef1779fe6bc2869243f6a42",
-		signature:    "03d152495fb080f55035f7ff7d577f6e1e1d1e822e726c30abbf116e9125e00a8eb74d07d055e48d83fe20772686f6f32099fb53e38d7b808b008aab115e308612",
-		badR:         strings.Repeat("ff", 33),
-		identityR:    strings.Repeat("00", 33),
-		badRErr:      errInvalidEncoding("invalid compressed point encoding"),
-		identityRErr: errInvalidEncoding("invalid compressed point encoding"),
-		badZErr:      errInvalidEncoding("scalar value exceeds group order"),
+		publicKey:     "03de6d19f074ee82bdc95ff008da078d9620c144f9aef1779fe6bc2869243f6a42",
+		signature:     "03d152495fb080f55035f7ff7d577f6e1e1d1e822e726c30abbf116e9125e00a8eb74d07d055e48d83fe20772686f6f32099fb53e38d7b808b008aab115e308612",
+		badR:          strings.Repeat("ff", 33),
+		identityR:     strings.Repeat("00", 33),
+		badRErr:       errInvalidEncoding("invalid compressed point encoding"),
+		identityRErr:  errInvalidEncoding("invalid compressed point encoding"),
+		badZErr:       errInvalidEncoding("scalar value exceeds group order"),
+		badRText:      "verification failed for signature: failed to deserialize R: parameter data is invalid: invalid compressed point encoding: deserialization failed",
+		identityRText: "verification failed for signature: failed to deserialize R: parameter data is invalid: invalid compressed point encoding: deserialization failed",
+		badZText:      "verification failed for signature: failed to deserialize z: parameter data is invalid: scalar value exceeds group order: deserialization failed",
 	},
 	{
 		id: "FROST-secp256k1-SHA256-v1",
@@ -137,13 +155,16 @@ var suitePins = []suitePin{
 			{"HDKG", "f72d4082fa1c0367764a5c917bed44dd032be6bbcd25428f15209b112d3260a3", "36b1021b497d704484e2822bb00e4c3ceecc69cb80ed02c5bf35259f9da27609"},
 			{"HID", "29c5e9b49a3b122699f0b4283fca02b546f56010ae7cbb0180226fce4fd2560d", "e42a46201d4ead97ef5c0d751093fbb7598bccbbf44d82ec087e8740e682dec2"},
 		},
-		publicKey:    "023a7d56214a3622fe2c3e1e94f9baae3cc7b133b54ac7e169ca56e994151ac868",
-		signature:    "023083de9a5b9448ea8c083a1a7f7f3fb1a05d0747516d31415a6907e6f1ba904837c0e5cf1f345d4228011a9e7b1c67458bf8e9882a8394a6aa01f2d46391ef71",
-		badR:         strings.Repeat("ff", 33),
-		identityR:    strings.Repeat("00", 33),
-		badRErr:      errInvalidEncoding("invalid compressed point encoding"),
-		identityRErr: errInvalidEncoding("invalid compressed point encoding"),
-		badZErr:      errInvalidEncoding("scalar value exceeds group order"),
+		publicKey:     "023a7d56214a3622fe2c3e1e94f9baae3cc7b133b54ac7e169ca56e994151ac868",
+		signature:     "023083de9a5b9448ea8c083a1a7f7f3fb1a05d0747516d31415a6907e6f1ba904837c0e5cf1f345d4228011a9e7b1c67458bf8e9882a8394a6aa01f2d46391ef71",
+		badR:          strings.Repeat("ff", 33),
+		identityR:     strings.Repeat("00", 33),
+		badRErr:       errInvalidEncoding("invalid compressed point encoding"),
+		identityRErr:  errInvalidEncoding("invalid compressed point encoding"),
+		badZErr:       errInvalidEncoding("scalar value exceeds group order"),
+		badRText:      "verification failed for signature: failed to deserialize R: parameter data is invalid: invalid compressed point encoding: deserialization failed",
+		identityRText: "verification failed for signature: failed to deserialize R: parameter data is invalid: invalid compressed point encoding: deserialization failed",
+		badZText:      "verification failed for signature: failed to deserialize z: parameter data is invalid: scalar value exceeds group order: deserialization failed",
 	},
 }
 
@@ -207,8 +228,6 @@ func TestVerifySignatureResults(t *testing.T) {
 		identityKeyText   = "verification failed for signature: public key is identity element: identity element not allowed"
 		invalidLengthText = "parameter signature is invalid: invalid signature length: invalid signature"
 		mismatchText      = "verification failed for signature: signature verification failed: invalid signature"
-		badRText          = "verification failed for signature: failed to deserialize R: "
-		badZText          = "verification failed for signature: failed to deserialize z: "
 	)
 	var (
 		nilKey        = frost.NewParameterError("publicKey", "public key is nil", frost.ErrInvalidParameters)
@@ -249,17 +268,17 @@ func TestVerifySignatureResults(t *testing.T) {
 				{"nil key before length", pinnedMessage, nil, nil, nilKey, nilKeyText},
 				{"identity key", pinnedMessage, signature, g.Identity(), identityKey, identityKeyText},
 				{"identity key before length", pinnedMessage, nil, g.Identity(), identityKey, identityKeyText},
-				{"bad R", pinnedMessage, slices.Concat(badR, z), key, badRWant, badRText + pin.badRErr.Error()},
-				{"bad R before bad z", pinnedMessage, slices.Concat(badR, badZ), key, badRWant, badRText + pin.badRErr.Error()},
+				{"bad R", pinnedMessage, slices.Concat(badR, z), key, badRWant, pin.badRText},
+				{"bad R before bad z", pinnedMessage, slices.Concat(badR, badZ), key, badRWant, pin.badRText},
 				{
 					"identity R", pinnedMessage, slices.Concat(identityR, z), key,
 					frost.NewVerificationError("signature", "failed to deserialize R", pin.identityRErr),
-					badRText + pin.identityRErr.Error(),
+					pin.identityRText,
 				},
 				{
 					"bad z", pinnedMessage, slices.Concat(r, badZ), key,
 					frost.NewVerificationError("signature", "failed to deserialize z", pin.badZErr),
-					badZText + pin.badZErr.Error(),
+					pin.badZText,
 				},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
