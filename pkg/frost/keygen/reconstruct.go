@@ -16,9 +16,6 @@ import (
 // of FROST is being able to generate signatures using only the shares, without
 // ever reconstructing the original secret.
 //
-// The threshold is not an input, so the number of shares is not checked against
-// it. Use VerifyReconstruction to compare the result with the group public key.
-//
 // Inputs:
 //   - shares: At least minSigners shares from different participants
 //   - suite: The ciphersuite to use for cryptographic operations
@@ -27,6 +24,7 @@ import (
 //   - secret: The recovered group secret scalar
 //
 // Errors:
+//   - Returns error if fewer than minSigners shares are provided
 //   - Returns error if duplicate identifiers are found
 //   - Returns error if shares is empty
 //   - Returns error if any share is nil
