@@ -1,6 +1,6 @@
 # Rerandomized signing
 
-> **Status: NORMATIVE** · Scope: signing under a randomized public key with go-frost · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: signing under a randomized public key with go-frost · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Rerandomized signing lets a group sign without showing its public key. Each session uses a secret random scalar, the randomizer, to turn the group key into a new public key. The signature verifies under that **randomized public key**. It does not verify under the group key.

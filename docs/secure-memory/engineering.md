@@ -1,6 +1,6 @@
 # Secure memory and side channels
 
-> **Status: NORMATIVE** · Scope: `pkg/secmem` and constant-time arithmetic in go-frost · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: `pkg/secmem` and constant-time arithmetic in go-frost · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 This page describes how go-frost protects secret bytes in memory, which arithmetic is constant-time, and what the caller and the host must add. RFC 9591 [Section 7.1](../reference/rfc9591.txt) covers side channels.

@@ -1,6 +1,6 @@
 # Batch verification
 
-> **Status: NORMATIVE** · Scope: checking many signatures together with go-frost · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: checking many signatures together with go-frost · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 `signing.BatchVerifier` checks many signatures with one combined test. The signatures may come from different groups and cover different messages, but they must all use the same ciphersuite.

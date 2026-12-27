@@ -1,6 +1,6 @@
 # Participant authentication
 
-> **Status: NORMATIVE** · Scope: go-frost participant authentication · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: go-frost participant authentication · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 go-frost has no network layer. Your application carries commitments and signature shares between participants and the coordinator, and it must establish who sent each message. The `security` package supplies an interface and an Ed25519 implementation for that check.
