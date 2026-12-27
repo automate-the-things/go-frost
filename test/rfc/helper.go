@@ -184,3 +184,15 @@ func (g *signingGroup) requireRejected(t testing.TB, msg []byte, signature frost
 		t.Fatalf("Verify returned %v, want ErrInvalidSignature", err)
 	}
 }
+
+// requireNoValidSignature checks that the shares do not give a valid signature:
+// Aggregate returns inputErr, or a signature that does not verify.
+func (g *signingGroup) requireNoValidSignature(t testing.TB, msg []byte, commitments frost.CommitmentList, shares []frost.SignatureShare, inputErr error) {
+	t.Helper()
+	signature, err := g.aggregator.Aggregate(g.publicKey, commitments, msg, shares)
+	if err == nil {
+		g.requireRejected(t, msg, signature)
+	} else if !errors.Is(err, inputErr) {
+		t.Fatalf("Aggregate returned %v, want %v or a signature that does not verify", err, inputErr)
+	}
+}
