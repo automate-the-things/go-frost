@@ -1,6 +1,6 @@
 # Ciphersuite selection
 
-> **Status: NORMATIVE** · Scope: choosing a ciphersuite and resolving one with `pkg/frost/ciphersuite/suites` · Last verified: 2026-12-24
+> **Status: NORMATIVE** · Scope: choosing a ciphersuite and resolving one with `pkg/frost/ciphersuite/suites` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 A ciphersuite fixes the group and the hash function that FROST uses. go-frost has the five suites of [RFC 9591](../reference/rfc9591.txt).
