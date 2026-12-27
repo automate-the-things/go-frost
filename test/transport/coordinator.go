@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"sort"
 	"time"
 
@@ -147,10 +148,10 @@ func (nc *NetworkCoordinator) VerifySignature(
 	if _, err := nc.addrOf(participantID); err != nil {
 		return false, err
 	}
-	if signature.R == nil {
+	if isNil(signature.R) {
 		return false, errors.New("signature has no R")
 	}
-	if signature.Z == nil {
+	if isNil(signature.Z) {
 		return false, errors.New("signature has no Z")
 	}
 
@@ -161,6 +162,12 @@ func (nc *NetworkCoordinator) VerifySignature(
 		GroupPublicKey: nc.groupPublicKey,
 	})
 	return resp.Valid, err
+}
+
+// isNil reports whether a signature component is missing: a nil interface, or an interface that holds a nil pointer.
+func isNil(component any) bool {
+	v := reflect.ValueOf(component)
+	return !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil()
 }
 
 // addrOf returns the address of a participant node.

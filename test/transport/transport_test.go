@@ -7,9 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,8 +22,22 @@ import (
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
+	"github.com/jeremyhahn/go-frost/pkg/frost/group/ristretto255"
 	"github.com/jeremyhahn/go-frost/pkg/frost/service"
 )
+
+// waitTimeout bounds each wait for an event of a test. It is well below the timeout of the coordinator's client.
+const waitTimeout = 5 * time.Second
+
+// waitFor reports whether ch is closed within waitTimeout.
+func waitFor(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	case <-time.After(waitTimeout):
+		return false
+	}
+}
 
 // cluster is a signing group with its running nodes.
 type cluster struct {
@@ -427,6 +443,57 @@ func TestNodeStopReturnsServeError(t *testing.T) {
 	}
 }
 
+// TestNodeStopClosesOpenConnections tests that Stop reports an exceeded shutdown deadline and closes the connection
+// of a request that is still being handled.
+func TestNodeStopClosesOpenConnections(t *testing.T) {
+	c := startCluster(t, 2, 3, 1)
+	node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+	node.shutdownTimeout = 50 * time.Millisecond
+
+	handling := make(chan struct{})
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.Handle("/", node.server.Handler)
+	mux.HandleFunc("/hold", func(http.ResponseWriter, *http.Request) {
+		close(handling)
+		<-release
+	})
+	node.server.Handler = mux
+	startNode(t, node)
+	defer close(release)
+
+	dialer := net.Dialer{Timeout: waitTimeout}
+	conn, err := dialer.DialContext(t.Context(), "tcp", node.Addr())
+	if err != nil {
+		t.Fatalf("connect to the node: %v", err)
+	}
+	defer func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("close the connection: %v", err)
+		}
+	}()
+	if _, err := fmt.Fprintf(conn, "GET /hold HTTP/1.1\r\nHost: %s\r\n\r\n", node.Addr()); err != nil {
+		t.Fatalf("send request: %v", err)
+	}
+	if !waitFor(handling) {
+		t.Fatal("The request did not reach the handler")
+	}
+
+	err = node.Stop()
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "node 2: shutdown: ") {
+		t.Errorf("Expected an exceeded shutdown deadline, got: %v", err)
+	}
+
+	// The handler still runs and has written nothing, so only a closed connection ends this read early.
+	if err := conn.SetReadDeadline(time.Now().Add(waitTimeout)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	n, err := conn.Read(make([]byte, 1))
+	if n != 0 || err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("Expected a closed connection, got: %d bytes, error %v", n, err)
+	}
+}
+
 // TestResponseSizeLimit tests that a response of the maximum size is read, and that a longer one is an error even
 // if the part within the limit can be decoded.
 func TestResponseSizeLimit(t *testing.T) {
@@ -477,6 +544,8 @@ func TestVerifySignatureBadInput(t *testing.T) {
 		{"unknown participant, zero-value signature", 9, frost.Signature{}, "no address found for participant 9"},
 		{"R missing", 1, frost.Signature{Z: signature.Z}, "signature has no R"},
 		{"Z missing", 1, frost.Signature{R: signature.R}, "signature has no Z"},
+		{"R is a nil pointer", 1, frost.Signature{R: (*ristretto255.Element)(nil), Z: signature.Z}, "signature has no R"},
+		{"Z is a nil pointer", 1, frost.Signature{R: signature.R, Z: (*ristretto255.Scalar)(nil)}, "signature has no Z"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			valid, err := coordinator.VerifySignature(tc.participant, message, tc.signature)
@@ -514,4 +583,47 @@ func TestCollectCancelsAndWaits(t *testing.T) {
 			t.Errorf("Expected the error of the failed request, got: %v", err)
 		}
 	})
+}
+
+// TestSignCancelsRequests tests that the failure of one node ends the HTTP request to another one.
+func TestSignCancelsRequests(t *testing.T) {
+	running := make(chan struct{})
+	canceled := make(chan bool, 1)
+	handlers := map[frost.Identifier]http.HandlerFunc{
+		1: func(_ http.ResponseWriter, r *http.Request) {
+			// The server notices a closed connection only after the body has been read.
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				t.Errorf("read request body: %v", err)
+			}
+			close(running)
+			canceled <- waitFor(r.Context().Done())
+		},
+		2: func(w http.ResponseWriter, _ *http.Request) {
+			if !waitFor(running) {
+				t.Error("The request to participant 1 did not arrive")
+			}
+			http.Error(w, "request failed", http.StatusInternalServerError)
+		},
+	}
+	addrs := make(map[frost.Identifier]string, len(handlers))
+	for id, handler := range handlers {
+		server := httptest.NewServer(handler)
+		t.Cleanup(server.Close)
+		addrs[id] = server.Listener.Addr().String()
+	}
+
+	c := &cluster{suite: ristretto255_sha512.New(), minSigners: 2}
+	_, err := c.coordinator(t, addrs).Sign([]frost.Identifier{1, 2}, []byte("message"))
+	if err == nil || !strings.Contains(err.Error(), "participant 2 /round1: status 500: request failed") {
+		t.Errorf("Expected the failure of participant 2, got: %v", err)
+	}
+
+	select {
+	case ok := <-canceled:
+		if !ok {
+			t.Errorf("The request to participant 1 was not canceled within %v", waitTimeout)
+		}
+	case <-time.After(2 * waitTimeout):
+		t.Error("The handler of participant 1 did not end")
+	}
 }
