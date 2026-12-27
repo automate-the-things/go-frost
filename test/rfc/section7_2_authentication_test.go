@@ -1,311 +1,168 @@
-// RFC 9591 Section 7.2 tests: Ed25519 authentication of commitments and shares, rejected proofs and a missing authenticator.
 package rfc
 
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
-	"github.com/jeremyhahn/go-frost/pkg/frost/keygen"
 	"github.com/jeremyhahn/go-frost/pkg/frost/security"
-	"github.com/jeremyhahn/go-frost/pkg/frost/signing"
 )
 
-// TestSection7_2_AuthenticatedCommitments verifies that commitments can be authenticated
-// using Ed25519 signatures as required by RFC 9591 Section 7.2.
-func TestSection7_2_AuthenticatedCommitments(t *testing.T) {
-	// Setup ciphersuite
-	suite := ristretto255_sha512.New()
+// These tests cover the authenticated channel that Section 5 assumes in order
+// to identify misbehaving participants, and that Section 7 requires when the
+// channel is public. The RFC does not name an authentication mechanism, and
+// Section 7.2 (Optimizations) has no requirement to test.
 
-	// Generate signing keys for participants using dealer
-	const numParticipants = 3
-	const threshold = 2
-
-	dealer := keygen.NewDealer(suite)
-	participantIDs := []frost.Identifier{1, 2, 3}
-	keyPackages, _, err := dealer.GenerateShares(nil, threshold, numParticipants, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
-
-	// Generate Ed25519 keys for authentication
-	authPublicKeys := make(map[frost.Identifier]ed25519.PublicKey)
-	authPrivateKeys := make(map[frost.Identifier]ed25519.PrivateKey)
-
-	for i := 0; i < numParticipants; i++ {
-		pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+// authenticationKeys returns an Ed25519 authenticator for the identifiers and
+// the private keys that belong to it.
+func authenticationKeys(t *testing.T, ids ...frost.Identifier) (*security.Ed25519Authenticator, map[frost.Identifier]ed25519.PrivateKey) {
+	t.Helper()
+	publicKeys := make(map[frost.Identifier]ed25519.PublicKey)
+	privateKeys := make(map[frost.Identifier]ed25519.PrivateKey)
+	for _, id := range ids {
+		publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
-			t.Fatalf("Failed to generate Ed25519 key pair: %v", err)
+			t.Fatalf("GenerateKey failed: %v", err)
 		}
-		id := frost.Identifier(i + 1)
-		authPublicKeys[id] = pubKey
-		authPrivateKeys[id] = privKey
+		publicKeys[id], privateKeys[id] = publicKey, privateKey
 	}
+	return security.NewEd25519Authenticator(publicKeys), privateKeys
+}
 
-	// Create authenticator
-	authenticator := security.NewEd25519Authenticator(authPublicKeys)
+// flipBit returns a copy of data with one bit changed.
+func flipBit(data []byte) []byte {
+	changed := append([]byte(nil), data...)
+	changed[0] ^= 1
+	return changed
+}
 
-	// Create signing participants
-	participant1 := signing.NewParticipant(keyPackages[0], suite)
-
-	// Generate a commitment from participant 1
-	_, commitment, err := participant1.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitment: %v", err)
-	}
-
-	// Sign the commitment with participant 1's Ed25519 key
-	proof, err := security.SignCommitment(1, commitment, authPrivateKeys[1])
-	if err != nil {
-		t.Fatalf("Failed to sign commitment: %v", err)
-	}
-
-	// Test: Valid authentication should succeed
-	err = authenticator.AuthenticateCommitment(1, commitment, proof)
-	if err != nil {
-		t.Errorf("Valid commitment authentication failed: %v", err)
-	}
-
-	// Test: Invalid proof should fail
-	invalidProof := make([]byte, ed25519.SignatureSize)
-	rand.Read(invalidProof)
-
-	err = authenticator.AuthenticateCommitment(1, commitment, invalidProof)
-	if err == nil {
-		t.Error("Invalid commitment proof was accepted")
-	}
-
-	// Test: Wrong participant ID should fail (sign with participant 2's key)
-	participant2 := signing.NewParticipant(keyPackages[1], suite)
-	_, commitment2, err := participant2.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitment: %v", err)
-	}
-
-	proof2, err := security.SignCommitment(2, commitment2, authPrivateKeys[2])
-	if err != nil {
-		t.Fatalf("Failed to sign commitment: %v", err)
-	}
-
-	// Try to authenticate participant 2's commitment with participant 1's ID (should fail)
-	err = authenticator.AuthenticateCommitment(1, commitment2, proof2)
-	if err == nil {
-		t.Error("Commitment authenticated with wrong participant ID")
+func requireAuthenticationFailure(t *testing.T, what string, err error) {
+	t.Helper()
+	if !errors.Is(err, security.ErrAuthenticationFailed) {
+		t.Errorf("%s: got %v, want ErrAuthenticationFailed", what, err)
 	}
 }
 
-// TestSection7_2_AuthenticatedSignatureShares verifies that signature shares
-// can be authenticated using Ed25519 signatures as required by RFC 9591 Section 7.2.
-func TestSection7_2_AuthenticatedSignatureShares(t *testing.T) {
-	// Setup ciphersuite
-	suite := ristretto255_sha512.New()
+func TestSection7_AuthenticatedCommitments(t *testing.T) {
+	g := newSigningGroup(t, ristretto255_sha512.New(), 2, 3)
+	authenticator, privateKeys := authenticationKeys(t, 1, 2, 3)
+	_, commitments := g.roundOne(t, 1, 2)
 
-	// Generate signing keys for participants using dealer
-	const numParticipants = 3
-	const threshold = 2
-
-	dealer := keygen.NewDealer(suite)
-	participantIDs := []frost.Identifier{1, 2, 3}
-	keyPackages, _, err := dealer.GenerateShares(nil, threshold, numParticipants, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
-
-	// Generate Ed25519 keys for authentication
-	authPublicKeys := make(map[frost.Identifier]ed25519.PublicKey)
-	authPrivateKeys := make(map[frost.Identifier]ed25519.PrivateKey)
-
-	for i := 0; i < numParticipants; i++ {
-		pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+	proofs := make(map[frost.Identifier][]byte)
+	for _, c := range commitments {
+		proof, err := security.SignCommitment(c.Identifier, c, privateKeys[c.Identifier])
 		if err != nil {
-			t.Fatalf("Failed to generate Ed25519 key pair: %v", err)
+			t.Fatalf("SignCommitment failed: %v", err)
 		}
-		id := frost.Identifier(i + 1)
-		authPublicKeys[id] = pubKey
-		authPrivateKeys[id] = privKey
+		proofs[c.Identifier] = proof
+		if err := authenticator.AuthenticateCommitment(c.Identifier, c, proof); err != nil {
+			t.Errorf("Valid commitment of participant %d was rejected: %v", c.Identifier, err)
+		}
 	}
 
-	// Create authenticator
-	authenticator := security.NewEd25519Authenticator(authPublicKeys)
+	requireAuthenticationFailure(t, "changed proof",
+		authenticator.AuthenticateCommitment(1, commitments[0], flipBit(proofs[1])))
+	requireAuthenticationFailure(t, "commitment and proof of participant 2 sent as participant 1",
+		authenticator.AuthenticateCommitment(1, commitments[1], proofs[2]))
 
-	// Create signing participants
-	participant1 := signing.NewParticipant(keyPackages[0], suite)
-	participant2 := signing.NewParticipant(keyPackages[1], suite)
+	replaced := commitments[0]
+	replaced.HidingNonceCommitment = commitments[1].HidingNonceCommitment
+	requireAuthenticationFailure(t, "changed hiding commitment",
+		authenticator.AuthenticateCommitment(1, replaced, proofs[1]))
 
-	// Generate commitments and signature share
-	msg := []byte("test message for authentication")
-
-	nonces1, commitment1, err := participant1.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitment: %v", err)
-	}
-
-	_, commitment2, err := participant2.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitment: %v", err)
-	}
-
-	commitmentList := frost.CommitmentList{commitment1, commitment2}
-
-	// Generate signature share
-	share, err := participant1.RoundTwo(nonces1, msg, commitmentList)
-	if err != nil {
-		t.Fatalf("Failed to generate signature share: %v", err)
-	}
-
-	// Sign the signature share with participant 1's Ed25519 key
-	proof, err := security.SignSignatureShare(1, share, authPrivateKeys[1])
-	if err != nil {
-		t.Fatalf("Failed to sign signature share: %v", err)
-	}
-
-	// Test: Valid authentication should succeed
-	err = authenticator.AuthenticateSignatureShare(1, share, proof)
-	if err != nil {
-		t.Errorf("Valid signature share authentication failed: %v", err)
-	}
-
-	// Test: Invalid proof should fail
-	invalidProof := make([]byte, ed25519.SignatureSize)
-	rand.Read(invalidProof)
-
-	err = authenticator.AuthenticateSignatureShare(1, share, invalidProof)
-	if err == nil {
-		t.Error("Invalid signature share proof was accepted")
-	}
-
-	// Test: Wrong participant ID should fail
-	err = authenticator.AuthenticateSignatureShare(2, share, proof)
-	if err == nil {
-		t.Error("Signature share authenticated with wrong participant ID")
-	}
+	replaced = commitments[0]
+	replaced.BindingNonceCommitment = commitments[1].BindingNonceCommitment
+	requireAuthenticationFailure(t, "changed binding commitment",
+		authenticator.AuthenticateCommitment(1, replaced, proofs[1]))
 }
 
-// TestSection7_2_Ed25519AuthenticatorLifecycle verifies the Ed25519Authenticator
-// lifecycle operations for managing participant keys.
-func TestSection7_2_Ed25519AuthenticatorLifecycle(t *testing.T) {
-	// Create empty authenticator
-	authenticator := security.NewEd25519Authenticator(make(map[frost.Identifier]ed25519.PublicKey))
+func TestSection7_AuthenticatedSignatureShares(t *testing.T) {
+	g := newSigningGroup(t, ristretto255_sha512.New(), 2, 3)
+	authenticator, privateKeys := authenticationKeys(t, 1, 2, 3)
+	message := []byte("test message for authentication")
 
-	if authenticator.ParticipantCount() != 0 {
-		t.Errorf("Expected 0 participants, got %d", authenticator.ParticipantCount())
-	}
+	nonces, commitments := g.roundOne(t, 1, 2)
+	shares := g.roundTwo(t, nonces, message, commitments)
 
-	// Add participants
-	pubKey1, privKey1, err := ed25519.GenerateKey(rand.Reader)
+	proof, err := security.SignSignatureShare(1, shares[0], privateKeys[1])
 	if err != nil {
-		t.Fatalf("Failed to generate key pair: %v", err)
+		t.Fatalf("SignSignatureShare failed: %v", err)
+	}
+	if err := authenticator.AuthenticateSignatureShare(1, shares[0], proof); err != nil {
+		t.Errorf("Valid signature share was rejected: %v", err)
 	}
 
-	authenticator.AddPublicKey(1, pubKey1)
+	requireAuthenticationFailure(t, "changed proof",
+		authenticator.AuthenticateSignatureShare(1, shares[0], flipBit(proof)))
+	requireAuthenticationFailure(t, "share of participant 1 sent as participant 2",
+		authenticator.AuthenticateSignatureShare(2, shares[0], proof))
 
-	if authenticator.ParticipantCount() != 1 {
-		t.Errorf("Expected 1 participant, got %d", authenticator.ParticipantCount())
+	replaced := shares[0]
+	replaced.SignatureShare = shares[1].SignatureShare
+	requireAuthenticationFailure(t, "changed signature share",
+		authenticator.AuthenticateSignatureShare(1, replaced, proof))
+}
+
+func TestSection7_Ed25519AuthenticatorLifecycle(t *testing.T) {
+	g := newSigningGroup(t, ristretto255_sha512.New(), 2, 2)
+	_, commitments := g.roundOne(t, 1)
+
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey failed: %v", err)
+	}
+	proof, err := security.SignCommitment(1, commitments[0], privateKey)
+	if err != nil {
+		t.Fatalf("SignCommitment failed: %v", err)
 	}
 
-	// Verify key retrieval
-	retrievedKey := authenticator.GetPublicKey(1)
-	if retrievedKey == nil {
-		t.Error("Failed to retrieve public key")
+	authenticator, _ := authenticationKeys(t)
+	if n := authenticator.ParticipantCount(); n != 0 {
+		t.Errorf("Expected 0 participants, got %d", n)
 	}
+	requireAuthenticationFailure(t, "participant not added",
+		authenticator.AuthenticateCommitment(1, commitments[0], proof))
 
-	if !retrievedKey.Equal(pubKey1) {
+	authenticator.AddPublicKey(1, publicKey)
+	if n := authenticator.ParticipantCount(); n != 1 {
+		t.Errorf("Expected 1 participant, got %d", n)
+	}
+	if !authenticator.GetPublicKey(1).Equal(publicKey) {
 		t.Error("Retrieved key does not match original")
 	}
-
-	// Remove participant
-	authenticator.RemovePublicKey(1)
-
-	if authenticator.ParticipantCount() != 0 {
-		t.Errorf("Expected 0 participants after removal, got %d", authenticator.ParticipantCount())
+	if err := authenticator.AuthenticateCommitment(1, commitments[0], proof); err != nil {
+		t.Errorf("Commitment of the added participant was rejected: %v", err)
 	}
 
-	retrievedKey = authenticator.GetPublicKey(1)
-	if retrievedKey != nil {
+	authenticator.RemovePublicKey(1)
+	if n := authenticator.ParticipantCount(); n != 0 {
+		t.Errorf("Expected 0 participants after removal, got %d", n)
+	}
+	if authenticator.GetPublicKey(1) != nil {
 		t.Error("Key should be nil after removal")
 	}
-
-	// Verify authentication fails after removal
-	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-	keyPackages, _, err := dealer.GenerateShares(nil, 2, 2, []frost.Identifier{1, 2})
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
-
-	participant := signing.NewParticipant(keyPackages[0], suite)
-	_, commitment, err := participant.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitment: %v", err)
-	}
-
-	proof, err := security.SignCommitment(1, commitment, privKey1)
-	if err != nil {
-		t.Fatalf("Failed to sign commitment: %v", err)
-	}
-
-	err = authenticator.AuthenticateCommitment(1, commitment, proof)
-	if err == nil {
-		t.Error("Authentication succeeded for removed participant")
-	}
+	requireAuthenticationFailure(t, "removed participant",
+		authenticator.AuthenticateCommitment(1, commitments[0], proof))
 }
 
-// TestSection7_2_NoOpAuthenticator verifies the NoOpAuthenticator behavior.
-func TestSection7_2_NoOpAuthenticator(t *testing.T) {
-	// Create NoOp authenticator
+// TestSection7_NoOpAuthenticator checks that the no-op authenticator accepts
+// every proof. It does not give the authenticated channel of Section 7.
+func TestSection7_NoOpAuthenticator(t *testing.T) {
+	g := newSigningGroup(t, ristretto255_sha512.New(), 2, 2)
 	authenticator := security.NewNoOpAuthenticator()
 
-	// Setup ciphersuite and participants
-	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-	keyPackages, _, err := dealer.GenerateShares(nil, 2, 2, []frost.Identifier{1, 2})
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
+	nonces, commitments := g.roundOne(t, 1, 2)
+	shares := g.roundTwo(t, nonces, []byte("test message"), commitments)
 
-	participant := signing.NewParticipant(keyPackages[0], suite)
-
-	// Generate commitment
-	nonces, commitment, err := participant.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitment: %v", err)
-	}
-
-	// Test: NoOp authenticator should accept anything for commitments
-	err = authenticator.AuthenticateCommitment(1, commitment, nil)
-	if err != nil {
-		t.Errorf("NoOp authenticator rejected commitment: %v", err)
-	}
-
-	err = authenticator.AuthenticateCommitment(1, commitment, []byte("invalid proof"))
-	if err != nil {
-		t.Errorf("NoOp authenticator rejected commitment with invalid proof: %v", err)
-	}
-
-	// Generate signature share
-	_, commitment2, err := signing.NewParticipant(keyPackages[1], suite).RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitment: %v", err)
-	}
-
-	commitmentList := frost.CommitmentList{commitment, commitment2}
-	msg := []byte("test message")
-
-	share, err := participant.RoundTwo(nonces, msg, commitmentList)
-	if err != nil {
-		t.Fatalf("Failed to generate signature share: %v", err)
-	}
-
-	// Test: NoOp authenticator should accept anything for signature shares
-	err = authenticator.AuthenticateSignatureShare(1, share, nil)
-	if err != nil {
-		t.Errorf("NoOp authenticator rejected signature share: %v", err)
-	}
-
-	err = authenticator.AuthenticateSignatureShare(1, share, []byte("invalid proof"))
-	if err != nil {
-		t.Errorf("NoOp authenticator rejected signature share with invalid proof: %v", err)
+	for _, proof := range [][]byte{nil, []byte("invalid proof")} {
+		if err := authenticator.AuthenticateCommitment(1, commitments[0], proof); err != nil {
+			t.Errorf("Commitment with proof %q was rejected: %v", proof, err)
+		}
+		if err := authenticator.AuthenticateSignatureShare(1, shares[0], proof); err != nil {
+			t.Errorf("Signature share with proof %q was rejected: %v", proof, err)
+		}
 	}
 }
