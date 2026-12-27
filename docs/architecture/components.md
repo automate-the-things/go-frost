@@ -148,7 +148,7 @@ Architecture for the RFC 9591 FROST (Flexible Round-Optimized Schnorr Threshold)
 - `make coverage`: Generate coverage reports
 - `make coverage-<package>`: Per-package coverage (frost, group, ciphersuite, helpers, signing, keygen, service, rfc)
 - `make bench`: Run benchmarks
-- `make lint`: Run golangci-lint
+- `make lint`: Run golangci-lint and actionlint
 - `make fmt`: Format code
 - `make docker-build`, `docker-test`, `docker-run`: Docker operations
 
