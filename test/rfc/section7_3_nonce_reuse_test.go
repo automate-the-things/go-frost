@@ -118,12 +118,16 @@ func TestSection7_3_SessionIsolation(t *testing.T) {
 // participant do not affect another one in the same session.
 func TestSection7_3_ParticipantIsolation(t *testing.T) {
 	tracker := security.NewDefaultFrostNonceTracker()
-	commitments := trackerCommitments(t)
-	requireRecorded(t, tracker, "session", 1, commitments[0])
-	requireRecorded(t, tracker, "session", 2, commitments[1])
+	// Both participants have the same two values, so only the participant differs
+	first := trackerCommitments(t)[0]
+	second := first
+	second.Identifier = 2
+	requireRecorded(t, tracker, "session", 1, first)
+	requireRecorded(t, tracker, "session", 2, second)
 	requireSessionCount(t, tracker, "session", 4)
-	requireReuse(t, tracker, "session", 1, commitments[0])
-	requireReuse(t, tracker, "session", 2, commitments[1])
+	requireReuse(t, tracker, "session", 1, first)
+	requireReuse(t, tracker, "session", 2, second)
+	requireSessionCount(t, tracker, "session", 4)
 }
 
 func TestSection7_3_SessionClearing(t *testing.T) {
