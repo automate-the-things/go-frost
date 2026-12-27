@@ -136,22 +136,16 @@ func TestScalarMultiplicationTiming(t *testing.T) {
 	largeSample := &timingSample{name: "large scalars", measurements: make([]time.Duration, 0, minSampleSize)}
 	randomSample := &timingSample{name: "random scalars", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	for i := 0; i < minSampleSize; i++ {
-		// Time small scalar multiplication
-		start := time.Now()
-		grp.ScalarMult(baseElement, smallScalars[i])
-		smallSample.measurements = append(smallSample.measurements, time.Since(start))
-
-		// Time large scalar multiplication
-		start = time.Now()
-		grp.ScalarMult(baseElement, largeScalars[i])
-		largeSample.measurements = append(largeSample.measurements, time.Since(start))
-
-		// Time random scalar multiplication
-		start = time.Now()
-		grp.ScalarMult(baseElement, randomScalars[i])
-		randomSample.measurements = append(randomSample.measurements, time.Since(start))
-	}
+	measureAlternating(
+		func(i int) {
+			smallScalars[i].Copy()
+			largeScalars[i].Copy()
+			randomScalars[i].Copy()
+		},
+		timedClass{smallSample, func(i int) { grp.ScalarMult(baseElement, smallScalars[i]) }},
+		timedClass{largeSample, func(i int) { grp.ScalarMult(baseElement, largeScalars[i]) }},
+		timedClass{randomSample, func(i int) { grp.ScalarMult(baseElement, randomScalars[i]) }},
+	)
 
 	// Statistical analysis
 	tSmallVsLarge := welchTTest(smallSample, largeSample)
@@ -218,15 +212,14 @@ func TestScalarBaseMultiplicationTiming(t *testing.T) {
 	smallSample := &timingSample{name: "small scalars", measurements: make([]time.Duration, 0, minSampleSize)}
 	largeSample := &timingSample{name: "large scalars", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	for i := 0; i < minSampleSize; i++ {
-		start := time.Now()
-		grp.ScalarBaseMult(smallScalars[i])
-		smallSample.measurements = append(smallSample.measurements, time.Since(start))
-
-		start = time.Now()
-		grp.ScalarBaseMult(largeScalars[i])
-		largeSample.measurements = append(largeSample.measurements, time.Since(start))
-	}
+	measureAlternating(
+		func(i int) {
+			smallScalars[i].Copy()
+			largeScalars[i].Copy()
+		},
+		timedClass{smallSample, func(i int) { grp.ScalarBaseMult(smallScalars[i]) }},
+		timedClass{largeSample, func(i int) { grp.ScalarBaseMult(largeScalars[i]) }},
+	)
 
 	// Statistical analysis
 	tStat := welchTTest(smallSample, largeSample)
@@ -269,21 +262,19 @@ func TestNonceGenerationTiming(t *testing.T) {
 	sample1 := &timingSample{name: "secrets group 1", measurements: make([]time.Duration, 0, minSampleSize)}
 	sample2 := &timingSample{name: "secrets group 2", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	for i := 0; i < minSampleSize; i++ {
-		start := time.Now()
-		_, err := nonceGen.Generate(secrets[i])
-		if err != nil {
+	generate := func(secret group.Scalar) {
+		if _, err := nonceGen.Generate(secret); err != nil {
 			t.Fatalf("Nonce generation failed: %v", err)
 		}
-		sample1.measurements = append(sample1.measurements, time.Since(start))
-
-		start = time.Now()
-		_, err = nonceGen.Generate(secrets[i+minSampleSize])
-		if err != nil {
-			t.Fatalf("Nonce generation failed: %v", err)
-		}
-		sample2.measurements = append(sample2.measurements, time.Since(start))
 	}
+	measureAlternating(
+		func(i int) {
+			secrets[i].Copy()
+			secrets[i+minSampleSize].Copy()
+		},
+		timedClass{sample1, func(i int) { generate(secrets[i]) }},
+		timedClass{sample2, func(i int) { generate(secrets[i+minSampleSize]) }},
+	)
 
 	// Statistical analysis
 	tStat := welchTTest(sample1, sample2)
@@ -381,18 +372,17 @@ func TestSignatureShareVerificationTiming(t *testing.T) {
 	validSample := &timingSample{name: "valid shares", measurements: make([]time.Duration, 0, minSampleSize)}
 	invalidSample := &timingSample{name: "invalid shares", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	for i := 0; i < minSampleSize; i++ {
-		// Time valid share verification
-		validIdx := i % len(validShares)
-		start := time.Now()
-		participants[0].VerifySignatureShare(validShares[validIdx], message, commitmentList)
-		validSample.measurements = append(validSample.measurements, time.Since(start))
-
-		// Time invalid share verification
-		start = time.Now()
-		participants[0].VerifySignatureShare(invalidShares[i], message, commitmentList)
-		invalidSample.measurements = append(invalidSample.measurements, time.Since(start))
+	verify := func(share frost.SignatureShare) {
+		participants[0].VerifySignatureShare(share, message, commitmentList)
 	}
+	measureAlternating(
+		func(i int) {
+			validShares[i%len(validShares)].SignatureShare.Copy()
+			invalidShares[i].SignatureShare.Copy()
+		},
+		timedClass{validSample, func(i int) { verify(validShares[i%len(validShares)]) }},
+		timedClass{invalidSample, func(i int) { verify(invalidShares[i]) }},
+	)
 
 	// Statistical analysis
 	tStat := welchTTest(validSample, invalidSample)
@@ -431,18 +421,16 @@ func TestHashOperationTiming(t *testing.T) {
 	shortSample1 := &timingSample{name: "short input 1", measurements: make([]time.Duration, 0, minSampleSize)}
 	shortSample2 := &timingSample{name: "short input 2", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	for i := 0; i < minSampleSize; i++ {
-		// Vary content but keep length
-		rand.Read(shortInput)
-		start := time.Now()
-		sha512.Sum512(shortInput)
-		shortSample1.measurements = append(shortSample1.measurements, time.Since(start))
-
-		rand.Read(shortInput)
-		start = time.Now()
-		sha512.Sum512(shortInput)
-		shortSample2.measurements = append(shortSample2.measurements, time.Since(start))
-	}
+	// Vary content but keep length
+	shortInput2 := make([]byte, len(shortInput))
+	measureAlternating(
+		func(int) {
+			rand.Read(shortInput)
+			rand.Read(shortInput2)
+		},
+		timedClass{shortSample1, func(int) { sha512.Sum512(shortInput) }},
+		timedClass{shortSample2, func(int) { sha512.Sum512(shortInput2) }},
+	)
 
 	// Statistical analysis
 	tStat := welchTTest(shortSample1, shortSample2)
@@ -495,16 +483,14 @@ func TestScalarEqualityTiming(t *testing.T) {
 	equalSample := &timingSample{name: "equal scalars", measurements: make([]time.Duration, 0, minSampleSize)}
 	unequalSample := &timingSample{name: "unequal scalars", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	// Interleave measurements to reduce systematic bias
-	for i := 0; i < minSampleSize; i++ {
-		start := time.Now()
-		baseScalars[i].Equal(equalScalars[i])
-		equalSample.measurements = append(equalSample.measurements, time.Since(start))
-
-		start = time.Now()
-		baseScalars[i].Equal(unequalScalars[i])
-		unequalSample.measurements = append(unequalSample.measurements, time.Since(start))
-	}
+	measureAlternating(
+		func(i int) {
+			baseScalars[i].Equal(equalScalars[i])
+			baseScalars[i].Equal(unequalScalars[i])
+		},
+		timedClass{equalSample, func(i int) { baseScalars[i].Equal(equalScalars[i]) }},
+		timedClass{unequalSample, func(i int) { baseScalars[i].Equal(unequalScalars[i]) }},
+	)
 
 	// Statistical analysis
 	tStat := welchTTest(equalSample, unequalSample)
@@ -569,15 +555,14 @@ func TestElementEqualityTiming(t *testing.T) {
 	equalSample := &timingSample{name: "equal elements", measurements: make([]time.Duration, 0, minSampleSize)}
 	unequalSample := &timingSample{name: "unequal elements", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	for i := 0; i < minSampleSize; i++ {
-		start := time.Now()
-		baseElements[i].Equal(equalElements[i])
-		equalSample.measurements = append(equalSample.measurements, time.Since(start))
-
-		start = time.Now()
-		baseElements[i].Equal(unequalElements[i])
-		unequalSample.measurements = append(unequalSample.measurements, time.Since(start))
-	}
+	measureAlternating(
+		func(i int) {
+			baseElements[i].Equal(equalElements[i])
+			baseElements[i].Equal(unequalElements[i])
+		},
+		timedClass{equalSample, func(i int) { baseElements[i].Equal(equalElements[i]) }},
+		timedClass{unequalSample, func(i int) { baseElements[i].Equal(unequalElements[i]) }},
+	)
 
 	// Statistical analysis
 	tStat := welchTTest(equalSample, unequalSample)
