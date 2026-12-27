@@ -8,6 +8,15 @@ import (
 	"github.com/jeremyhahn/go-frost/pkg/frost/helpers/testutil"
 )
 
+// identifierByteCases holds the encoding of identifier 0x01020304 for each byte order.
+var identifierByteCases = []struct {
+	groupName string
+	want      []byte
+}{
+	{"ed25519", append([]byte{4, 3, 2, 1}, make([]byte, 28)...)},
+	{"p256", append(make([]byte, 28), 1, 2, 3, 4)},
+}
+
 func TestCommitmentListEncoder_Encode_Success(t *testing.T) {
 	grp := testutil.NewMockGroup()
 	encoder := NewCommitmentListEncoder(grp)
@@ -52,6 +61,35 @@ func TestCommitmentListEncoder_Encode_Success(t *testing.T) {
 
 	if len(encoded) != expectedLen {
 		t.Errorf("Encode() length = %d, want %d", len(encoded), expectedLen)
+	}
+}
+
+// TestCommitmentListEncoder_Encode_IdentifierBytes pins the encoded bytes of an identifier that fills four bytes.
+func TestCommitmentListEncoder_Encode_IdentifierBytes(t *testing.T) {
+	for _, tc := range identifierByteCases {
+		t.Run(tc.groupName, func(t *testing.T) {
+			grp := testutil.NewMockGroupWithName(tc.groupName)
+			hiding, _ := grp.RandomScalar()
+			binding, _ := grp.RandomScalar()
+			commitment := frost.SigningCommitments{
+				Identifier:             0x01020304,
+				HidingNonceCommitment:  grp.ScalarBaseMult(hiding),
+				BindingNonceCommitment: grp.ScalarBaseMult(binding),
+			}
+
+			got, err := NewCommitmentListEncoder(grp).Encode(frost.CommitmentList{commitment})
+			if err != nil {
+				t.Fatalf("Encode() error = %v", err)
+			}
+			want := bytes.Join([][]byte{
+				tc.want,
+				commitment.HidingNonceCommitment.Bytes(),
+				commitment.BindingNonceCommitment.Bytes(),
+			}, nil)
+			if !bytes.Equal(got, want) {
+				t.Errorf("Encode() = %x, want %x", got, want)
+			}
+		})
 	}
 }
 

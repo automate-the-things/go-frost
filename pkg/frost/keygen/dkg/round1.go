@@ -7,6 +7,7 @@ import (
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 	"github.com/jeremyhahn/go-frost/pkg/frost/helpers"
+	"github.com/jeremyhahn/go-frost/pkg/frost/internal/encoding"
 	"github.com/jeremyhahn/go-frost/pkg/secmem"
 )
 
@@ -120,24 +121,11 @@ func computeChallenge(
 	R group.Element, //nolint:gocritic // R is the RFC 9591 / Schnorr name for the commitment point; lowercase r conventionally denotes the nonce scalar.
 	suite ciphersuite.Ciphersuite,
 ) group.Scalar {
-	grp := suite.Group()
-
 	// Build challenge input
 	var buf bytes.Buffer
 
 	// Serialize identifier using group's byte order
-	idBytes := make([]byte, grp.ScalarLength())
-	id := uint32(identifier)
-	if grp.ByteOrder() == group.BigEndian {
-		idBytes[len(idBytes)-1] = byte(id)
-		idBytes[len(idBytes)-2] = byte(id >> 8)
-		idBytes[len(idBytes)-3] = byte(id >> 16)
-		idBytes[len(idBytes)-4] = byte(id >> 24)
-	} else {
-		for j := 0; j < 4 && j < len(idBytes); j++ {
-			idBytes[j] = byte(id >> (8 * j))
-		}
-	}
+	idBytes := encoding.EncodeIdentifier(suite.Group(), identifier)
 	buf.Write(idBytes)
 	secmem.ZeroBytes(idBytes)
 
