@@ -1,6 +1,6 @@
 # Two-Round Signing: Engineering
 
-> **Status: NORMATIVE** · Scope: go-frost · Last verified: 2026-12-27
+> **Status: NORMATIVE** · Scope: go-frost · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 Two-round signing implements RFC 9591 Section 5. The code is in `pkg/frost/signing/`, on top of `pkg/frost/helpers/`. `pkg/frost/service/` wraps it for a process that holds every signer's key package.
@@ -127,7 +127,7 @@ The caller must ensure these:
 - `Verify` checks a finished signature.
 - `VerifyKeyShare` checks a key package returned by `GenerateKeys`.
 
-`service.NewSessionManager(frostService)` returns a `SessionManager`, which keeps `SigningSession` values in memory. A session collects commitments and shares for a fixed set of participants. It does not check shares. It does not aggregate them either: `GetSignature` always returns an error. Aggregate them with a `signing.Aggregator`, which takes the group public key.
+`service.NewSessionManager(frostService)` returns a `SessionManager`, which keeps `SigningSession` values in memory. A session collects commitments and shares for a fixed set of participants. It does not check shares. Aggregate them with a `signing.Aggregator`, which takes the group public key.
 
 There is no timeout, retry or saved state in either package. An application sets its own deadlines, and starts again from round one after a failure.
 
@@ -143,7 +143,7 @@ Sentinel errors and wrapper types are in `pkg/frost/errors.go`. Match sentinels 
 | Too few shares given to an `Aggregator` | `ErrInsufficientParticipants` | |
 | Too few commitments given to `RoundTwo` | `ErrInsufficientParticipants` | `ParameterError` |
 | Missing group key, or empty `verificationShares` | `ErrInvalidParameters` | `ParameterError` |
-| No verification share for a signer, in `AggregateWithVerification` or `signing.Aggregate` | `ErrInvalidParameters` | `ParticipantError` |
+| No verification share for a signer | `ErrInvalidParameters` | `ParticipantError` |
 | Share fails its check during aggregation | `ErrInvalidSignatureShare` | `SignatureShareError` |
 | Share fails `Participant.VerifySignatureShare` | `ErrInvalidSignatureShare` | `VerificationError` |
 | Group commitment is the identity during aggregation | `ErrIdentityElement` | `VerificationError` |
