@@ -4,9 +4,14 @@ package p256
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"math/big"
 	"testing"
 	"time"
+
+	"github.com/jeremyhahn/go-frost/pkg/frost"
+	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 )
 
 // Reference implementation using math/big for verification
@@ -702,5 +707,236 @@ func TestCTScalarFromBytesWide(t *testing.T) {
 	s = newCTScalarFromBytesWide(make([]byte, 16))
 	if s != nil {
 		t.Error("newCTScalarFromBytesWide with wrong length should return nil")
+	}
+}
+
+// Literal 32-byte encodings used to pin the scalar arithmetic.
+const (
+	hexZero          = "0000000000000000000000000000000000000000000000000000000000000000"
+	hexOne           = "0000000000000000000000000000000000000000000000000000000000000001"
+	hexTwo           = "0000000000000000000000000000000000000000000000000000000000000002"
+	hexOrderMinusTwo = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f"
+	hexOrderMinusOne = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550"
+	hexOrder         = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+	hexOrderPlusOne  = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552"
+	hexMax           = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+	hexA             = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	hexB             = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+)
+
+// mustDecodeHex decodes a hexadecimal literal.
+func mustDecodeHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatalf("invalid hex literal %q: %v", s, err)
+	}
+	return b
+}
+
+// scalarFromHex deserializes a scalar from a hexadecimal literal below the order.
+func scalarFromHex(t *testing.T, s string) group.Scalar {
+	t.Helper()
+	scalar, err := NewGroup().DeserializeScalar(mustDecodeHex(t, s))
+	if err != nil {
+		t.Fatalf("DeserializeScalar(%s) failed: %v", s, err)
+	}
+	return scalar
+}
+
+// checkScalarHex compares the encoding of a scalar with a hexadecimal literal.
+func checkScalarHex(t *testing.T, op string, got group.Scalar, want string) {
+	t.Helper()
+	if enc := hex.EncodeToString(got.Bytes()); enc != want {
+		t.Errorf("%s = %s, want %s", op, enc, want)
+	}
+}
+
+// TestScalarBinaryLiterals pins Add, Sub, Mul, Equal and Compare to literal values.
+func TestScalarBinaryLiterals(t *testing.T) {
+	tests := []struct {
+		name          string
+		a, b          string
+		add, sub, mul string
+		compare       int
+	}{
+		{"0,0", hexZero, hexZero, hexZero, hexZero, hexZero, 0},
+		{"0,1", hexZero, hexOne, hexOne, hexOrderMinusOne, hexZero, -1},
+		{"1,0", hexOne, hexZero, hexOne, hexOne, hexZero, 1},
+		{"1,1", hexOne, hexOne, hexTwo, hexZero, hexOne, 0},
+		{"0,order-1", hexZero, hexOrderMinusOne, hexOrderMinusOne, hexOne, hexZero, -1},
+		{"order-1,0", hexOrderMinusOne, hexZero, hexOrderMinusOne, hexOrderMinusOne, hexZero, 1},
+		{"1,order-1", hexOne, hexOrderMinusOne, hexZero, hexTwo, hexOrderMinusOne, -1},
+		{"order-1,1", hexOrderMinusOne, hexOne, hexZero, hexOrderMinusTwo, hexOrderMinusOne, 1},
+		{"order-1,2", hexOrderMinusOne, hexTwo, hexOne, "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254e", hexOrderMinusTwo, 1},
+		{"order-1,order-1", hexOrderMinusOne, hexOrderMinusOne, hexOrderMinusTwo, hexZero, hexOne, 0},
+		{
+			"a,b", hexA, hexB,
+			"00000000ffffffff00000000000000004319055258e8617b0c46353d039cdaae",
+			"02468ace13579bdf02468acf13579bddbf2d857cba6f3a62f60055920fbac130",
+			"8533a1d491863c17e969adb91a2e056e9cbee1672e03cce3bf9bbd9f3d39f048",
+			-1,
+		},
+		{
+			"b,a", hexB, hexA,
+			"00000000ffffffff00000000000000004319055258e8617b0c46353d039cdaae",
+			"fdb97530eca86421fdb97530eca86421fdb97530eca86421fdb97530eca86421",
+			"8533a1d491863c17e969adb91a2e056e9cbee1672e03cce3bf9bbd9f3d39f048",
+			1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := scalarFromHex(t, tt.a)
+			b := scalarFromHex(t, tt.b)
+
+			checkScalarHex(t, "a + b", a.Add(b), tt.add)
+			checkScalarHex(t, "a - b", a.Sub(b), tt.sub)
+			checkScalarHex(t, "a * b", a.Mul(b), tt.mul)
+			if got := a.Compare(b); got != tt.compare {
+				t.Errorf("Compare = %d, want %d", got, tt.compare)
+			}
+			if got, want := a.Equal(b), tt.compare == 0; got != want {
+				t.Errorf("Equal = %v, want %v", got, want)
+			}
+
+			// The operands keep their values.
+			checkScalarHex(t, "a", a, tt.a)
+			checkScalarHex(t, "b", b, tt.b)
+		})
+	}
+}
+
+// TestScalarUnaryLiterals pins Negate, Inv, IsZero, Copy and Bytes to literal values.
+func TestScalarUnaryLiterals(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		neg  string
+		inv  string // empty: Inv returns ErrZeroScalar
+	}{
+		{"0", hexZero, hexZero, ""},
+		{"1", hexOne, hexOrderMinusOne, hexOne},
+		{"2", hexTwo, hexOrderMinusTwo, "7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a9"},
+		{"order-1", hexOrderMinusOne, hexOne, hexOrderMinusOne},
+		{
+			"a", hexA,
+			"fedcba9776543211fedcba9876543210bbc3b5461d6bd095f296855b72b75762",
+			"1359162ede91207ccaea1de94afc63c1db5a967c1e6e21f91ef9f077f20a46b6",
+		},
+		{
+			"b", hexB,
+			"0123456689abcdf00123456789abcdeebe0a401530c36c73f4dd102a860ef341",
+			"c717401eed71414295fdc96e723a11f7ab38804a3871cfbffd75e612dd56ea95",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := scalarFromHex(t, tt.in)
+
+			checkScalarHex(t, "a", a, tt.in)
+			checkScalarHex(t, "-a", a.Negate(), tt.neg)
+			checkScalarHex(t, "copy of a", a.Copy(), tt.in)
+			if got, want := a.IsZero(), tt.in == hexZero; got != want {
+				t.Errorf("IsZero = %v, want %v", got, want)
+			}
+
+			inv, err := a.Inv()
+			if tt.inv == "" {
+				if inv != nil || err != frost.ErrZeroScalar {
+					t.Errorf("Inv = (%v, %v), want (nil, %v)", inv, err, frost.ErrZeroScalar)
+				}
+			} else if err != nil {
+				t.Errorf("Inv failed: %v", err)
+			} else {
+				checkScalarHex(t, "a^-1", inv, tt.inv)
+			}
+
+			// The operand keeps its value.
+			checkScalarHex(t, "a after the operations", a, tt.in)
+		})
+	}
+}
+
+// TestScalarResultsAreIndependent checks that a result shares no storage with
+// its operands, also when both operands are the same scalar.
+func TestScalarResultsAreIndependent(t *testing.T) {
+	a := scalarFromHex(t, hexOne)
+	sum, diff, product, neg, dup := a.Add(a), a.Sub(a), a.Mul(a), a.Negate(), a.Copy()
+
+	a.(*Scalar).Zeroize()
+
+	checkScalarHex(t, "a after Zeroize", a, hexZero)
+	checkScalarHex(t, "a + a", sum, hexTwo)
+	checkScalarHex(t, "a - a", diff, hexZero)
+	checkScalarHex(t, "a * a", product, hexOne)
+	checkScalarHex(t, "-a", neg, hexOrderMinusOne)
+	checkScalarHex(t, "copy of a", dup, hexOne)
+}
+
+// TestDeserializeScalarLiterals pins the accepted range and the error of DeserializeScalar.
+func TestDeserializeScalarLiterals(t *testing.T) {
+	const (
+		rangeError  = "parameter data is invalid: scalar value exceeds group order: deserialization failed"
+		lengthError = "parameter data is invalid: invalid scalar encoding length: deserialization failed"
+	)
+	tests := []struct {
+		name    string
+		in      string
+		wantErr string
+	}{
+		{"0", hexZero, ""},
+		{"1", hexOne, ""},
+		{"order-1", hexOrderMinusOne, ""},
+		{"order", hexOrder, rangeError},
+		{"order+1", hexOrderPlusOne, rangeError},
+		{"2^256-1", hexMax, rangeError},
+		{"empty", "", lengthError},
+		{"31 bytes", hexOne[2:], lengthError},
+		{"33 bytes", "00" + hexOne, lengthError},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := NewGroup().DeserializeScalar(mustDecodeHex(t, tt.in))
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("DeserializeScalar failed: %v", err)
+				}
+				checkScalarHex(t, "DeserializeScalar", got, tt.in)
+				return
+			}
+			if got != nil {
+				t.Errorf("DeserializeScalar returned %v with an error", got)
+			}
+			if !errors.Is(err, frost.ErrDeserializationFailed) || err.Error() != tt.wantErr {
+				t.Errorf("error = %v, want %s", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestNewScalarFromBigIntLiterals pins the reduction of NewScalarFromBigInt.
+func TestNewScalarFromBigIntLiterals(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"0", hexZero, hexZero},
+		{"1", hexOne, hexOne},
+		{"order-1", hexOrderMinusOne, hexOrderMinusOne},
+		{"order", hexOrder, hexZero},
+		{"order+1", hexOrderPlusOne, hexOne},
+		{"2^256-1", hexMax, "00000000ffffffff00000000000000004319055258e8617b0c46353d039cdaae"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			value := new(big.Int).SetBytes(mustDecodeHex(t, tt.in))
+			checkScalarHex(t, "NewScalarFromBigInt", NewScalarFromBigInt(value), tt.want)
+		})
 	}
 }
