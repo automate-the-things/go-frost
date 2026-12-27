@@ -346,6 +346,27 @@ func TestReputationTracker_MisbehaviorHistory_NotFound(t *testing.T) {
 	}
 }
 
+// TestReputationTracker_MisbehaviorHistory_ExcludedWithoutRecords verifies that
+// a tracked participant without records has an empty history, not an error.
+func TestReputationTracker_MisbehaviorHistory_ExcludedWithoutRecords(t *testing.T) {
+	tracker := NewInMemoryReputationTracker(DefaultReputationConfig())
+
+	participantID := frost.Identifier(1)
+	if err := tracker.ExcludeParticipant(participantID, "manual exclusion"); err != nil {
+		t.Fatalf("ExcludeParticipant failed: %v", err)
+	}
+
+	for _, limit := range []int{0, 5} {
+		history, err := tracker.GetMisbehaviorHistory(participantID, limit)
+		if err != nil {
+			t.Errorf("GetMisbehaviorHistory with limit %d failed: %v", limit, err)
+		}
+		if history == nil || len(history) != 0 {
+			t.Errorf("Expected an empty history with limit %d, got %#v", limit, history)
+		}
+	}
+}
+
 // TestReputationTracker_CleanupOldRecords tests cleanup of old misbehavior records.
 func TestReputationTracker_CleanupOldRecords(t *testing.T) {
 	config := DefaultReputationConfig()
@@ -382,9 +403,12 @@ func TestReputationTracker_CleanupOldRecords(t *testing.T) {
 	}
 
 	// Verify history is now empty
-	_, err = tracker.GetMisbehaviorHistory(participantID, 0)
-	if err != ErrParticipantNotFound {
-		t.Error("History should be removed after cleanup")
+	history, err = tracker.GetMisbehaviorHistory(participantID, 0)
+	if err != nil {
+		t.Errorf("GetMisbehaviorHistory after cleanup failed: %v", err)
+	}
+	if history == nil || len(history) != 0 {
+		t.Errorf("Expected an empty history after cleanup, got %#v", history)
 	}
 }
 
