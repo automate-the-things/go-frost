@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/fips140"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/suites"
@@ -248,6 +251,41 @@ func runFrost(t *testing.T, args ...string) (string, int) {
 	return runSelfTest(t, "TestRun_Version", commandArgsEnv+"="+string(encoded))
 }
 
+// frostCommand returns the command that runs args in a child process, for the tests that
+// need its working directory or a time limit. The child is killed after 30 seconds.
+func frostCommand(t *testing.T, args ...string) (cmd *exec.Cmd, timedOut func() bool) {
+	t.Helper()
+
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("encoding arguments: %v", err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("finding the test binary: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	t.Cleanup(cancel)
+	cmd = exec.CommandContext(ctx, self, "-test.run=^TestRun_Version$")
+	cmd.Env = append(os.Environ(), subprocessEnv+"=1", commandArgsEnv+"="+string(encoded))
+	return cmd, func() bool { return errors.Is(ctx.Err(), context.DeadlineExceeded) }
+}
+
+// makePipe creates a named pipe in dir and returns its path.
+func makePipe(t *testing.T, dir string) string {
+	t.Helper()
+
+	mkfifo, err := exec.LookPath("mkfifo")
+	if err != nil {
+		t.Skip("no mkfifo command")
+	}
+	path := filepath.Join(dir, "pipe")
+	if out, err := exec.CommandContext(t.Context(), mkfifo, path).CombinedOutput(); err != nil {
+		t.Skipf("creating a named pipe: %v (output: %s)", err, out)
+	}
+	return path
+}
+
 // mustRunFrost runs the command and fails the test unless it exits 0.
 func mustRunFrost(t *testing.T, args ...string) string {
 	t.Helper()
@@ -441,7 +479,7 @@ func assertContent(t *testing.T, path, want string) {
 	}
 }
 
-func TestCommit_NoncesFailureLeavesNoCommitment(t *testing.T) {
+func TestCommit_NoncesFailureLeavesNoFile(t *testing.T) {
 	t.Parallel()
 
 	keys := generateKeys(t, t.TempDir(), "2")
@@ -463,9 +501,8 @@ func TestCommit_NoncesFailureLeavesNoCommitment(t *testing.T) {
 			t.Skip("needs a shell with ulimit")
 		}
 		dir := t.TempDir()
-		nonces := filepath.Join(dir, "nonces-1.json")
 		args, err := json.Marshal([]string{"commit", "--keys", keys, "--id", "1",
-			"--output", filepath.Join(dir, "commitment-1.json"), "--nonces", nonces})
+			"--output", filepath.Join(dir, "commitment-1.json"), "--nonces", filepath.Join(dir, "nonces-1.json")})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -478,16 +515,16 @@ func TestCommit_NoncesFailureLeavesNoCommitment(t *testing.T) {
 			t.Fatalf("a failed nonces write was not reported; output:\n%s", out)
 		}
 		assertRefused(t, string(out), cmd.ProcessState.ExitCode())
-		assertCleanupAdvice(t, string(out), nonces)
-		assertDirNames(t, dir, "nonces-1.json")
+		assertRunAgainAdvice(t, string(out))
+		assertDirNames(t, dir)
 	})
 }
 
-// assertCleanupAdvice checks that a failed run names the file it created and says what to do.
-func assertCleanupAdvice(t *testing.T, out, path string) {
+// assertRunAgainAdvice checks that a failed run says what to do.
+func assertRunAgainAdvice(t *testing.T, out string) {
 	t.Helper()
 
-	for _, want := range []string{path, "do not share the commitment", "delete", "run commit again"} {
+	for _, want := range []string{"do not share", "run commit again"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the error does not contain %q; output:\n%s", want, out)
 		}
@@ -525,7 +562,7 @@ func assertMatchingFiles(t *testing.T, noncesPath string, commitmentData []byte)
 	}
 }
 
-func TestCommit_CommitmentFailureKeepsNonces(t *testing.T) {
+func TestCommit_CommitmentFailureRemovesNonces(t *testing.T) {
 	t.Parallel()
 
 	keys := generateKeys(t, t.TempDir(), "2")
@@ -545,16 +582,112 @@ func TestCommit_CommitmentFailureKeepsNonces(t *testing.T) {
 			} else {
 				output = filepath.Join(dir, output)
 			}
-			nonces := filepath.Join(dir, "nonces-1.json")
-			out, code := runFrost(t, "commit", "--keys", keys, "--id", "1", "--output", output, "--nonces", nonces)
+			out, code := runFrost(t, "commit", "--keys", keys, "--id", "1",
+				"--output", output, "--nonces", filepath.Join(dir, "nonces-1.json"))
 			assertRefused(t, out, code)
-			assertCleanupAdvice(t, out, nonces)
-			assertDirNames(t, dir, "nonces-1.json")
-			if !json.Valid(readFile(t, nonces)) {
-				t.Error("the nonces file is not complete")
+			assertRunAgainAdvice(t, out)
+			assertDirNames(t, dir)
+		})
+	}
+}
+
+// TestCommit_CommitmentFailureKeepsReplacedNonces stops the command while it writes the
+// commitment to a full pipe, puts another file at the nonces path and lets the write fail.
+func TestCommit_CommitmentFailureKeepsReplacedNonces(t *testing.T) {
+	t.Parallel()
+
+	keys := generateKeys(t, t.TempDir(), "2")
+
+	for _, kind := range []string{"not replaced", "deleted", "moved"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			output := makePipe(t, dir)
+			pipe, err := os.OpenFile(output, os.O_RDWR, 0)
+			if err != nil {
+				t.Skipf("opening both ends of the pipe: %v", err)
+			}
+			defer func() { _ = pipe.Close() }()
+			if err := pipe.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+				t.Skipf("no deadline for a pipe: %v", err)
+			}
+			if _, err := pipe.Write(make([]byte, 4<<20)); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("filling the pipe: %v", err)
+			}
+
+			nonces, moved := filepath.Join(dir, "nonces-1.json"), filepath.Join(dir, "moved.json")
+			var out bytes.Buffer
+			cmd, timedOut := frostCommand(t, "commit", "--keys", keys, "--id", "1", "--output", output, "--nonces", nonces)
+			cmd.Stdout, cmd.Stderr = &out, &out
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			for data := []byte(nil); !json.Valid(data); data, _ = os.ReadFile(nonces) {
+				if timedOut() {
+					t.Fatal("the command did not write the nonces")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			left := []string{"pipe"}
+			switch kind {
+			case "deleted":
+				err = os.Remove(nonces)
+			case "moved":
+				err = os.Rename(nonces, moved)
+				left = append(left, "moved.json")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind != "not replaced" {
+				writeFile(t, nonces, "other", 0600)
+				left = append(left, "nonces-1.json")
+			}
+
+			// Without a reader the write fails.
+			if err := pipe.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Wait(); err == nil || timedOut() {
+				t.Fatalf("the failed write was not reported (error: %v); output:\n%s", err, out.String())
+			}
+			assertRefused(t, out.String(), cmd.ProcessState.ExitCode())
+			assertRunAgainAdvice(t, out.String())
+			assertDirNames(t, dir, left...)
+			if kind != "not replaced" {
+				assertContent(t, nonces, "other")
+				if !strings.Contains(out.String(), nonces) {
+					t.Errorf("the error does not name the replaced file; output:\n%s", out.String())
+				}
+			}
+			if kind == "moved" {
+				assertContent(t, moved, "")
 			}
 		})
 	}
+}
+
+// TestCommit_KeyFileErrorDoesNotWaitForPipe uses a pipe that nobody reads.
+func TestCommit_KeyFileErrorDoesNotWaitForPipe(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	keys := filepath.Join(t.TempDir(), "keys.json")
+	writeFile(t, keys, "not JSON", 0600)
+
+	cmd, timedOut := frostCommand(t, "commit", "--keys", keys, "--id", "1",
+		"--output", makePipe(t, dir), "--nonces", filepath.Join(dir, "nonces-1.json"))
+	out, _ := cmd.CombinedOutput()
+	if timedOut() {
+		t.Fatal("the command waited for a reader of the pipe")
+	}
+	assertRefused(t, string(out), cmd.ProcessState.ExitCode())
+	if !strings.Contains(string(out), "parsing keys file") {
+		t.Errorf("the error does not name the keys file; output:\n%s", out)
+	}
+	assertDirNames(t, dir, "pipe")
 }
 
 func TestCommit_WritesBothFiles(t *testing.T) {
@@ -636,6 +769,8 @@ func TestCommit_ConcurrentRunsShareNoFile(t *testing.T) {
 					assertMatchingFiles(t, path("nonces", i), readFile(t, path("output", i)))
 				} else if shared == "nonces" {
 					assertNoFile(t, path("output", i))
+				} else {
+					assertNoFile(t, path("nonces", i))
 				}
 			}
 			if succeeded != 1 {
@@ -650,7 +785,7 @@ func TestCommit_RefusesOneFileForBothOutputs(t *testing.T) {
 
 	keys := generateKeys(t, t.TempDir(), "2")
 
-	for _, name := range []string{"same path", "same file", "symlink"} {
+	for _, name := range []string{"same path", "same file", "relative path", "symlinked directory", "symlink"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -661,6 +796,14 @@ func TestCommit_RefusesOneFileForBothOutputs(t *testing.T) {
 			switch name {
 			case "same file":
 				output = dir + "/./nonces-1.json"
+			case "relative path":
+				output = "nonces-1.json"
+			case "symlinked directory":
+				link := filepath.Join(t.TempDir(), "link")
+				if err := os.Symlink(dir, link); err != nil {
+					t.Skipf("creating a symlink: %v", err)
+				}
+				output = filepath.Join(link, "nonces-1.json")
 			case "symlink":
 				output, want = filepath.Join(dir, "commitment-1.json"), "already exists"
 				left = []string{"commitment-1.json"}
@@ -669,9 +812,11 @@ func TestCommit_RefusesOneFileForBothOutputs(t *testing.T) {
 				}
 			}
 
-			out, code := runFrost(t, "commit", "--keys", keys, "--id", "1", "--output", output, "--nonces", nonces)
-			assertRefused(t, out, code)
-			if !strings.Contains(out, want) {
+			cmd, _ := frostCommand(t, "commit", "--keys", keys, "--id", "1", "--output", output, "--nonces", nonces)
+			cmd.Dir = dir
+			out, _ := cmd.CombinedOutput()
+			assertRefused(t, string(out), cmd.ProcessState.ExitCode())
+			if !strings.Contains(string(out), want) {
 				t.Errorf("the error does not contain %q; output:\n%s", want, out)
 			}
 			assertDirNames(t, dir, left...)
@@ -736,13 +881,10 @@ func TestWriteCommitFiles_KeepsCommitmentCreatedMeanwhile(t *testing.T) {
 	nonces, commitment := filepath.Join(dir, "nonces-1.json"), filepath.Join(dir, "commitment-1.json")
 	writeFile(t, commitment, "old", 0600)
 
-	created, err := writeCommitFiles(nonces, commitment, nil, []byte("nonces"), []byte("new"))
-	if !errors.Is(err, fs.ErrExist) {
-		t.Errorf("error = %v, want %v", err, fs.ErrExist)
-	}
-	if !slices.Equal(created, []string{nonces}) {
-		t.Errorf("created = %q, want only the nonces file", created)
+	err := writeCommitFiles(nonces, commitment, []byte("nonces"), []byte("new"))
+	if err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Errorf("error = %v, want one that says that the file already exists", err)
 	}
 	assertContent(t, commitment, "old")
-	assertContent(t, nonces, "nonces")
+	assertDirNames(t, dir, "commitment-1.json")
 }
