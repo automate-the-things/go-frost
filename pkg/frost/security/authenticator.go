@@ -18,8 +18,8 @@ import (
 // This interface enables verification that messages (commitments, signature shares)
 // actually come from the claimed participant, preventing impersonation attacks.
 //
-// RFC 9591 Section 7.2 requires authenticated channels between participants
-// and the coordinator to prevent impersonation and message tampering.
+// RFC 9591 Section 5 assumes an authenticated channel, in order to identify
+// misbehaving participants.
 type ParticipantAuthenticator interface {
 	// AuthenticateCommitment verifies that a commitment message is authentic.
 	//

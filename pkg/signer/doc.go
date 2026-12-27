@@ -46,7 +46,7 @@
 // MultiSigner:
 //   - Manages multiple signers for different participants
 //   - Useful for coordinator implementations
-//   - Thread-safe signer management
+//   - Not safe for concurrent use; see Thread Safety
 //
 // # Usage Examples
 //
@@ -59,20 +59,20 @@
 //	)
 //
 //	// Generate a new key pair
-//	signer, err := signer.GenerateEd25519Signer()
+//	s, err := signer.GenerateEd25519Signer()
 //	if err != nil {
 //	    return err
 //	}
 //
 //	// Sign a message
 //	message := []byte("Hello, FROST!")
-//	signature, err := signer.SignBytes(message)
+//	signature, err := s.SignBytes(message)
 //	if err != nil {
 //	    return err
 //	}
 //
 //	// Verify the signature
-//	pubKey := signer.Public().(ed25519.PublicKey)
+//	pubKey := s.Public().(ed25519.PublicKey)
 //	valid := signer.VerifySignature(pubKey, message, signature)
 //
 // Using existing Ed25519 private key:
@@ -84,12 +84,12 @@
 //	}
 //
 //	// Create signer from private key
-//	signer, err := signer.NewEd25519Signer(priv)
+//	s, err := signer.NewEd25519Signer(priv)
 //	if err != nil {
 //	    return err
 //	}
 //
-//	signature, err := signer.SignBytes(message)
+//	signature, err := s.SignBytes(message)
 //
 // Using HSM-backed keys:
 //
@@ -98,13 +98,13 @@
 //	hsmSigner := getHSMCryptoSigner()
 //
 //	// Wrap it for use with go-frost
-//	signer, err := signer.FromCryptoSigner(hsmSigner)
+//	s, err := signer.FromCryptoSigner(hsmSigner)
 //	if err != nil {
 //	    return err
 //	}
 //
 //	// Use normally with FROST
-//	signature, err := signer.SignBytes(message)
+//	signature, err := s.SignBytes(message)
 //
 // Using with FROST authentication:
 //
@@ -153,8 +153,11 @@
 //	    multiSigner.AddSigner(i, s)
 //	}
 //
-//	// Get all public keys for authenticator
-//	publicKeys := multiSigner.Ed25519PublicKeys()
+//	// Get all public keys. The authenticator needs frost.Identifier keys.
+//	publicKeys := make(map[frost.Identifier]ed25519.PublicKey)
+//	for id, pub := range multiSigner.Ed25519PublicKeys() {
+//	    publicKeys[frost.Identifier(id)] = pub
+//	}
 //
 //	// Sign for a specific participant
 //	participantSigner := multiSigner.GetSigner(1)
@@ -189,8 +192,8 @@
 // Software Keys (Ed25519Signer):
 //   - Private keys are stored in process memory
 //   - Vulnerable to memory dumps and process inspection
-//   - Suitable for development and testing
-//   - For production, consider hardware backing
+//   - Suitable for development, testing, and production where hardware backing
+//     is not required
 //
 // Hardware-Backed Keys (HSM/TPM):
 //   - Private keys never leave the hardware device
