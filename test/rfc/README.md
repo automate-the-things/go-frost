@@ -1,6 +1,6 @@
 # RFC 9591 Compliance Tests
 
-> **Status: REFERENCE** · Last verified: 2026-12-23
+> **Status: REFERENCE** · Last verified: 2026-12-27
 > The tests in `test/rfc`: which part of RFC 9591 each file covers and how to run it.
 
 These tests follow the section structure of RFC 9591, so the tests for one part of the protocol can be found and run on their own. Except for `endianness_consistency_test.go`, they use the FROST(ristretto255, SHA-512) ciphersuite or no ciphersuite at all. The checks against the RFC test vectors for all five ciphersuites are in [test/testvectors](../testvectors/).
@@ -42,7 +42,7 @@ The numbers in three of these file names do not match the RFC: its Section 7.2 i
 
 | File | Covers |
 |---|---|
-| `endianness_consistency_test.go` | Participant identifiers are encoded the same way in key generation and signing; three of its tests run on all five ciphersuites |
+| `endianness_consistency_test.go` | Participant identifiers are encoded the same way in key generation and signing. The tests whose names end in `_AllCiphersuites` run on all five ciphersuites |
 | `helper.go` | Helpers shared by the tests |
 
 ## Running the tests
@@ -51,9 +51,11 @@ Run these from the repository root.
 
 | Command | Runs |
 |---|---|
-| `make test-rfc` | The suite with `-short`, which skips five of the seven timing tests |
+| `make test-rfc` | The suite with `-short`, which skips the timing tests except `TestNonceGenerationTiming` and `TestHashOperationTiming` |
 | `make test-rfc-full` | The whole suite, timing tests included |
-| `make coverage-rfc` | The whole suite, with a coverage profile in `coverage/rfc.out` |
+| `make coverage-rfc` | The whole suite, with a coverage profile in `coverage/rfc.out`. The profile covers the helpers in `test/rfc`, not the library in `pkg/` |
+
+These targets use the race detector, which needs cgo and a C compiler.
 
 The timing tests compare measurements of very short operations and can fail on a busy machine. Run them on an idle one. `make test` and the CI workflows do not run this directory.
 
@@ -75,6 +77,9 @@ go test ./test/rfc -v -run Section7_6
 
 # The timing tests (Section 7.1)
 go test ./test/rfc -v -run Timing
+
+# The benchmarks, without the tests
+go test ./test/rfc -run '^$' -bench . -benchmem
 
 # Identifier encoding
 go test ./test/rfc -v -run 'TestEndianness|TestIdentifier'
