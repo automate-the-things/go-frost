@@ -5,12 +5,14 @@
 //
 // Context string: "FROST-secp256k1-SHA256-v1"
 //
-// The ciphersuite provides five domain-separated hash functions:
+// The ciphersuite provides seven domain-separated hash functions:
 // - H1: Used for binding factor computation (domain: "rho")
 // - H2: Used for challenge computation (domain: "chal")
 // - H3: Used for nonce generation (domain: "nonce")
 // - H4: Used for message hashing (domain: "msg")
 // - H5: Used for commitment list hashing (domain: "com")
+// - HDKG: Used for the DKG proof of knowledge challenge (domain: "dkg")
+// - HID: Used for identifier derivation (domain: "id")
 package secp256k1_sha256
 
 import (
@@ -34,7 +36,7 @@ const (
 	// contextString is the domain separation string for this ciphersuite
 	contextString = "FROST-secp256k1-SHA256-v1"
 
-	// Domain separation tags for hash functions
+	// Domain separation tags for H1 to H5; HDKG and HID pass "dkg" and "id" directly
 	domainH1 = "rho"   // Binding factor
 	domainH2 = "chal"  // Challenge
 	domainH3 = "nonce" // Nonce generation
@@ -102,19 +104,22 @@ func (cs *Secp256k1SHA256) Hash(data []byte) []byte {
 }
 
 // H1 is a domain-separated hash-to-scalar function for binding factor computation.
-// Implements: H(contextString || "rho" || data) -> Scalar
+// Implements: hash_to_field(data, 1) with expand_message_xmd (SHA-256),
+// DST = contextString || "rho", L = 48, modulo the group order -> Scalar
 func (cs *Secp256k1SHA256) H1(data []byte) group.Scalar {
 	return cs.hashToScalar(domainH1, data)
 }
 
 // H2 is a domain-separated hash-to-scalar function for challenge computation.
-// Implements: H(contextString || "chal" || data) -> Scalar
+// Implements: hash_to_field(data, 1) with expand_message_xmd (SHA-256),
+// DST = contextString || "chal", L = 48, modulo the group order -> Scalar
 func (cs *Secp256k1SHA256) H2(data []byte) group.Scalar {
 	return cs.hashToScalar(domainH2, data)
 }
 
 // H3 is a domain-separated hash-to-scalar function for nonce generation.
-// Implements: H(contextString || "nonce" || data) -> Scalar
+// Implements: hash_to_field(data, 1) with expand_message_xmd (SHA-256),
+// DST = contextString || "nonce", L = 48, modulo the group order -> Scalar
 func (cs *Secp256k1SHA256) H3(data []byte) group.Scalar {
 	return cs.hashToScalar(domainH3, data)
 }
@@ -135,14 +140,16 @@ func (cs *Secp256k1SHA256) H5(data []byte) []byte {
 
 // HDKG is a domain-separated hash-to-scalar function for DKG operations.
 // Used for computing challenges in the Schnorr proof of knowledge during DKG.
-// Implements: H(contextString || "dkg" || data) -> Scalar
+// Implements: hash_to_field(data, 1) with expand_message_xmd (SHA-256),
+// DST = contextString || "dkg", L = 48, modulo the group order -> Scalar
 func (cs *Secp256k1SHA256) HDKG(data []byte) group.Scalar {
 	return cs.hashToScalar("dkg", data)
 }
 
 // HID is a domain-separated hash-to-scalar function for identifier derivation.
 // Used to derive participant identifiers from arbitrary byte strings.
-// Implements: H(contextString || "id" || data) -> Scalar
+// Implements: hash_to_field(data, 1) with expand_message_xmd (SHA-256),
+// DST = contextString || "id", L = 48, modulo the group order -> Scalar
 func (cs *Secp256k1SHA256) HID(data []byte) group.Scalar {
 	return cs.hashToScalar("id", data)
 }
