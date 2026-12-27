@@ -21,7 +21,8 @@ printf '%s' "$ver" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]
   die "VERSION is not of the form vX.Y.Z-alpha (no leading zeroes): $ver"
 test -n "$repo" || die 'REPO_NAME is empty'
 test -x "$agent_git" || die 'AGENT_GIT does not point at an executable agent-git.sh'
-test -z "$(git status --porcelain)" || die 'working tree not clean'
+status="$(git status --porcelain)" || die 'git status failed; cannot tell whether the working tree is clean'
+test -z "$status" || die 'working tree not clean'
 test -f CHANGELOG.md || die 'no CHANGELOG.md'
 
 bare="${ver#v}"
@@ -65,23 +66,42 @@ case "$fragments" in
 *[[:blank:]]*) die 'a changelog.d/ file name contains whitespace; rename it' ;;
 esac
 
-# The tree was clean, so HEAD holds what this script overwrites. Only the files
-# it touches are restored, one by one: git refuses a whole list for one path it
-# does not track. A commit that was made is kept.
-start="$(git rev-parse HEAD)"
+# The tree was clean, so the starting commit holds what this script overwrites.
+# Only the tracked files it touches are restored.
+start="$(git rev-parse HEAD)" || die 'cannot read HEAD'
+tracked=""
+for f in CHANGELOG.md $fragments; do
+  entry="$(git ls-tree "$start" -- "$f")" || die "cannot look up $f in $start"
+  test -z "$entry" || tracked="$tracked $f"
+done
 writing=""
+
+# Decides per path: unchanged in HEAD, restore it; changed there, leave it. When
+# HEAD holds every path as assembled, the commit was made and there is no error.
 restore() {
-  test "$(git rev-parse HEAD)" = "$start" || return 0
-  failed=""
-  for f in CHANGELOG.md $fragments; do
-    git cat-file -e "$start:$f" 2>/dev/null || continue
-    git --literal-pathspecs checkout -q "$start" -- "$f" || failed="$failed $f"
+  failed="" changed="" committed=1
+  head="$(git rev-parse HEAD)" || head=""
+  for f in $tracked; do
+    if ! was="$(git ls-tree "$start" -- "$f")" || ! now="$(git ls-tree "$head" -- "$f")"; then
+      committed="" failed="$failed $f"
+    elif [ "$now" = "$was" ]; then
+      committed=""
+      git --literal-pathspecs checkout -q "$start" -- "$f" || failed="$failed $f"
+    else
+      changed="$changed $f"
+      case "$f:$now" in
+      CHANGELOG.md:*" $assembled"* | changelog.d/*:) ;;
+      *) committed="" ;;
+      esac
+    fi
   done
-  if [ -n "$failed" ]; then
-    printf 'ERROR: not committed, and these files could not be restored from HEAD:%s\n' "$failed" >&2
-  else
+  test -z "$committed" || return 0
+  test -z "$failed" ||
+    printf 'ERROR: these files could not be restored from %s:%s\n' "$start" "$failed" >&2
+  test -z "$changed" ||
+    printf 'ERROR: conflict, HEAD holds another version of these files, left alone:%s\n' "$changed" >&2
+  test -n "$failed$changed" ||
     echo 'ERROR: not committed; CHANGELOG.md and changelog.d/ are as they were' >&2
-  fi
 }
 
 tmp=""
@@ -182,6 +202,7 @@ awk -v u="$unreleased" -v h="$heading - $date" -v sect="$tmp/section" "$FENCE_AW
   { print }' CHANGELOG.md >"$tmp/CHANGELOG.md"
 
 # 5. One commit, through the signing wrapper; until it is made, any exit restores.
+assembled="$(git hash-object --path=CHANGELOG.md "$tmp/CHANGELOG.md")" || die 'cannot hash the assembled CHANGELOG.md'
 writing=1
 cat "$tmp/CHANGELOG.md" >CHANGELOG.md
 for f in $fragments; do
