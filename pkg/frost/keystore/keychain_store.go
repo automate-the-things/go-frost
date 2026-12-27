@@ -422,16 +422,16 @@ func (k *KeychainStore) Close() error {
 
 // keyPackageStorageKey returns the storage key for a key package.
 func (k *KeychainStore) keyPackageStorageKey(keyID string) string {
-	// Sanitize keyID to prevent path traversal
-	keyID = strings.ReplaceAll(keyID, "/", "_")
-	keyID = strings.ReplaceAll(keyID, "..", "_")
-	return keyPackagePrefix + keyID + keyPackageSuffix
+	return keyPackagePrefix + sanitizeID(keyID) + keyPackageSuffix
 }
 
 // groupKeyStorageKey returns the storage key for a group public key.
 func (k *KeychainStore) groupKeyStorageKey(groupID string) string {
-	// Sanitize groupID to prevent path traversal
-	groupID = strings.ReplaceAll(groupID, "/", "_")
-	groupID = strings.ReplaceAll(groupID, "..", "_")
-	return groupKeyPrefix + groupID + groupKeySuffix
+	return groupKeyPrefix + sanitizeID(groupID) + groupKeySuffix
+}
+
+// sanitizeID replaces "/" and ".." in an ID to prevent path traversal.
+func sanitizeID(id string) string {
+	id = strings.ReplaceAll(id, "/", "_")
+	return strings.ReplaceAll(id, "..", "_")
 }

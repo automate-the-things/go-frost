@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
+	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 )
 
 // FrostNonceTracker wraps CommitmentTracker to provide FROST-specific nonce tracking.
@@ -51,50 +52,60 @@ func (t *FrostNonceTracker) RecordSigningCommitments(
 ) error {
 	now := time.Now()
 
-	// Record hiding commitment
-	hidingCommitment := CommitmentIdentifier{
-		SessionID:      sessionID,
-		ParticipantID:  fmt.Sprintf("%d-hiding", participantID),
-		CommitmentData: commitments.HidingNonceCommitment.Bytes(),
-		Timestamp:      now,
-		Metadata: map[string]string{
-			"type":          "hiding",
-			"participant":   fmt.Sprintf("%d", participantID),
-			"session":       sessionID,
-			"commitment_id": fmt.Sprintf("%s-%d-hiding", sessionID, participantID),
-		},
+	if err := t.recordCommitment(ctx, sessionID, participantID, "hiding", commitments.HidingNonceCommitment, now); err != nil {
+		return err
 	}
 
-	if err := t.tracker.RecordCommitment(ctx, hidingCommitment); err != nil {
-		// Error is already sanitized by the tracker
-		return fmt.Errorf("hiding commitment recording failed for participant %d in session %s: %w",
-			participantID, sessionID, err)
-	}
-
-	// Record binding commitment
-	bindingCommitment := CommitmentIdentifier{
-		SessionID:      sessionID,
-		ParticipantID:  fmt.Sprintf("%d-binding", participantID),
-		CommitmentData: commitments.BindingNonceCommitment.Bytes(),
-		Timestamp:      now,
-		Metadata: map[string]string{
-			"type":          "binding",
-			"participant":   fmt.Sprintf("%d", participantID),
-			"session":       sessionID,
-			"commitment_id": fmt.Sprintf("%s-%d-binding", sessionID, participantID),
-		},
-	}
-
-	if err := t.tracker.RecordCommitment(ctx, bindingCommitment); err != nil {
+	if err := t.recordCommitment(ctx, sessionID, participantID, "binding", commitments.BindingNonceCommitment, now); err != nil {
 		// Clean up hiding commitment if binding fails
 		// This ensures atomic commitment recording
 		_ = t.ClearParticipant(ctx, sessionID, participantID)
-		// Error is already sanitized by the tracker
-		return fmt.Errorf("binding commitment recording failed for participant %d in session %s: %w",
-			participantID, sessionID, err)
+		return err
 	}
 
 	return nil
+}
+
+// recordCommitment records one commitment; kind is "hiding" or "binding".
+func (t *FrostNonceTracker) recordCommitment(
+	ctx context.Context,
+	sessionID string,
+	participantID frost.Identifier,
+	kind string,
+	commitment group.Element,
+	now time.Time,
+) error {
+	identifier := newCommitmentIdentifier(sessionID, participantID, kind, commitment, now)
+	identifier.Metadata = map[string]string{
+		"type":          kind,
+		"participant":   fmt.Sprintf("%d", participantID),
+		"session":       sessionID,
+		"commitment_id": fmt.Sprintf("%s-%d-%s", sessionID, participantID, kind),
+	}
+
+	if err := t.tracker.RecordCommitment(ctx, identifier); err != nil {
+		// Error is already sanitized by the tracker
+		return fmt.Errorf("%s commitment recording failed for participant %d in session %s: %w",
+			kind, participantID, sessionID, err)
+	}
+
+	return nil
+}
+
+// newCommitmentIdentifier identifies one commitment, without metadata.
+func newCommitmentIdentifier(
+	sessionID string,
+	participantID frost.Identifier,
+	kind string,
+	commitment group.Element,
+	timestamp time.Time,
+) CommitmentIdentifier {
+	return CommitmentIdentifier{
+		SessionID:      sessionID,
+		ParticipantID:  fmt.Sprintf("%d-%s", participantID, kind),
+		CommitmentData: commitment.Bytes(),
+		Timestamp:      timestamp,
+	}
 }
 
 // CheckSigningCommitments verifies that commitments haven't been used before.
@@ -106,32 +117,26 @@ func (t *FrostNonceTracker) CheckSigningCommitments(
 	participantID frost.Identifier,
 	commitments frost.SigningCommitments,
 ) error {
-	// Check hiding commitment
-	hidingCommitment := CommitmentIdentifier{
-		SessionID:      sessionID,
-		ParticipantID:  fmt.Sprintf("%d-hiding", participantID),
-		CommitmentData: commitments.HidingNonceCommitment.Bytes(),
-		Timestamp:      time.Now(),
+	if err := t.checkCommitment(ctx, sessionID, participantID, "hiding", commitments.HidingNonceCommitment); err != nil {
+		return err
 	}
 
-	if err := t.tracker.CheckCommitment(ctx, hidingCommitment); err != nil {
+	return t.checkCommitment(ctx, sessionID, participantID, "binding", commitments.BindingNonceCommitment)
+}
+
+// checkCommitment checks one commitment; kind is "hiding" or "binding".
+func (t *FrostNonceTracker) checkCommitment(
+	ctx context.Context,
+	sessionID string,
+	participantID frost.Identifier,
+	kind string,
+	commitment group.Element,
+) error {
+	identifier := newCommitmentIdentifier(sessionID, participantID, kind, commitment, time.Now())
+	if err := t.tracker.CheckCommitment(ctx, identifier); err != nil {
 		// Error is already sanitized by the tracker
-		return fmt.Errorf("hiding commitment check failed for participant %d in session %s: %w",
-			participantID, sessionID, err)
-	}
-
-	// Check binding commitment
-	bindingCommitment := CommitmentIdentifier{
-		SessionID:      sessionID,
-		ParticipantID:  fmt.Sprintf("%d-binding", participantID),
-		CommitmentData: commitments.BindingNonceCommitment.Bytes(),
-		Timestamp:      time.Now(),
-	}
-
-	if err := t.tracker.CheckCommitment(ctx, bindingCommitment); err != nil {
-		// Error is already sanitized by the tracker
-		return fmt.Errorf("binding commitment check failed for participant %d in session %s: %w",
-			participantID, sessionID, err)
+		return fmt.Errorf("%s commitment check failed for participant %d in session %s: %w",
+			kind, participantID, sessionID, err)
 	}
 
 	return nil

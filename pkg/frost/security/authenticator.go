@@ -8,6 +8,7 @@ package security
 import (
 	"crypto"
 	"crypto/ed25519"
+	"encoding/binary"
 	"fmt"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
@@ -110,21 +111,9 @@ func NewEd25519Authenticator(publicKeys map[frost.Identifier]ed25519.PublicKey) 
 //
 // The message being signed is: participantID || hiding_commitment || binding_commitment
 func (a *Ed25519Authenticator) AuthenticateCommitment(participantID frost.Identifier, commitment frost.SigningCommitments, proof []byte) error {
-	// Get participant's public key
-	publicKey, exists := a.publicKeys[participantID]
-	if !exists {
-		return frost.NewParticipantError(participantID, "public key not found", ErrAuthenticationFailed)
-	}
-
-	// Construct message to verify
-	message := a.serializeCommitment(participantID, commitment)
-
-	// Verify signature
-	if !ed25519.Verify(publicKey, message, proof) {
-		return frost.NewParticipantError(participantID, "commitment signature verification failed", ErrAuthenticationFailed)
-	}
-
-	return nil
+	return a.verify(participantID, proof, "commitment signature verification failed", func() []byte {
+		return a.serializeCommitment(participantID, commitment)
+	})
 }
 
 // AuthenticateSignatureShare implements ParticipantAuthenticator.AuthenticateSignatureShare.
@@ -133,18 +122,21 @@ func (a *Ed25519Authenticator) AuthenticateCommitment(participantID frost.Identi
 //
 // The message being signed is: participantID || signature_share_bytes
 func (a *Ed25519Authenticator) AuthenticateSignatureShare(participantID frost.Identifier, share frost.SignatureShare, proof []byte) error {
-	// Get participant's public key
+	return a.verify(participantID, proof, "signature share signature verification failed", func() []byte {
+		return a.serializeSignatureShare(participantID, share)
+	})
+}
+
+// verify checks proof against the participant's public key. The message is
+// serialized only when the key is known.
+func (a *Ed25519Authenticator) verify(participantID frost.Identifier, proof []byte, failure string, serialize func() []byte) error {
 	publicKey, exists := a.publicKeys[participantID]
 	if !exists {
 		return frost.NewParticipantError(participantID, "public key not found", ErrAuthenticationFailed)
 	}
 
-	// Construct message to verify
-	message := a.serializeSignatureShare(participantID, share)
-
-	// Verify signature
-	if !ed25519.Verify(publicKey, message, proof) {
-		return frost.NewParticipantError(participantID, "signature share signature verification failed", ErrAuthenticationFailed)
+	if !ed25519.Verify(publicKey, serialize(), proof) {
+		return frost.NewParticipantError(participantID, failure, ErrAuthenticationFailed)
 	}
 
 	return nil
@@ -153,38 +145,21 @@ func (a *Ed25519Authenticator) AuthenticateSignatureShare(participantID frost.Id
 // serializeCommitment creates a canonical serialization of a commitment for signing.
 func (a *Ed25519Authenticator) serializeCommitment(participantID frost.Identifier, commitment frost.SigningCommitments) []byte {
 	// Format: participantID (4 bytes) || hiding_commitment || binding_commitment
-	idBytes := make([]byte, 4)
-	idBytes[0] = byte(participantID)
-	idBytes[1] = byte(participantID >> 8)
-	idBytes[2] = byte(participantID >> 16)
-	idBytes[3] = byte(participantID >> 24)
-
-	hidingBytes := commitment.HidingNonceCommitment.Bytes()
-	bindingBytes := commitment.BindingNonceCommitment.Bytes()
-
-	message := make([]byte, 0, 4+len(hidingBytes)+len(bindingBytes))
-	message = append(message, idBytes...)
-	message = append(message, hidingBytes...)
-	message = append(message, bindingBytes...)
-
-	return message
+	return serializeMessage(participantID, commitment.HidingNonceCommitment.Bytes(), commitment.BindingNonceCommitment.Bytes())
 }
 
 // serializeSignatureShare creates a canonical serialization of a signature share for signing.
 func (a *Ed25519Authenticator) serializeSignatureShare(participantID frost.Identifier, share frost.SignatureShare) []byte {
 	// Format: participantID (4 bytes) || signature_share_bytes
-	idBytes := make([]byte, 4)
-	idBytes[0] = byte(participantID)
-	idBytes[1] = byte(participantID >> 8)
-	idBytes[2] = byte(participantID >> 16)
-	idBytes[3] = byte(participantID >> 24)
+	return serializeMessage(participantID, share.SignatureShare.Bytes())
+}
 
-	shareBytes := share.SignatureShare.Bytes()
-
-	message := make([]byte, 0, 4+len(shareBytes))
-	message = append(message, idBytes...)
-	message = append(message, shareBytes...)
-
+// serializeMessage joins the participant ID (4 bytes, little-endian) and the parts.
+func serializeMessage(participantID frost.Identifier, parts ...[]byte) []byte {
+	message := binary.LittleEndian.AppendUint32(nil, uint32(participantID))
+	for _, part := range parts {
+		message = append(message, part...)
+	}
 	return message
 }
 
@@ -231,30 +206,28 @@ type AuthenticationProof struct {
 //
 // This is a helper function for participants to sign their commitments.
 func SignCommitment(participantID frost.Identifier, commitment frost.SigningCommitments, privateKey ed25519.PrivateKey) ([]byte, error) {
-	if len(privateKey) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("invalid private key size: expected %d, got %d", ed25519.PrivateKeySize, len(privateKey))
-	}
-
-	auth := &Ed25519Authenticator{}
-	message := auth.serializeCommitment(participantID, commitment)
-	signature := ed25519.Sign(privateKey, message)
-
-	return signature, nil
+	return signWithKey(privateKey, func() []byte {
+		return (&Ed25519Authenticator{}).serializeCommitment(participantID, commitment)
+	})
 }
 
 // SignSignatureShare creates an authentication proof for a signature share.
 //
 // This is a helper function for participants to sign their signature shares.
 func SignSignatureShare(participantID frost.Identifier, share frost.SignatureShare, privateKey ed25519.PrivateKey) ([]byte, error) {
+	return signWithKey(privateKey, func() []byte {
+		return (&Ed25519Authenticator{}).serializeSignatureShare(participantID, share)
+	})
+}
+
+// signWithKey signs a message with a software key. The message is serialized
+// only when the key has the right size.
+func signWithKey(privateKey ed25519.PrivateKey, serialize func() []byte) ([]byte, error) {
 	if len(privateKey) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("invalid private key size: expected %d, got %d", ed25519.PrivateKeySize, len(privateKey))
 	}
 
-	auth := &Ed25519Authenticator{}
-	message := auth.serializeSignatureShare(participantID, share)
-	signature := ed25519.Sign(privateKey, message)
-
-	return signature, nil
+	return ed25519.Sign(privateKey, serialize()), nil
 }
 
 // SerializeCommitment creates a canonical serialization of a commitment for testing.
@@ -310,17 +283,8 @@ func SerializeSignatureShare(share frost.SignatureShare) ([]byte, error) {
 //	hsmSigner := getHSMSigner() // Returns crypto.Signer
 //	proof, err := security.SignCommitmentWithSigner(participantID, commitment, hsmSigner)
 func SignCommitmentWithSigner(participantID frost.Identifier, commitment frost.SigningCommitments, signer crypto.Signer) ([]byte, error) {
-	auth := &Ed25519Authenticator{}
-	message := auth.serializeCommitment(participantID, commitment)
-
-	// Sign using crypto.Signer interface
-	// For Ed25519, opts can be nil or crypto.Hash(0)
-	signature, err := signer.Sign(nil, message, crypto.Hash(0))
-	if err != nil {
-		return nil, fmt.Errorf("failed to sign commitment: %w", err)
-	}
-
-	return signature, nil
+	message := (&Ed25519Authenticator{}).serializeCommitment(participantID, commitment)
+	return signWithSigner(signer, message, "commitment")
 }
 
 // SignSignatureShareWithSigner creates an authentication proof for a signature share using a crypto.Signer.
@@ -354,14 +318,16 @@ func SignCommitmentWithSigner(participantID frost.Identifier, commitment frost.S
 //	hsmSigner := getHSMSigner() // Returns crypto.Signer
 //	proof, err := security.SignSignatureShareWithSigner(participantID, share, hsmSigner)
 func SignSignatureShareWithSigner(participantID frost.Identifier, share frost.SignatureShare, signer crypto.Signer) ([]byte, error) {
-	auth := &Ed25519Authenticator{}
-	message := auth.serializeSignatureShare(participantID, share)
+	message := (&Ed25519Authenticator{}).serializeSignatureShare(participantID, share)
+	return signWithSigner(signer, message, "signature share")
+}
 
-	// Sign using crypto.Signer interface
+// signWithSigner signs a message with a crypto.Signer; kind names the message in the error.
+func signWithSigner(signer crypto.Signer, message []byte, kind string) ([]byte, error) {
 	// For Ed25519, opts can be nil or crypto.Hash(0)
 	signature, err := signer.Sign(nil, message, crypto.Hash(0))
 	if err != nil {
-		return nil, fmt.Errorf("failed to sign signature share: %w", err)
+		return nil, fmt.Errorf("failed to sign %s: %w", kind, err)
 	}
 
 	return signature, nil
