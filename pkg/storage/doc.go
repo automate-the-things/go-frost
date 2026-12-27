@@ -20,9 +20,7 @@
 //
 // This means you can:
 //  1. Use go-frost's built-in storage implementations (Memory, File)
-//  2. Pass a go-xkms Backend to go-frost
-//  3. Pass a go-objstore implementation to go-frost
-//  4. Implement your own custom Backend (HSM, TPM, cloud KMS, etc.)
+//  2. Implement your own custom Backend (HSM, TPM, cloud KMS, etc.)
 //
 // # Provided Implementations
 //
@@ -70,40 +68,23 @@
 //
 // Using with go-frost keystore:
 //
-//	import (
-//	    "github.com/jeremyhahn/go-frost/pkg/frost/keystore"
-//	    "github.com/jeremyhahn/go-frost/pkg/storage"
-//	)
+// A Backend is not a keystore.StorageBackend, which also needs PutSecret and
+// GetSecret. Use the keystore's own file storage, which is built on
+// NewFileBackend:
 //
-//	// Create storage backend
-//	backend, err := storage.NewFileBackend("/var/lib/frost")
+//	backend, err := keystore.NewFileStorage("/var/lib/frost")
 //	if err != nil {
 //	    return err
 //	}
-//
-//	// Create keystore with custom backend
-//	store := keystore.NewKeychainStore(backend, groupCfg)
-//
-// Using external go-xkms backend:
-//
-//	import (
-//	    "github.com/jeremyhahn/go-xkms/pkg/storage/file"
-//	    "github.com/jeremyhahn/go-frost/pkg/frost/keystore"
-//	)
-//
-//	// Use go-xkms's file backend
-//	backend, err := file.New("/var/lib/frost")
-//	if err != nil {
-//	    return err
-//	}
-//
-//	// Pass to go-frost (interface compatible)
-//	store := keystore.NewKeychainStore(backend, groupCfg)
+//	store, err := keystore.NewKeychainStore(&keystore.Config{
+//	    Group:   suite.Group(),
+//	    Storage: backend,
+//	})
 //
 // # Thread Safety
 //
-// All Backend implementations MUST be thread-safe. The provided Memory and
-// File backends use sync.RWMutex for synchronization.
+// All Backend implementations MUST be thread-safe. The Memory backend
+// uses sync.Mutex and the File backend uses sync.RWMutex.
 //
 // # Security Considerations
 //

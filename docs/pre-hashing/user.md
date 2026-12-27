@@ -1,12 +1,12 @@
 # Pre-Hashing Guidance for FROST
 
-> **Status: REFERENCE** · Last verified: 2026-10-09
-> Pre-hashing guidance for callers of go-frost.
+> **Status: NORMATIVE** · Scope: pre-hashing messages before signing with go-frost · Last verified: 2026-12-23
+> Conflicts with this document are defects. Fix them here first.
 
 ## Overview
 
-> **Library scope**: go-frost has no pre-hashing API. `service.FrostService.Sign` and `Verify` take the bytes you give them and sign or verify exactly those bytes. Pre-hashing is an application-side step done before calling them, and every snippet in this guide that defines a `prehash` package, helper, or `Config` is illustrative application code, not part of go-frost. Snippets that use bare `Sign(...)`, `Verify(...)`, `SHA256(...)` or `GenerateNonces()` are pseudocode. The library pieces they lean on are `ciphersuite.Ciphersuite.ContextString()` and `.Hash()`, `service.FrostService`, and `frost.Signature`.
-> The RFC 9591 §7.6 text is in [`docs/rfc9591.txt`](../rfc9591.txt).
+> **Library scope**: go-frost has no pre-hashing API. `service.FrostService.Sign` and `Verify` take the bytes you give them and sign or verify exactly those bytes. Pre-hashing is an application-side step done before calling them, and every snippet in this guide that defines a `prehash` package or helper is illustrative application code, not part of go-frost. Blocks marked `text` are pseudocode. Blocks marked `go` without a `package` clause are fragments. The library pieces they lean on are `ciphersuite.Ciphersuite.ContextString()` and `.Hash()`, `service.FrostService`, and `frost.Signature`.
+> The RFC 9591 §7.6 text is in [`docs/reference/rfc9591.txt`](../reference/rfc9591.txt).
 
 This document provides comprehensive guidance on when and how to use pre-hashing with the FROST threshold signature scheme. Pre-hashing is the practice of hashing a message before passing it to the signing protocol, rather than signing the message directly.
 
@@ -51,7 +51,7 @@ When signing messages that are too large to efficiently transmit or store in mem
 
 **Use Case Example**: Signing large files (videos, disk images, database dumps)
 
-```go
+```text
 // Instead of loading entire 10GB file into memory:
 // signature := Sign(largeFile)  // ❌ Impractical
 
@@ -77,7 +77,7 @@ When the message is generated or received incrementally and cannot be buffered e
 - Log file signing
 - Blockchain block signing
 
-```go
+```text
 hasher := sha256.New()
 for chunk := range streamingData {
     hasher.Write(chunk)  // Incremental hashing
@@ -111,7 +111,7 @@ When the same message needs to be signed by different signature schemes with dif
 
 **Use Case Example**: Hybrid signing systems
 
-```go
+```text
 // Some schemes have message size limits
 hash := SHA256(message)
 frostSig := FROST.Sign(hash)
@@ -156,7 +156,7 @@ Messages that are already small (< 1KB).
 ```go
 // For short messages, sign directly
 message := []byte("Transfer $100 to Alice")
-signature := frostService.Sign(keyPackages, message)  // ✅ Correct
+signature, err := frostService.Sign(keyPackages, message)  // ✅ Correct
 ```
 
 ### 2. When Collision Resistance is Questionable
@@ -179,7 +179,7 @@ When the same message will be signed multiple times by different participant set
 
 **Better approach**: Include session-specific context in message
 
-```go
+```text
 // Instead of just signing Hash(message) multiple times
 // Include unique session context
 sessionMessage := append(message, sessionID...)
@@ -192,7 +192,7 @@ When signing participants need to validate message content before signing.
 
 **Example**: Transaction validation in cryptocurrency
 
-```go
+```text
 // Participants must see and validate the actual transaction
 transaction := ParseTransaction(message)
 if !ValidateTransaction(transaction) {
@@ -248,7 +248,7 @@ Pre-hashing should use domain separation to prevent cross-protocol attacks. RFC 
 > "In particular, a different prefix SHOULD be used to differentiate this pre-hash from H4."
 
 **Implementation** (pseudocode; `contextString` is `suite.ContextString()`, for example `FROST-RISTRETTO255-SHA512-v1`):
-```go
+```text
 // ❌ WRONG - No domain separation
 preHash := H(message)
 
@@ -272,38 +272,21 @@ Be aware of length extension attacks when using Merkle-Damgård hash functions.
 - Use HMAC for additional protection if needed
 - Or use SHA-3 family which is not vulnerable
 
-```go
+```text
 // If using SHA-256/512 and concerned about length extension
 key := DeriveKey(contextString)
 preHash := HMAC-SHA256(key, message)
 ```
 
-### Nonce Reuse Still Catastrophic
+### Nonces
 
-Pre-hashing does **NOT** protect against nonce reuse attacks.
-
-**Critical**: Each signing session must use fresh nonces regardless of pre-hashing.
-
-```go
-// ❌ WRONG - Reusing nonces is still catastrophic
-hash := SHA256(message)
-nonces1 := GenerateNonces()
-sig1 := Sign(hash, nonces1)
-sig2 := Sign(hash, nonces1)  // 💀 CRITICAL VULNERABILITY
-
-// ✅ CORRECT - Always fresh nonces
-hash := SHA256(message)
-nonces1 := GenerateNonces()
-sig1 := Sign(hash, nonces1)
-nonces2 := GenerateNonces()
-sig2 := Sign(hash, nonces2)
-```
+Pre-hashing changes nothing about your duties for nonces: use each nonce for one signature, keep it private, and discard it afterwards. That holds when you sign the same digest again.
 
 ### Message Commitment
 
 Consider committing to the original message in the signature context.
 
-```go
+```text
 // Pseudocode: include message digest in context for auditability
 messageDigest := H(message)
 signingContext := contextString || messageDigest
@@ -372,6 +355,8 @@ func VerifyWithPreHash(
 ### Streaming Pre-Hash Pattern
 
 `Ciphersuite.Hash` is one-shot (it takes the whole input), so it cannot stream. For large files or streaming data, use the standard-library hash that matches the ciphersuite, and feed it the same prefix bytes, so the result equals what `PreHashMessage` produces for the same message. The signer and every verifier must use the identical function.
+
+`SignStream` below does not fit the Ed448 suite. That suite's `Hash` reads 114 bytes of SHAKE256 output, so write the same input to a SHAKE256 instance and read 114 bytes from it instead of calling `Sum`.
 
 ```go
 // Illustrative application code: not part of go-frost
@@ -495,14 +480,13 @@ hash := blake3.Sum256(data)
 
 **Cons**:
 - Not the hash of any go-frost ciphersuite
-- Not in `crypto/` before Go 1.24; `golang.org/x/crypto/sha3` provides it (go-frost already depends on `golang.org/x/crypto`)
 
 **Use for**:
 - Maximum security paranoia
 - Defense in depth (different from ciphersuite hash)
 
 ```go
-import "golang.org/x/crypto/sha3"
+import "crypto/sha3"
 
 hash := sha3.Sum256(data)
 ```
@@ -607,13 +591,13 @@ H(contextString || "Quux-pre-hash" || m)
 ```
 
 **This guide's convention** (an application choice; the RFC leaves the prefix to you):
-```go
+```text
 contextString := suite.ContextString() // e.g. "FROST-RISTRETTO255-SHA512-v1"
 prefix := "pre-hash"
 suite.Hash(contextString || prefix || message)
 ```
 
-The repository's own test of this property is `TestSection7_6_PreHashDomainSeparation` in `test/rfc/section7_6_input_message_hashing_test.go`. It checks only that a prefixed SHA-512 differs from an unprefixed one; it does not exercise a go-frost pre-hash API, because there is none.
+The repository's own test of this property is `TestSection7_6_PreHashDomainSeparation` in `test/rfc/section7_6_input_message_hashing_test.go`. It checks that a SHA-512 with the prefix `FROST-PREHASH-V1` differs from an unprefixed one and from one with a different prefix. It does not exercise a go-frost pre-hash API, because there is none.
 
 ### Ciphersuite Hash Functions
 
@@ -631,7 +615,7 @@ Use the hash function that matches your ciphersuite for consistency:
 
 Both signing and verification must use identical pre-hashing:
 
-```go
+```text
 // Signing side
 preHash := SHA512(contextString || "pre-hash" || message)
 signature := Sign(preHash)
@@ -709,7 +693,7 @@ func main() {
 
 ### Example 2: Streaming File Signing
 
-This is [`SignStream`](#streaming-pre-hash-pattern) applied to a file. The ristretto255 and Ed25519 suites hash with SHA-512, so the stream uses `sha512.New()`.
+A fragment: it needs `SignStream` in the same package and a file to sign. This is [`SignStream`](#streaming-pre-hash-pattern) applied to a file. The ristretto255 and Ed25519 suites hash with SHA-512, so the stream uses `sha512.New()`.
 
 ```go
 package main
@@ -773,14 +757,14 @@ func main() {
 ### Pitfall 1: Forgetting Domain Separation
 
 **Problem**:
-```go
+```text
 // ❌ WRONG - No domain separation
 hash := suite.Hash(message)
 signature := Sign(hash)
 ```
 
 **Solution**:
-```go
+```text
 // ✅ CORRECT - Proper domain separation
 data := append([]byte(suite.ContextString()), "pre-hash"...)
 data = append(data, message...)
@@ -805,7 +789,7 @@ hash := sha256.Sum256(message)
 ### Pitfall 3: Inconsistent Pre-Hashing
 
 **Problem**:
-```go
+```text
 // Signing side uses pre-hash
 hash := SHA256(message)
 signature := Sign(hash)
@@ -815,7 +799,7 @@ valid := Verify(message, signature)  // ❌ Will fail!
 ```
 
 **Solution**:
-```go
+```text
 // Both sides must use same pre-hash
 hash := SHA256(message)
 signature := Sign(hash)
@@ -825,7 +809,7 @@ valid := Verify(hash, signature)  // ✅ Correct
 ### Pitfall 4: Pre-Hashing Short Messages
 
 **Problem**:
-```go
+```text
 // ❌ Unnecessary for short message
 message := []byte("Hello")
 hash := SHA512(message)  // 64 bytes hash of 5 byte message!
@@ -833,7 +817,7 @@ signature := Sign(hash)
 ```
 
 **Solution**:
-```go
+```text
 // ✅ Sign short messages directly
 message := []byte("Hello")
 signature := Sign(message)
@@ -842,14 +826,14 @@ signature := Sign(message)
 ### Pitfall 5: Ignoring Security Level
 
 **Problem**:
-```go
+```text
 // ❌ WRONG - Hash weaker than the ciphersuite's own hash
 // FROST(Ed448, SHAKE256) hashes with SHAKE256, but this uses SHA-1
 hash := SHA1(message)  // Insufficient!
 ```
 
 **Solution**:
-```go
+```text
 // ✅ CORRECT - Use the ciphersuite's own hash (RFC 9591 Section 7.6)
 hash := suite.Hash(contextString || "pre-hash" || message)
 ```
@@ -879,7 +863,7 @@ Is message > 1MB?
 - [ ] Hash security level ≥ ciphersuite security level
 - [ ] Domain separation implemented (context string + prefix)
 - [ ] Signing and verification use same pre-hash
-- [ ] Fresh nonces generated for each signing session
+- [ ] Each nonce used for one signature, kept private and discarded afterwards
 - [ ] Pre-hash function documented for verifiers
 
 ### Key Takeaways
@@ -909,4 +893,4 @@ Is message > 1MB?
   - API Reference: [`docs/api/reference.md`](../api/reference.md)
   - Examples: [`docs/examples/README.md`](../examples/README.md)
   - RFC compliance: [`docs/rfc-compliance/README.md`](../rfc-compliance/README.md)
-  - RFC 9591 text: [`docs/rfc9591.txt`](../rfc9591.txt)
+  - RFC 9591 text: [`docs/reference/rfc9591.txt`](../reference/rfc9591.txt)
