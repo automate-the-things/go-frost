@@ -29,8 +29,9 @@ unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 unset VERSION RELEASE_REMOTE REPO_NAME AGENT_GIT MAKEFLAGS MFLAGS
 
 # Stub signing wrapper. Records its argv, fails on demand for one git
-# subcommand (STUB_FAIL_ON), and otherwise runs git as a fixed agent identity
-# so a commit or tag made outside the wrapper is distinguishable.
+# subcommand (STUB_FAIL_ON), sends its caller TERM before running one
+# (STUB_TERM_ON), and otherwise runs git as a fixed agent identity so a commit
+# or tag made outside the wrapper is distinguishable.
 stubdir="$work/stubbin"
 mkdir -p "$stubdir"
 cat >"$stubdir/agent-git.sh" <<'EOF'
@@ -41,6 +42,9 @@ shift
 if [ -n "${STUB_FAIL_ON:-}" ] && [ "$1" = "$STUB_FAIL_ON" ]; then
   echo "stub agent-git.sh: refusing $1 for $repo" >&2
   exit 1
+fi
+if [ -n "${STUB_TERM_ON:-}" ] && [ "$1" = "$STUB_TERM_ON" ]; then
+  kill -TERM "$PPID"
 fi
 exec git -c user.name="agent-$repo" -c user.email="agent-$repo@example.invalid" \
   -c commit.gpgsign=false -c tag.gpgsign=false "$@"
@@ -74,7 +78,7 @@ new_case() {
   wt="$case_dir/work"
   export STUB_LOG="$case_dir/agent-git.log"
   : >"$STUB_LOG"
-  unset STUB_FAIL_ON
+  unset STUB_FAIL_ON STUB_TERM_ON
   git init -q --bare "$remote"
   git init -q -b main "$wt"
   cp "$repo_root/Makefile" "$wt/Makefile"
@@ -386,16 +390,66 @@ with_fragment 17-a.md $'### Added\n- a\n'
 assemble VERSION=v0.4.0-alpha "AGENT_GIT=$case_dir/missing/agent-git.sh"
 expect_assemble_refused "AGENT_GIT does not point at an executable"
 
+# expect_restored_then_rerun: a failed assembly made no commit, left the index
+# and the tree at HEAD, and a second run with a working wrapper succeeds.
+expect_restored_then_rerun() {
+  local status
+  if [ "$rc" -eq 0 ]; then fail "$case_name: succeeded"; fi
+  [ "$(git -C "$wt" rev-parse HEAD)" = "$head_before" ] ||
+    fail "$case_name: a commit was made"
+  status="$(git -C "$wt" status --porcelain)"
+  [ -z "$status" ] || fail "$case_name: tree or index not restored: $status"
+  [ -f "$wt/changelog.d/17-a.md" ] || fail "$case_name: fragment not restored"
+  expect_nothing_published
+  assemble VERSION=v0.4.0-alpha
+  if [ "$rc" -ne 0 ]; then
+    fail "$case_name: second run failed"
+    printf '%s\n' "$out" >&2
+  elif [ "$(git -C "$wt" rev-parse HEAD~1)" != "$head_before" ]; then
+    fail "$case_name: second run did not make exactly one commit"
+  fi
+}
+
 new_case assemble-commit-fails "$CHANGELOG_UNRELEASED"
 with_fragment 17-a.md $'### Added\n- a\n'
 export STUB_FAIL_ON=commit
 assemble VERSION=v0.4.0-alpha
 unset STUB_FAIL_ON
-if [ "$rc" -eq 0 ]; then fail "assemble-commit-fails: succeeded"; fi
-[ "$(git -C "$wt" rev-parse HEAD)" = "$head_before" ] ||
-  fail "assemble-commit-fails: a commit was made"
-expect_nothing_published
+expect_restored_then_rerun
 pass assemble-commit-fails
+
+# A signal between the first write and the commit restores the same way.
+new_case assemble-interrupted "$CHANGELOG_UNRELEASED"
+with_fragment 17-a.md $'### Added\n- a\n'
+export STUB_TERM_ON=rm
+assemble VERSION=v0.4.0-alpha
+unset STUB_TERM_ON
+expect_restored_then_rerun
+pass assemble-interrupted
+
+# A signal that arrives while the commit is being made must not undo it.
+new_case assemble-interrupted-in-commit "$CHANGELOG_UNRELEASED"
+with_fragment 17-a.md $'### Added\n- a\n'
+export STUB_TERM_ON=commit
+assemble VERSION=v0.4.0-alpha
+unset STUB_TERM_ON
+[ "$(git -C "$wt" rev-parse HEAD~1)" = "$head_before" ] ||
+  fail "assemble-interrupted-in-commit: the commit was not kept"
+[ -z "$(git -C "$wt" status --porcelain)" ] ||
+  fail "assemble-interrupted-in-commit: tree or index differs from the commit"
+pass assemble-interrupted-in-commit
+
+# A git-ignored fragment cannot be removed by git; the tracked ones come back.
+new_case assemble-ignored-fragment "$CHANGELOG_UNRELEASED"
+with_fragment 17-a.md $'### Added\n- a\n'
+printf 'changelog.d/30-*\n' >>"$wt/.git/info/exclude"
+printf '### Fixed\n- ignored\n' >"$wt/changelog.d/30-ignored.md"
+assemble VERSION=v0.4.0-alpha
+[ -f "$wt/changelog.d/30-ignored.md" ] ||
+  fail "assemble-ignored-fragment: the ignored file was removed"
+rm -f "${wt:?}/changelog.d/30-ignored.md"
+expect_restored_then_rerun
+pass assemble-ignored-fragment
 
 for var in VERSION REPO_NAME AGENT_GIT CL_VERSION CL_REPO CL_AGENT_GIT; do
   new_case "assemble-inject-$var" "$CHANGELOG_UNRELEASED"

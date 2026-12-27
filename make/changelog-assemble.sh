@@ -65,8 +65,38 @@ case "$fragments" in
 *[[:blank:]]*) die 'a changelog.d/ file name contains whitespace; rename it' ;;
 esac
 
+# The tree was clean, so HEAD holds what this script overwrites. Only the files
+# it touches are restored, one by one: git refuses a whole list for one path it
+# does not track. A commit that was made is kept.
+start="$(git rev-parse HEAD)"
+writing=""
+restore() {
+  test "$(git rev-parse HEAD)" = "$start" || return 0
+  failed=""
+  for f in CHANGELOG.md $fragments; do
+    git cat-file -e "$start:$f" 2>/dev/null || continue
+    git --literal-pathspecs checkout -q "$start" -- "$f" || failed="$failed $f"
+  done
+  if [ -n "$failed" ]; then
+    printf 'ERROR: not committed, and these files could not be restored from HEAD:%s\n' "$failed" >&2
+  else
+    echo 'ERROR: not committed; CHANGELOG.md and changelog.d/ are as they were' >&2
+  fi
+}
+
+tmp=""
+cleanup() {
+  rc=$?
+  trap '' HUP INT TERM
+  test -z "$writing" || restore
+  test -z "$tmp" || rm -rf "${tmp:?}"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
 
 # 1. The Unreleased body: lines after the heading, up to the next `## `
 #    outside a fence.
@@ -151,12 +181,13 @@ awk -v u="$unreleased" -v h="$heading - $date" -v sect="$tmp/section" "$FENCE_AW
   skipping { next }
   { print }' CHANGELOG.md >"$tmp/CHANGELOG.md"
 
+# 5. One commit, through the signing wrapper; until it is made, any exit restores.
+writing=1
 cat "$tmp/CHANGELOG.md" >CHANGELOG.md
-
-# 5. One commit, through the signing wrapper.
 for f in $fragments; do
   "$agent_git" "$repo" rm -q -- "$f"
 done
 "$agent_git" "$repo" add CHANGELOG.md
 "$agent_git" "$repo" commit -m "chore(release): assemble CHANGELOG for $ver"
+writing=""
 echo "Assembled CHANGELOG section $heading - $date; now run: make release-alpha VERSION=$ver"
