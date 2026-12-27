@@ -225,7 +225,9 @@ STATICCHECK_VERSION := v0.8.2
 
 # $(call INSTALL_TOOL,<module>@<version>) && "$$dir/<tool>" ...: installs the tool, then runs that copy and prints its command.
 # dir is GOBIN, or bin in the first GOPATH entry when GOBIN is empty. The recipe's shell resolves it, so make never parses it.
-INSTALL_TOOL = dir="$$(go env GOBIN)" && if [ -z "$$dir" ]; then dir="$$(go env GOPATH)" && dir="$${dir%%:*}/bin"; fi && \
+# A Windows go separates GOPATH entries with ; because : follows a drive letter.
+INSTALL_TOOL = dir="$$(go env GOBIN)" && if [ -z "$$dir" ]; then dir="$$(go env GOPATH)" && os="$$(go env GOHOSTOS)" && \
+	if [ "$$os" = windows ]; then dir="$${dir%%;*}/bin"; else dir="$${dir%%:*}/bin"; fi; fi && \
 	GOBIN="$$dir" go install $(1) && set -x
 
 .PHONY: lint
