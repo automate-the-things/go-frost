@@ -1,6 +1,7 @@
 package rfc
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
@@ -9,338 +10,235 @@ import (
 	"github.com/jeremyhahn/go-frost/pkg/frost/keygen"
 )
 
-// TestAppendixC_TrustedDealerKeyGeneration tests RFC 9591 Appendix C
-// Trusted Dealer Key Generation requirements
+// dealShares deals the secret to the identifiers 1 to maxSigners. A nil secret
+// stands for a random one.
+func dealShares(t testing.TB, dealer keygen.Dealer, secret group.Scalar, minSigners, maxSigners uint32) ([]frost.KeyPackage, group.Element) {
+	t.Helper()
+	packages, publicKey, err := dealer.GenerateShares(secret, minSigners, maxSigners, participantIDsSequential(int(maxSigners)))
+	if err != nil {
+		t.Fatalf("GenerateShares failed: %v", err)
+	}
+	return packages, publicKey
+}
+
+// recoverSecret combines the shares of the given key packages.
+func recoverSecret(t testing.TB, dealer keygen.Dealer, packages ...frost.KeyPackage) group.Scalar {
+	t.Helper()
+	shares := make(map[frost.Identifier]group.Scalar)
+	for _, pkg := range packages {
+		shares[pkg.Identifier] = pkg.SecretShare
+	}
+	secret, err := dealer.RecoverSecret(shares)
+	if err != nil {
+		t.Fatalf("RecoverSecret failed: %v", err)
+	}
+	return secret
+}
+
+// commitmentAt is the right side of vss_verify in Appendix C.2: the sum of
+// vss_commitment[j] * i^j.
+func commitmentAt(grp group.Group, commitment []frost.VerificationShare, id frost.Identifier) group.Element {
+	sum := grp.Identity()
+	power := scalarFromUint64(grp, 1)
+	for _, c := range commitment {
+		sum = sum.Add(grp.ScalarMult(c.VerificationKey, power))
+		power = power.Mul(scalarFromUint64(grp, uint64(id)))
+	}
+	return sum
+}
+
+// Appendix C: trusted_dealer_keygen.
 func TestAppendixC_TrustedDealerKeyGeneration(t *testing.T) {
-	// RFC 9591 Appendix C: Trusted Dealer Key Generation
 	suite := ristretto255_sha512.New()
 	grp := suite.Group()
+	dealer := keygen.NewDealer(suite)
 
-	const minParticipants = 2
+	const minParticipants = 3
 	const maxParticipants = 5
+	secret := randomScalar(t, grp)
+	packages, publicKey := dealShares(t, dealer, secret, minParticipants, maxParticipants)
 
 	t.Run("BasicKeyGeneration", func(t *testing.T) {
-		// RFC 9591 Appendix C: Trusted dealer generates key shares
-
-		dealer := keygen.NewDealer(suite)
-		participantIDs := participantIDsSequential(maxParticipants)
-		keyShares, groupPublicKey, err := dealer.GenerateShares(nil, minParticipants, maxParticipants, participantIDs)
-
-		if err != nil {
-			t.Fatalf("GenerateShares failed: %v", err)
+		if len(packages) != maxParticipants {
+			t.Errorf("GenerateShares returned %d key packages, want %d", len(packages), maxParticipants)
 		}
-
-		// Should generate shares for all participants
-		if len(keyShares) != maxParticipants {
-			t.Errorf("Expected %d key shares, got %d", maxParticipants, len(keyShares))
-		}
-
-		// Group public key should be valid
-		if groupPublicKey == nil {
-			t.Fatal("Group public key should not be nil")
-		}
-
-		// Group public key should not be identity
-		if groupPublicKey.Equal(grp.Identity()) {
-			t.Error("Group public key should not be identity")
+		if !publicKey.Equal(grp.ScalarBaseMult(secret)) {
+			t.Error("The group public key is not ScalarBaseMult(secret_key)")
 		}
 	})
 
 	t.Run("ShareGeneration", func(t *testing.T) {
-		// RFC 9591 Appendix C.1: Shamir Secret Sharing
-		// sk_i is the value f(i) on a secret polynomial f of degree (MIN_PARTICIPANTS - 1)
-
-		dealer := keygen.NewDealer(suite)
-		participantIDs := participantIDsSequential(maxParticipants)
-		keyShares, _, err := dealer.GenerateShares(nil, minParticipants, maxParticipants, participantIDs)
-
-		if err != nil {
-			t.Fatalf("GenerateShares failed: %v", err)
-		}
-
-		// Each share should have a unique identifier
-		identifiers := make(map[frost.Identifier]bool)
-		for _, share := range keyShares {
-			if identifiers[share.Identifier] {
-				t.Errorf("Duplicate identifier %d found", share.Identifier)
+		for i, pkg := range packages {
+			if pkg.Identifier != frost.Identifier(i+1) {
+				t.Errorf("Key package %d has identifier %d, want %d", i, pkg.Identifier, i+1)
 			}
-			identifiers[share.Identifier] = true
-		}
-
-		// Identifiers should be in range [1, MAX_PARTICIPANTS]
-		for _, share := range keyShares {
-			if share.Identifier < 1 || share.Identifier > frost.Identifier(maxParticipants) {
-				t.Errorf("Identifier %d out of valid range [1, %d]", share.Identifier, maxParticipants)
-			}
-		}
-
-		// Each share should be a valid scalar
-		for _, share := range keyShares {
-			if share.SecretShare == nil {
-				t.Errorf("Share %d has nil secret", share.Identifier)
-			}
-
-			// Share should be usable for group operations
-			element := grp.ScalarBaseMult(share.SecretShare)
-			if element == nil {
-				t.Errorf("Share %d is not a valid scalar", share.Identifier)
+			if !pkg.GroupPublicKey.Equal(publicKey) {
+				t.Errorf("Participant %d has a different group public key", pkg.Identifier)
 			}
 		}
 	})
 
+	// The commitment has an element for each of the MIN_PARTICIPANTS
+	// coefficients, and its first element is ScalarBaseMult(s). Participants must
+	// have the same view of it.
 	t.Run("VerificationShares", func(t *testing.T) {
-		// RFC 9591 Appendix C.2: Verifiable Secret Sharing
-		// Public verification shares allow participants to verify their shares
-
-		dealer := keygen.NewDealer(suite)
-		participantIDs := participantIDsSequential(maxParticipants)
-		keyShares, groupPublicKey, err := dealer.GenerateShares(nil, minParticipants, maxParticipants, participantIDs)
-
-		if err != nil {
-			t.Fatalf("GenerateShares failed: %v", err)
-		}
-
-		// Each participant should be able to verify their share
-		for _, share := range keyShares {
-			// Compute public verification share: PK_i = sk_i * G
-			publicShare := grp.ScalarBaseMult(share.SecretShare)
-
-			if publicShare == nil {
-				t.Errorf("Failed to compute public share for participant %d", share.Identifier)
+		for _, pkg := range packages {
+			if len(pkg.VerificationShares) != minParticipants {
+				t.Fatalf("The commitment of participant %d has %d elements, want %d",
+					pkg.Identifier, len(pkg.VerificationShares), minParticipants)
 			}
-
-			// Public share should not be identity
-			if publicShare.Equal(grp.Identity()) {
-				t.Errorf("Public share for participant %d should not be identity", share.Identifier)
+			if !pkg.VerificationShares[0].VerificationKey.Equal(publicKey) {
+				t.Errorf("The first commitment of participant %d is not the group public key", pkg.Identifier)
 			}
-		}
-
-		// Verify group public key relationship
-		// This is implementation-specific, but group public key should be derivable
-		if groupPublicKey == nil {
-			t.Error("Group public key should be computable from shares")
+			for j, c := range pkg.VerificationShares {
+				if !c.VerificationKey.Equal(packages[0].VerificationShares[j].VerificationKey) {
+					t.Errorf("Participant %d has a different commitment %d", pkg.Identifier, j)
+				}
+			}
+			if !grp.ScalarBaseMult(pkg.SecretShare).Equal(commitmentAt(grp, pkg.VerificationShares, pkg.Identifier)) {
+				t.Errorf("The share of participant %d does not match the commitment", pkg.Identifier)
+			}
 		}
 	})
 
 	t.Run("ThresholdProperty", func(t *testing.T) {
-		// RFC 9591 Appendix C.1: Any MIN_PARTICIPANTS shares can reconstruct the secret
-
-		dealer := keygen.NewDealer(suite)
-		participantIDs := participantIDsSequential(maxParticipants)
-		keyShares, groupPublicKey, err := dealer.GenerateShares(nil, minParticipants, maxParticipants, participantIDs)
-
-		if err != nil {
-			t.Fatalf("GenerateShares failed: %v", err)
-		}
-
-		// Use exactly MIN_PARTICIPANTS shares to verify threshold property
-		selectedShares := keyShares[:minParticipants]
-
-		// Build map for RecoverSecret
-		shareMap := make(map[frost.Identifier]group.Scalar)
-		for _, share := range selectedShares {
-			shareMap[share.Identifier] = share.SecretShare
-		}
-
-		// Reconstruct secret using dealer's RecoverSecret function
-		reconstructedSecret, err := dealer.RecoverSecret(shareMap)
-		if err != nil {
-			t.Fatalf("RecoverSecret failed: %v", err)
-		}
-
-		// Reconstructed group public key should match
-		reconstructedPublicKey := grp.ScalarBaseMult(reconstructedSecret)
-		if !reconstructedPublicKey.Equal(groupPublicKey) {
-			t.Error("Reconstructed public key does not match group public key")
+		if !recoverSecret(t, dealer, packages[:minParticipants]...).Equal(secret) {
+			t.Error("MIN_PARTICIPANTS shares do not give the secret")
 		}
 	})
 
+	// A polynomial of degree MIN_PARTICIPANTS-1 is not determined by
+	// MIN_PARTICIPANTS-1 shares.
 	t.Run("PolynomialDegree", func(t *testing.T) {
-		// RFC 9591 Appendix C.1: Secret polynomial f has degree (MIN_PARTICIPANTS - 1)
-
-		dealer := keygen.NewDealer(suite)
-		participantIDs := participantIDsSequential(maxParticipants)
-		_, _, err := dealer.GenerateShares(nil, minParticipants, maxParticipants, participantIDs)
-
-		if err != nil {
-			t.Fatalf("GenerateShares failed: %v", err)
+		if packages[0].VerificationShares[minParticipants-1].VerificationKey.IsIdentity() {
+			t.Error("The leading coefficient is zero")
 		}
-
-		// The polynomial should have MIN_PARTICIPANTS coefficients
-		// (degree MIN_PARTICIPANTS - 1)
-		// This is internal to the dealer, but we can verify the threshold property
-		// works correctly with exactly MIN_PARTICIPANTS shares
+		if recoverSecret(t, dealer, packages[:minParticipants-1]...).Equal(secret) {
+			t.Error("MIN_PARTICIPANTS-1 shares give the secret")
+		}
 	})
 
-	t.Run("ShareIndependence", func(t *testing.T) {
-		// RFC 9591 Appendix C: Each share should be independent
-
-		dealer1 := keygen.NewDealer(suite)
-		participantIDs := participantIDsSequential(maxParticipants)
-		shares1, _, _ := dealer1.GenerateShares(nil, minParticipants, maxParticipants, participantIDs)
-
-		dealer2 := keygen.NewDealer(suite)
-		shares2, _, _ := dealer2.GenerateShares(nil, minParticipants, maxParticipants, participantIDs)
-
-		// Different dealer runs should produce different shares
-		for i := 0; i < maxParticipants; i++ {
-			if shares1[i].SecretShare.Equal(shares2[i].SecretShare) {
-				t.Errorf("Share %d should be different across dealer runs", i+1)
+	t.Run("FreshCoefficientsPerDeal", func(t *testing.T) {
+		again, _ := dealShares(t, dealer, secret, minParticipants, maxParticipants)
+		for i, pkg := range packages {
+			if pkg.SecretShare.Equal(again[i].SecretShare) {
+				t.Errorf("Participant %d has the same share in two deals of the same secret", pkg.Identifier)
 			}
 		}
 	})
 
-	t.Run("GroupSecretRandomness", func(t *testing.T) {
-		// RFC 9591 Appendix C: Group secret should be randomly generated
-
-		dealer1 := keygen.NewDealer(suite)
-		participantIDs := participantIDsSequential(maxParticipants)
-		_, pk1, _ := dealer1.GenerateShares(nil, minParticipants, maxParticipants, participantIDs)
-
-		dealer2 := keygen.NewDealer(suite)
-		_, pk2, _ := dealer2.GenerateShares(nil, minParticipants, maxParticipants, participantIDs)
-
-		// Different dealer runs should produce different group public keys
-		if pk1.Equal(pk2) {
-			t.Error("Group public keys should be different across dealer runs")
+	t.Run("FreshSecretPerDeal", func(t *testing.T) {
+		_, publicKey1 := dealShares(t, dealer, nil, minParticipants, maxParticipants)
+		_, publicKey2 := dealShares(t, dealer, nil, minParticipants, maxParticipants)
+		if publicKey1.Equal(publicKey2) {
+			t.Error("Two deals without a given secret have the same group public key")
 		}
 	})
 }
 
-// TestAppendixC_1_ShamirSecretSharing tests RFC 9591 Appendix C.1
-// Shamir Secret Sharing specific requirements
+// Appendix C.1: secret_share_shard and secret_share_combine.
 func TestAppendixC_1_ShamirSecretSharing(t *testing.T) {
-	// RFC 9591 Appendix C.1: Shamir Secret Sharing
 	suite := ristretto255_sha512.New()
 	grp := suite.Group()
+	dealer := keygen.NewDealer(suite)
 
+	// The share of participant i is f(i) and f(0) = s. For a polynomial of
+	// degree 2, f(x+3) = 3*f(x+2) - 3*f(x+1) + f(x).
 	t.Run("PolynomialEvaluationShares", func(t *testing.T) {
-		// RFC 9591 Appendix C.1: sk_i = f(i) where f is the secret polynomial
+		secret := randomScalar(t, grp)
+		packages, _ := dealShares(t, dealer, secret, 3, 5)
 
-		const minParticipants = 3
-		const maxParticipants = 5
-
-		dealer := keygen.NewDealer(suite)
-		participantIDs := participantIDsSequential(maxParticipants)
-		keyShares, _, err := dealer.GenerateShares(nil, minParticipants, maxParticipants, participantIDs)
-
-		if err != nil {
-			t.Fatalf("GenerateShares failed: %v", err)
+		three := scalarFromUint64(grp, 3)
+		values := []group.Scalar{secret}
+		for _, pkg := range packages {
+			values = append(values, pkg.SecretShare)
 		}
-
-		// Each share represents f(i) for identifier i
-		for _, share := range keyShares {
-			if share.SecretShare == nil {
-				t.Errorf("Share for participant %d is nil", share.Identifier)
-			}
-
-			// Verify share is non-zero (extremely unlikely to be zero by chance)
-			zero := grp.NewScalar()
-			if share.SecretShare.Equal(zero) {
-				t.Errorf("Share for participant %d is zero", share.Identifier)
+		for x := 0; x+3 < len(values); x++ {
+			want := three.Mul(values[x+2]).Sub(three.Mul(values[x+1])).Add(values[x])
+			if !values[x+3].Equal(want) {
+				t.Errorf("The share of participant %d is not on the polynomial", x+3)
 			}
 		}
 	})
 
-	t.Run("SecretReconstruction", func(t *testing.T) {
-		// RFC 9591 Appendix C.1: Secret can be reconstructed from MIN_PARTICIPANTS shares
+	t.Run("IdentifierZeroIsRejected", func(t *testing.T) {
+		_, _, err := dealer.GenerateShares(nil, 2, 3, []frost.Identifier{0, 1, 2})
+		if !errors.Is(err, frost.ErrInvalidParticipant) {
+			t.Errorf("GenerateShares returned %v, want ErrInvalidParticipant", err)
+		}
+	})
 
+	// Any subset of at least MIN_PARTICIPANTS participants can recover the secret.
+	t.Run("SecretReconstruction", func(t *testing.T) {
 		const minParticipants = 2
 		const maxParticipants = 4
+		secret := randomScalar(t, grp)
+		packages, _ := dealShares(t, dealer, secret, minParticipants, maxParticipants)
 
-		dealer := keygen.NewDealer(suite)
-		participantIDs := participantIDsSequential(maxParticipants)
-		allShares, groupPublicKey, _ := dealer.GenerateShares(nil, minParticipants, maxParticipants, participantIDs)
-
-		// Test reconstruction with different subsets of MIN_PARTICIPANTS shares
-		for startIdx := 0; startIdx <= maxParticipants-minParticipants; startIdx++ {
-			selectedShares := allShares[startIdx : startIdx+minParticipants]
-
-			// Build map for RecoverSecret
-			shareMap := make(map[frost.Identifier]group.Scalar)
-			for _, share := range selectedShares {
-				shareMap[share.Identifier] = share.SecretShare
+		for mask := 1; mask < 1<<maxParticipants; mask++ {
+			var subset []frost.KeyPackage
+			for i, pkg := range packages {
+				if mask&(1<<i) != 0 {
+					subset = append(subset, pkg)
+				}
 			}
-
-			// Reconstruct secret
-			reconstructedSecret, err := dealer.RecoverSecret(shareMap)
-			if err != nil {
-				t.Fatalf("RecoverSecret failed for subset %d: %v", startIdx, err)
-			}
-
-			// Verify reconstruction
-			reconstructedPK := grp.ScalarBaseMult(reconstructedSecret)
-			if !reconstructedPK.Equal(groupPublicKey) {
-				t.Errorf("Reconstruction failed for subset starting at %d", startIdx)
+			enough := len(subset) >= minParticipants
+			if recoverSecret(t, dealer, subset...).Equal(secret) != enough {
+				t.Errorf("Subset %04b with %d shares: secret recovered is %t, want %t",
+					mask, len(subset), !enough, enough)
 			}
 		}
 	})
 }
 
-// TestAppendixC_2_VerifiableSecretSharing tests RFC 9591 Appendix C.2
-// Verifiable Secret Sharing requirements
+// Appendix C.2: vss_commit, vss_verify and derive_group_info.
 func TestAppendixC_2_VerifiableSecretSharing(t *testing.T) {
-	// RFC 9591 Appendix C.2: Verifiable Secret Sharing
 	suite := ristretto255_sha512.New()
 	grp := suite.Group()
+	dealer := keygen.NewDealer(suite)
 
 	t.Run("VerificationCommitments", func(t *testing.T) {
-		// RFC 9591 Appendix C.2: VSS includes verification commitments
-
-		const minParticipants = 2
-		const maxParticipants = 3
-
-		dealer := keygen.NewDealer(suite)
-		participantIDs := participantIDsSequential(maxParticipants)
-		keyShares, _, err := dealer.GenerateShares(nil, minParticipants, maxParticipants, participantIDs)
-
+		polynomial := frost.Polynomial{Coefficients: []group.Scalar{
+			randomScalar(t, grp), randomScalar(t, grp), randomScalar(t, grp),
+		}}
+		commitment, err := keygen.NewVSS(grp).CreateCommitments(polynomial)
 		if err != nil {
-			t.Fatalf("GenerateShares failed: %v", err)
+			t.Fatalf("CreateCommitments failed: %v", err)
 		}
-
-		// Each participant can verify their share using verification commitments
-		for _, share := range keyShares {
-			// Compute verification value: sk_i * G
-			verificationValue := grp.ScalarBaseMult(share.SecretShare)
-
-			if verificationValue == nil {
-				t.Errorf("Failed to compute verification for participant %d", share.Identifier)
-			}
-
-			// Verification value should not be identity
-			if verificationValue.Equal(grp.Identity()) {
-				t.Errorf("Verification value for participant %d should not be identity", share.Identifier)
+		if len(commitment) != len(polynomial.Coefficients) {
+			t.Fatalf("The commitment has %d elements, want %d", len(commitment), len(polynomial.Coefficients))
+		}
+		for j, coefficient := range polynomial.Coefficients {
+			if !commitment[j].VerificationKey.Equal(grp.ScalarBaseMult(coefficient)) {
+				t.Errorf("Commitment %d is not ScalarBaseMult of coefficient %d", j, j)
 			}
 		}
 	})
 
 	t.Run("ShareValidation", func(t *testing.T) {
-		// RFC 9591 Appendix C.2: Participants can validate their shares
+		packages, _ := dealShares(t, dealer, nil, 2, 3)
+		other, _ := dealShares(t, dealer, nil, 2, 3)
+		one := scalarFromUint64(grp, 1)
 
-		const minParticipants = 2
-		const maxParticipants = 3
-
-		dealer := keygen.NewDealer(suite)
-		participantIDs := participantIDsSequential(maxParticipants)
-		keyShares, groupPublicKey, _ := dealer.GenerateShares(nil, minParticipants, maxParticipants, participantIDs)
-
-		// For VSS, the dealer also provides polynomial commitments
-		// C_k = a_k * G for each coefficient a_k
-		// Participants verify: sk_i * G = sum(C_k * i^k) for k in [0, t]
-
-		for _, share := range keyShares {
-			// Compute public share
-			publicShare := grp.ScalarBaseMult(share.SecretShare)
-
-			// Public share should be a valid group element
-			if publicShare == nil || publicShare.Equal(grp.Identity()) {
-				t.Errorf("Invalid public share for participant %d", share.Identifier)
+		for i, pkg := range packages {
+			if err := dealer.VerifyShare(pkg.Identifier, pkg.SecretShare, pkg.VerificationShares); err != nil {
+				t.Errorf("The share of participant %d was rejected: %v", pkg.Identifier, err)
 			}
-		}
 
-		// Group public key is C_0 (commitment to the secret)
-		if groupPublicKey == nil || groupPublicKey.Equal(grp.Identity()) {
-			t.Error("Invalid group public key")
+			next := packages[(i+1)%len(packages)]
+			for name, err := range map[string]error{
+				"changed share": dealer.VerifyShare(
+					pkg.Identifier, pkg.SecretShare.Add(one), pkg.VerificationShares),
+				"share of another participant": dealer.VerifyShare(
+					pkg.Identifier, next.SecretShare, pkg.VerificationShares),
+				"commitment of another deal": dealer.VerifyShare(
+					pkg.Identifier, pkg.SecretShare, other[i].VerificationShares),
+			} {
+				if !errors.Is(err, frost.ErrInvalidKeyShare) {
+					t.Errorf("Participant %d, %s: VerifyShare returned %v, want ErrInvalidKeyShare",
+						pkg.Identifier, name, err)
+				}
+			}
 		}
 	})
 }
