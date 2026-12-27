@@ -39,6 +39,22 @@ func waitFor(ch <-chan struct{}) bool {
 	}
 }
 
+// callTimeout bounds a call that a defect can block. It is longer than the default limit of a node's shutdown, whose own
+// error is then reported, and a third of the timeout of the coordinator's client.
+const callTimeout = 2 * waitTimeout
+
+// bounded returns the error of call, or another error if call does not return within callTimeout.
+func bounded(name string, call func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- call() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(callTimeout):
+		return fmt.Errorf("%s did not return within %v", name, callTimeout)
+	}
+}
+
 // cluster is a signing group with its running nodes.
 type cluster struct {
 	suite          ciphersuite.Ciphersuite
@@ -83,11 +99,11 @@ func startCluster(t *testing.T, minSigners, maxSigners uint32, running ...frost.
 // startNode starts a node and stops it when the test ends.
 func startNode(t *testing.T, node *Node) {
 	t.Helper()
-	if err := node.Start(); err != nil {
+	if err := bounded("Start", node.Start); err != nil {
 		t.Fatalf("Failed to start node: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := node.Stop(); err != nil {
+		if err := bounded("Stop", node.Stop); err != nil {
 			t.Errorf("Failed to stop node: %v", err)
 		}
 	})
@@ -136,6 +152,16 @@ func requireStopped(t *testing.T, node *Node) {
 	}
 }
 
+// requireAnswers fails the test unless a node answers its health check.
+func requireAnswers(t *testing.T, node *Node) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), waitTimeout)
+	defer cancel()
+	if err := node.checkHealth(ctx); err != nil {
+		t.Fatalf("The node does not answer: %v", err)
+	}
+}
+
 // startAndStop calls Start, Stop and Addr of a node concurrently and returns the errors of Start and Stop.
 // Stop is called once ready is closed, or at once if ready is nil.
 func startAndStop(t *testing.T, node *Node, ready <-chan struct{}) (startErr, stopErr error) {
@@ -168,6 +194,16 @@ func (c *cluster) coordinator(t *testing.T, addrs map[frost.Identifier]string) *
 	nc := NewNetworkCoordinator(c.suite, addrs, c.groupPublicKey, c.minSigners)
 	t.Cleanup(nc.client.CloseIdleConnections)
 	return nc
+}
+
+// transportOf returns the HTTP transport of a coordinator.
+func transportOf(t *testing.T, nc *NetworkCoordinator) *http.Transport {
+	t.Helper()
+	transport, ok := nc.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Expected the coordinator to have an HTTP transport, got: %T", nc.client.Transport)
+	}
+	return transport
 }
 
 // addrsOf maps each node to the address it actually bound. Nodes are created
@@ -464,14 +500,83 @@ func TestVerifyUndecodableSignature(t *testing.T) {
 	}
 }
 
-// TestNodeStartAddressInUse tests that a node reports a port that is already taken.
+// TestNodeStartAddressInUse tests that a node reports a port that is already taken, and that it can be started after
+// that failure.
 func TestNodeStartAddressInUse(t *testing.T) {
 	c := startCluster(t, 2, 3, 1)
 	taken := c.nodes[0]
 
-	err := NewNode(2, taken.Addr(), c.suite, taken.keyPackage).Start()
-	if !isAddrInUse(err) {
-		t.Errorf("Expected an address in use, got: %v", err)
+	node := NewNode(2, taken.Addr(), c.suite, taken.keyPackage)
+	if err := bounded("Start", node.Start); !isAddrInUse(err) {
+		t.Fatalf("Expected an address in use, got: %v", err)
+	}
+
+	// Another address, because the test cannot rely on a port that it has released.
+	node.server.Addr = ownLoopback(t)
+	startNode(t, node)
+	requireAnswers(t, node)
+}
+
+// TestNodeStartTwice tests that a second Start is rejected and leaves the running node as it is, so that Stop still
+// ends it, and that a stopped node does not start again.
+func TestNodeStartTwice(t *testing.T) {
+	c := startCluster(t, 2, 3, 1)
+	node := c.nodes[0]
+	addr := node.Addr()
+	requireRejected := func() {
+		t.Helper()
+		if err := bounded("Start", node.Start); err == nil || err.Error() != "node 1: already started" {
+			t.Errorf("Expected a rejected Start, got: %v", err)
+		}
+		if got := node.Addr(); got != addr {
+			t.Errorf("Expected the address to stay %s, got: %s", addr, got)
+		}
+	}
+
+	requireRejected()
+	requireAnswers(t, node)
+	if err := bounded("Stop", node.Stop); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	requireStopped(t, node)
+	requireRejected()
+}
+
+// TestNodeStartConcurrently tests that exactly one of several concurrent calls of Start succeeds, and that Stop then
+// ends the node.
+func TestNodeStartConcurrently(t *testing.T) {
+	c := startCluster(t, 2, 3, 1)
+	addr := ownLoopback(t)
+	for range 50 {
+		node := NewNode(2, addr, c.suite, c.nodes[0].keyPackage)
+		errs := make([]error, 8)
+		begin := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Go(func() {
+				<-begin
+				errs[i] = bounded("Start", node.Start)
+			})
+		}
+		close(begin)
+		wg.Wait()
+
+		succeeded := 0
+		for _, err := range errs {
+			if err == nil {
+				succeeded++
+			} else if err.Error() != "node 2: already started" {
+				t.Errorf("Expected a rejected Start, got: %v", err)
+			}
+		}
+		if succeeded != 1 {
+			t.Errorf("Expected one successful Start, got: %d", succeeded)
+		}
+		requireAnswers(t, node)
+		if err := bounded("Stop", node.Stop); err != nil {
+			t.Errorf("Stop failed: %v", err)
+		}
+		requireStopped(t, node)
 	}
 }
 
@@ -543,6 +648,8 @@ func TestNodeStopDuringHealthCheck(t *testing.T) {
 func TestNodeStartHealthCheckFails(t *testing.T) {
 	c := startCluster(t, 2, 3, 1)
 	addr := ownLoopback(t)
+	ready := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})) // answers 200
+	t.Cleanup(ready.Close)
 	for _, tc := range []struct {
 		name           string
 		startupTimeout time.Duration
@@ -553,6 +660,11 @@ func TestNodeStartHealthCheckFails(t *testing.T) {
 			"status 503", lifecycleTimeout,
 			func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) },
 			func(err error) bool { return strings.HasSuffix(err.Error(), ": status 503") },
+		},
+		{
+			"redirect to an endpoint that answers 200", lifecycleTimeout,
+			func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, ready.URL, http.StatusFound) },
+			func(err error) bool { return strings.HasSuffix(err.Error(), ": status 302") },
 		},
 		{
 			"stalled", 100 * time.Millisecond,
@@ -656,19 +768,64 @@ func TestNodeStopClosesOpenConnections(t *testing.T) {
 	}
 }
 
-// TestCoordinatorTransport tests that a coordinator closes idle connections after a time and does not share the
-// default transport.
+// wrappedTransport is a default transport of another type than *http.Transport.
+type wrappedTransport struct{ http.RoundTripper }
+
+// TestCoordinatorTransport tests that a coordinator closes idle connections after a time, limits its requests and does
+// not share the default transport, also if the process has replaced that one by another type.
+// It changes http.DefaultTransport, so no test of this package may run in parallel with it.
 func TestCoordinatorTransport(t *testing.T) {
-	c := &cluster{suite: ristretto255_sha512.New(), minSigners: 2}
-	transport, ok := c.coordinator(t, nil).client.Transport.(*http.Transport)
-	if !ok {
-		t.Fatal("The coordinator has no HTTP transport of its own")
+	original := http.DefaultTransport
+	for _, tc := range []struct {
+		name             string
+		defaultTransport http.RoundTripper
+	}{
+		{"original default transport", original},
+		{"wrapped default transport", wrappedTransport{original}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() { http.DefaultTransport = original })
+			http.DefaultTransport = tc.defaultTransport
+
+			c := &cluster{suite: ristretto255_sha512.New(), minSigners: 2}
+			coordinator := c.coordinator(t, nil)
+			transport := transportOf(t, coordinator)
+			if transport == original {
+				t.Error("The coordinator uses the shared default transport")
+			}
+			if transport.IdleConnTimeout <= 0 {
+				t.Errorf("Expected a finite idle timeout, got: %v", transport.IdleConnTimeout)
+			}
+			if timeout := coordinator.client.Timeout; timeout <= callTimeout {
+				t.Errorf("Expected a finite request timeout above %v, got: %v", callTimeout, timeout)
+			}
+		})
 	}
-	if transport == http.DefaultTransport {
-		t.Error("The coordinator uses the shared default transport")
-	}
-	if transport.IdleConnTimeout <= 0 {
-		t.Errorf("Expected a finite idle timeout, got: %v", transport.IdleConnTimeout)
+}
+
+// TestPostRedirect tests that a redirect is an error, and that no request is sent to its target.
+func TestPostRedirect(t *testing.T) {
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.Handle("/verify", http.RedirectHandler("/target", status))
+			mux.HandleFunc("/target", func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("The redirect was followed with %s", r.Method)
+				if _, err := io.WriteString(w, `{"valid":true}`); err != nil {
+					t.Errorf("write answer: %v", err)
+				}
+			})
+			server := httptest.NewServer(mux)
+			t.Cleanup(server.Close)
+
+			c := &cluster{suite: ristretto255_sha512.New(), minSigners: 2}
+			coordinator := c.coordinator(t, map[frost.Identifier]string{1: server.Listener.Addr().String()})
+			resp, err := post[VerifyResponse](t.Context(), coordinator, 1, "verify", VerifyRequest{})
+			want := fmt.Sprintf("participant 1 /verify: status %d", status)
+			if resp.Valid || err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("Expected %q, got: %+v, error %v", want, resp, err)
+			}
+		})
 	}
 }
 
