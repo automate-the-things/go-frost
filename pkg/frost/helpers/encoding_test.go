@@ -353,6 +353,17 @@ func BenchmarkEncode(b *testing.B) {
 	}
 }
 
+func TestEncodeIdentifier(t *testing.T) {
+	for _, tc := range identifierByteCases {
+		t.Run(tc.groupName, func(t *testing.T) {
+			got := EncodeIdentifier(testutil.NewMockGroupWithName(tc.groupName), 0x01020304)
+			if !bytes.Equal(got, tc.want) {
+				t.Errorf("EncodeIdentifier() = %x, want %x", got, tc.want)
+			}
+		})
+	}
+}
+
 // Tests for IdentifierToScalar function
 
 func TestIdentifierToScalar_LittleEndianGroups(t *testing.T) {
