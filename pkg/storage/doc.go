@@ -31,9 +31,9 @@
 //
 // # Usage Examples
 //
-// Each example is a complete file without its package clause.
-//
 // Using Memory Backend:
+//
+//	package example
 //
 //	import "github.com/jeremyhahn/go-frost/pkg/storage"
 //
@@ -49,6 +49,8 @@
 //	}
 //
 // Using File Backend:
+//
+//	package example
 //
 //	import "github.com/jeremyhahn/go-frost/pkg/storage"
 //
@@ -72,6 +74,8 @@
 // A Backend is not a keystore.StorageBackend, which takes *keystore.PutOptions and
 // also needs PutSecret and GetSecret. Use the keystore's own file storage, which is
 // built on NewFileBackend:
+//
+//	package example
 //
 //	import (
 //	    "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
@@ -116,6 +120,8 @@
 // # Implementing Custom Backends
 //
 // To implement a custom backend, implement the Backend interface:
+//
+//	package example
 //
 //	import (
 //	    "errors"

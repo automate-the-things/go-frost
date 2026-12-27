@@ -52,9 +52,9 @@
 //
 // # Usage Examples
 //
-// Each example is a complete file without its package clause.
-//
 // Using software Ed25519 keys:
+//
+//	package example
 //
 //	import (
 //	    "crypto/ed25519"
@@ -86,6 +86,8 @@
 //
 // Using existing Ed25519 private key:
 //
+//	package example
+//
 //	import (
 //	    "crypto/ed25519"
 //	    "crypto/rand"
@@ -105,7 +107,10 @@
 //	}
 //
 // Using HSM-backed keys. The crypto.Signer can come from PKCS#11, AWS CloudHSM,
-// or any other provider:
+// or any other provider. FROST participant authentication uses Ed25519, so the
+// wrapped signer must hold an Ed25519 key and support plain Ed25519 signing:
+//
+//	package example
 //
 //	import (
 //	    "crypto"
@@ -123,7 +128,10 @@
 //	    return s.SignBytes(message)
 //	}
 //
-// Using with FROST authentication:
+// Using with FROST authentication. The receiver gets the participants' public keys
+// beforehand over a trusted channel, not together with the commitment:
+//
+//	package example
 //
 //	import (
 //	    "crypto/ed25519"
@@ -133,28 +141,25 @@
 //	    "github.com/jeremyhahn/go-frost/pkg/signer"
 //	)
 //
-//	func authenticate(commitment frost.SigningCommitments) error {
-//	    // Create a signer for the participant
-//	    s, err := signer.GenerateEd25519Signer()
-//	    if err != nil {
-//	        return err
-//	    }
+//	// signCommitment runs on the participant, which already has its signer.
+//	func signCommitment(s signer.Signer, commitment frost.SigningCommitments) ([]byte, error) {
+//	    return security.SignCommitmentWithSigner(commitment.Identifier, commitment, s)
+//	}
 //
-//	    // Create authenticator with the participant's public key
-//	    participantID := commitment.Identifier
-//	    authenticator := security.NewEd25519Authenticator(map[frost.Identifier]ed25519.PublicKey{
-//	        participantID: s.Public().(ed25519.PublicKey),
-//	    })
-//
-//	    // Sign the commitment, then check the proof
-//	    proof, err := security.SignCommitmentWithSigner(participantID, commitment, s)
-//	    if err != nil {
-//	        return err
-//	    }
-//	    return authenticator.AuthenticateCommitment(participantID, commitment, proof)
+//	// checkCommitment runs on the receiver. publicKeys holds the participants'
+//	// public keys that the receiver already trusts.
+//	func checkCommitment(
+//	    publicKeys map[frost.Identifier]ed25519.PublicKey,
+//	    commitment frost.SigningCommitments,
+//	    proof []byte,
+//	) error {
+//	    authenticator := security.NewEd25519Authenticator(publicKeys)
+//	    return authenticator.AuthenticateCommitment(commitment.Identifier, commitment, proof)
 //	}
 //
 // Using MultiSigner for coordinator:
+//
+//	package example
 //
 //	import (
 //	    "crypto/ed25519"
