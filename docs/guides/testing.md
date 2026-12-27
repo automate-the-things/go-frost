@@ -60,7 +60,7 @@ Fast tests for individual functions and components.
 - No network I/O
 - Tests that need files (`pkg/storage`, `pkg/frost/keystore`) write under the system temporary directory
 - No Docker required
-- `make test` gives each package a 60 second timeout
+- `make test` gives each package a five-minute timeout
 
 **Location**: Alongside source files (`*_test.go`)
 
@@ -189,14 +189,11 @@ func BenchmarkSign_2of3(b *testing.B) {
 ### All Tests
 
 ```bash
-# Run the unit tests under ./pkg/... (verbose, with the race detector)
+# Run every unit test under ./pkg/... and ./cmd/... (verbose, with the race detector)
 make test
-
-# Run every unit test, including cmd/, as CI does
-go test -v -race -timeout 5m ./pkg/... ./cmd/...
 ```
 
-`make test` does not cover `cmd/`. It also leaves out packages whose tests are all in an external `_test` package: `pkg/frost/ciphersuite` and `pkg/frost/ciphersuite/suites`. The second command runs those too.
+`make test` runs the same packages as the CI Unit Tests job, with the same five-minute timeout per package. It includes packages whose tests are all in an external `_test` package.
 
 ### Package-Specific Tests
 
@@ -569,7 +566,7 @@ go test -count=1 -v ./pkg/frost/signing/ -run TestParticipant_RoundOne
 # Increase timeout for slow tests
 go test -timeout 5m ./...
 
-# make test uses -timeout 60s per package; plain go test defaults to 10m
+# make test uses -timeout 5m per package; plain go test defaults to 10m
 ```
 
 ### Failed Test Analysis

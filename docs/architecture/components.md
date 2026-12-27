@@ -147,7 +147,7 @@ All wrappers support `errors.Is` and `errors.As`. `GetCulprits` returns the part
 ## Build System (Makefile)
 
 **Targets**:
-- `make test`: Run unit tests on the host, for the `pkg/` packages that have in-package tests. `go test ./pkg/...` runs every package
+- `make test`: Run the unit tests of every package under `pkg/` and `cmd/` on the host, with a five-minute timeout per package
 - `make integration-test`: Run the transport tests in `test/transport/`, on the host
 - `make test-transport`: Build `test/transport/Dockerfile` and run the same tests in a container
 - `make test-rfc`: Run the RFC 9591 tests in `test/rfc/`
