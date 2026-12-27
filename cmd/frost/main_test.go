@@ -7,11 +7,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -584,6 +587,389 @@ func TestCommit_RefusesDanglingNoncesSymlink(t *testing.T) {
 			assertNoFile(t, commitment)
 			if _, err := os.Lstat(nonces); err != nil {
 				t.Errorf("the symlink was changed: %v", err)
+			}
+		})
+	}
+}
+
+// assertDirNames checks that dir holds exactly the named entries, so that a leftover temporary file is noticed.
+func assertDirNames(t *testing.T, dir string, want ...string) {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("listing the directory: %v", err)
+	}
+	got := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		got = append(got, entry.Name())
+	}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("the directory holds %q, want %q", got, want)
+	}
+}
+
+func writeFile(t *testing.T, path, data string, mode fs.FileMode) {
+	t.Helper()
+
+	if err := os.WriteFile(path, []byte(data), mode); err != nil {
+		t.Fatalf("writing %s: %v", filepath.Base(path), err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatalf("changing the mode of %s: %v", filepath.Base(path), err)
+	}
+}
+
+func assertContent(t *testing.T, path, want string) {
+	t.Helper()
+
+	if got := string(readFile(t, path)); got != want {
+		t.Errorf("%s holds %q, want %q", filepath.Base(path), got, want)
+	}
+}
+
+// TestCommit_ReplacesCommitmentWithoutTruncating keeps a hard link to the old
+// commitment, which shows any write to the old file.
+func TestCommit_ReplacesCommitmentWithoutTruncating(t *testing.T) {
+	t.Parallel()
+
+	keys := generateKeys(t, t.TempDir(), "2")
+	dir := t.TempDir()
+	commitment := filepath.Join(dir, "commitment-1.json")
+	link := filepath.Join(dir, "old.json")
+	writeFile(t, commitment, "old", 0640)
+	if err := os.Link(commitment, link); err != nil {
+		t.Skipf("creating a hard link: %v", err)
+	}
+
+	mustRunFrost(t, "commit", "--keys", keys, "--id", "1",
+		"--output", commitment, "--nonces", filepath.Join(dir, "nonces-1.json"))
+	assertContent(t, link, "old")
+	if !json.Valid(readFile(t, commitment)) {
+		t.Error("the new commitment is not valid JSON")
+	}
+	info, err := os.Stat(commitment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0640 {
+		t.Errorf("the new commitment has mode %o, want 640", info.Mode().Perm())
+	}
+	assertDirNames(t, dir, "commitment-1.json", "nonces-1.json", "old.json")
+}
+
+func TestCommit_FailedCommitmentWriteKeepsEarlierCommitment(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs permissions that bind the current user")
+	}
+	keys := generateKeys(t, t.TempDir(), "2")
+
+	for name, modes := range map[string]struct{ dir, file fs.FileMode }{
+		"read-only directory": {0500, 0600},
+		"read-only file":      {0700, 0400},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir, noncesDir := t.TempDir(), t.TempDir()
+			commitment := filepath.Join(dir, "commitment-1.json")
+			writeFile(t, commitment, "old", modes.file)
+			if err := os.Chmod(dir, modes.dir); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+
+			out, code := runFrost(t, "commit", "--keys", keys, "--id", "1",
+				"--output", commitment, "--nonces", filepath.Join(noncesDir, "nonces-1.json"))
+			assertRefused(t, out, code)
+			assertContent(t, commitment, "old")
+			assertDirNames(t, dir, "commitment-1.json")
+			assertDirNames(t, noncesDir)
+		})
+	}
+}
+
+func TestWriteCommitFiles_OutputThatIsNotARegularFile(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pipe", func(t *testing.T) {
+		t.Parallel()
+
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = r.Close() }()
+		output := fmt.Sprintf("/dev/fd/%d", w.Fd())
+		if _, err := os.Stat(output); err != nil {
+			t.Skip("no /dev/fd")
+		}
+		dir := t.TempDir()
+		nonces := filepath.Join(dir, "nonces-1.json")
+		err = writeCommitFiles(nonces, output, []byte("nonces"), []byte("commitment"))
+		if err = errors.Join(err, w.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := io.ReadAll(r); err != nil || string(got) != "commitment" {
+			t.Errorf("the pipe carried %q (error: %v)", got, err)
+		}
+		assertContent(t, nonces, "nonces")
+		assertDirNames(t, dir, "nonces-1.json")
+	})
+	t.Run("write error", func(t *testing.T) {
+		t.Parallel()
+
+		if _, err := os.Stat("/dev/full"); err != nil {
+			t.Skip("no /dev/full")
+		}
+		dir := t.TempDir()
+		if err := writeCommitFiles(filepath.Join(dir, "nonces-1.json"), "/dev/full", []byte("nonces"), []byte("commitment")); err == nil {
+			t.Error("a failed commitment write was not reported")
+		}
+		assertDirNames(t, dir)
+	})
+}
+
+func TestWriteCommitFiles_OutputSymlink(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"existing target", "dangling"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			sub := filepath.Join(dir, "sub")
+			if err := os.Mkdir(sub, 0700); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(sub, "target.json")
+			if name == "existing target" {
+				writeFile(t, target, "old", 0600)
+			}
+			link := filepath.Join(dir, "commitment-1.json")
+			if err := os.Symlink(filepath.Join("sub", "target.json"), link); err != nil {
+				t.Skipf("creating a symlink: %v", err)
+			}
+
+			if err := writeCommitFiles(filepath.Join(dir, "nonces-1.json"), link, []byte("nonces"), []byte("commitment")); err != nil {
+				t.Fatal(err)
+			}
+			if info, err := os.Lstat(link); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+				t.Errorf("the symlink was replaced (stat error: %v)", err)
+			}
+			assertContent(t, target, "commitment")
+			assertDirNames(t, sub, "target.json")
+			assertDirNames(t, dir, "commitment-1.json", "nonces-1.json", "sub")
+		})
+	}
+}
+
+// reserve starts a commit in dir and closes its descriptors when the test ends.
+func reserve(t *testing.T, dir string) *commitFiles {
+	t.Helper()
+
+	c, err := reserveNonces(filepath.Join(dir, "nonces-1.json"))
+	if err != nil {
+		t.Fatalf("reserving the nonces file: %v", err)
+	}
+	t.Cleanup(func() { _ = c.nonces.Close() })
+	return c
+}
+
+func TestPrepareCommitment_RefusesNoncesFileWhileEmpty(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"same path", "symlink", "hard link"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			nonces := filepath.Join(dir, "nonces-1.json")
+			output := filepath.Join(dir, "commitment-1.json")
+			// The symlink dangles until the nonces file is reserved.
+			if name == "symlink" {
+				if err := os.Symlink("nonces-1.json", output); err != nil {
+					t.Skipf("creating a symlink: %v", err)
+				}
+			}
+			c := reserve(t, dir)
+			switch name {
+			case "same path":
+				output = nonces
+			case "hard link":
+				if err := os.Link(nonces, output); err != nil {
+					t.Skipf("creating a hard link: %v", err)
+				}
+			}
+
+			if err := c.prepareCommitment(output, []byte("commitment")); err == nil || !strings.Contains(err.Error(), "same file") {
+				t.Errorf("error = %v, want one that names the shared file", err)
+			}
+			assertContent(t, nonces, "")
+			if err := c.rollback(); err != nil {
+				t.Errorf("rolling back: %v", err)
+			}
+			assertNoFile(t, nonces)
+		})
+	}
+}
+
+func TestPrepareCommitment_TemporaryFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	commitment := filepath.Join(dir, "commitment-1.json")
+	writeFile(t, commitment, "old", 0600)
+	c := reserve(t, dir)
+	if err := c.prepareCommitment(commitment, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+
+	assertContent(t, c.temp, "new")
+	assertContent(t, commitment, "old")
+	assertContent(t, c.noncesPath, "")
+	if filepath.Dir(c.temp) != filepath.Dir(c.dest) {
+		t.Errorf("the temporary file %s is not next to %s", c.temp, c.dest)
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, "commitment-*.json")); err != nil || len(matches) != 1 {
+		t.Errorf("collect-commitments would read %q (error: %v)", matches, err)
+	}
+	if err := c.rollback(); err != nil {
+		t.Errorf("rolling back: %v", err)
+	}
+	assertContent(t, commitment, "old")
+	assertDirNames(t, dir, "commitment-1.json")
+}
+
+func TestCommitFiles_NoncesWriteFailureKeepsEarlierCommitment(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	commitment := filepath.Join(dir, "commitment-1.json")
+	writeFile(t, commitment, "old", 0600)
+	c := reserve(t, dir)
+	if err := c.prepareCommitment(commitment, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.nonces.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.writeNonces([]byte("nonces")); err == nil {
+		t.Error("a failed nonces write was not reported")
+	}
+	if err := c.rollback(); err == nil {
+		t.Error("a failed truncation was not reported")
+	}
+	assertContent(t, commitment, "old")
+	assertDirNames(t, dir, "commitment-1.json")
+}
+
+// TestPublishCommitment_KeepsReplacedDestination changes the destination
+// between the step that checks it and the step that writes it.
+func TestPublishCommitment_KeepsReplacedDestination(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"replaced", "created"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			commitment := filepath.Join(dir, "commitment-1.json")
+			want := []string{"commitment-1.json"}
+			if name == "replaced" {
+				writeFile(t, commitment, "old", 0600)
+			}
+			c := reserve(t, dir)
+			if err := c.prepareCommitment(commitment, []byte("new")); err != nil {
+				t.Fatal(err)
+			}
+			if name == "replaced" {
+				if err := os.Rename(commitment, filepath.Join(dir, "moved.json")); err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, "moved.json")
+			}
+			writeFile(t, commitment, "other", 0600)
+
+			if err := c.writeNonces([]byte("nonces")); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.publishCommitment(); err == nil {
+				t.Error("a changed destination was not reported")
+			}
+			if err := c.rollback(); err != nil {
+				t.Errorf("rolling back: %v", err)
+			}
+			assertContent(t, commitment, "other")
+			if name == "replaced" {
+				assertContent(t, filepath.Join(dir, "moved.json"), "old")
+			}
+			assertDirNames(t, dir, want...)
+		})
+	}
+}
+
+// replaceNonces moves the nonces file of c aside and puts another file at its path.
+func replaceNonces(t *testing.T, c *commitFiles) string {
+	t.Helper()
+
+	moved := c.noncesPath + ".moved"
+	if err := os.Rename(c.noncesPath, moved); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, c.noncesPath, "other", 0600)
+	return moved
+}
+
+func TestRollback_KeepsReplacedNoncesPath(t *testing.T) {
+	t.Parallel()
+
+	c := reserve(t, t.TempDir())
+	if err := c.writeNonces([]byte("nonces")); err != nil {
+		t.Fatal(err)
+	}
+	moved := replaceNonces(t, c)
+
+	if err := c.rollback(); err == nil {
+		t.Error("the replaced nonces path was not reported")
+	}
+	assertContent(t, c.noncesPath, "other")
+	assertContent(t, moved, "")
+}
+
+func TestCommitFiles_ReplacedNoncesPathIsAnError(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"before publishing", "after publishing"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			commitment := filepath.Join(dir, "commitment-1.json")
+			writeFile(t, commitment, "old", 0600)
+			c := reserve(t, dir)
+			err := c.prepareCommitment(commitment, []byte("new"))
+			if err = errors.Join(err, c.writeNonces([]byte("nonces"))); err != nil {
+				t.Fatal(err)
+			}
+
+			if name == "before publishing" {
+				replaceNonces(t, c)
+				err = c.publishCommitment()
+				assertContent(t, commitment, "old")
+			} else {
+				if err := c.publishCommitment(); err != nil {
+					t.Fatal(err)
+				}
+				replaceNonces(t, c)
+				err = c.finish()
+			}
+			if err == nil || !strings.Contains(err.Error(), "nonces") {
+				t.Errorf("error = %v, want one that names the nonces file", err)
 			}
 		})
 	}
