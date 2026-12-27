@@ -214,11 +214,14 @@ func TestSection5_2_RoundTwoSignatureShareGeneration(t *testing.T) {
 			shares := g.roundTwo(t, nonces, msg, commitments)
 			values := g.deriveSignValues(t, msg, commitments)
 
-			keyPart := values.lambdas[1].Mul(g.keyPackages[1].SecretShare).Mul(values.challenge)
-			factor := shares[0].SignatureShare.Sub(nonces[1].HidingNonce).Sub(keyPart).
-				Mul(invert(t, nonces[1].BindingNonce))
-			if !factor.Equal(values.bindingFactors[1]) {
-				t.Errorf("Share for %q does not use the binding factor of Section 4.4", msg)
+			for _, share := range shares {
+				id := share.Identifier
+				keyPart := values.lambdas[id].Mul(g.keyPackages[id].SecretShare).Mul(values.challenge)
+				factor := share.SignatureShare.Sub(nonces[id].HidingNonce).Sub(keyPart).
+					Mul(invert(t, nonces[id].BindingNonce))
+				if !factor.Equal(values.bindingFactors[id]) {
+					t.Errorf("Share of participant %d for %q does not use the binding factor of Section 4.4", id, msg)
+				}
 			}
 		}
 	})
@@ -245,11 +248,14 @@ func TestSection5_2_RoundTwoSignatureShareGeneration(t *testing.T) {
 			shares := g.roundTwo(t, nonces, msg, commitments)
 			values := g.deriveSignValues(t, msg, commitments)
 
-			noncePart := nonces[1].HidingNonce.Add(nonces[1].BindingNonce.Mul(values.bindingFactors[1]))
-			challenge := shares[0].SignatureShare.Sub(noncePart).
-				Mul(invert(t, values.lambdas[1].Mul(g.keyPackages[1].SecretShare)))
-			if !challenge.Equal(values.challenge) {
-				t.Errorf("Share for %q does not use the challenge of Section 4.6", msg)
+			for _, share := range shares {
+				id := share.Identifier
+				noncePart := nonces[id].HidingNonce.Add(nonces[id].BindingNonce.Mul(values.bindingFactors[id]))
+				challenge := share.SignatureShare.Sub(noncePart).
+					Mul(invert(t, values.lambdas[id].Mul(g.keyPackages[id].SecretShare)))
+				if !challenge.Equal(values.challenge) {
+					t.Errorf("Share of participant %d for %q does not use the challenge of Section 4.6", id, msg)
+				}
 			}
 		}
 	})
@@ -544,9 +550,14 @@ func TestSection5_1_NoncesAreUsedOnce(t *testing.T) {
 		if _, err := coordinator.RequestSignatureShares(commitments, message); err != nil {
 			t.Fatalf("RequestSignatureShares failed: %v", err)
 		}
-		_, err = coordinator.RequestSignatureShares(commitments, []byte("Second message"))
-		if !errors.Is(err, frost.ErrInvalidNonce) {
-			t.Errorf("Second use of the commitments returned %v, want ErrInvalidNonce", err)
+		// A request stops at the first participant without nonces, so each
+		// participant gets a request of its own. With nonces it would return
+		// ErrInsufficientParticipants.
+		for i, c := range commitments {
+			_, err := coordinator.RequestSignatureShares(commitments[i:i+1], []byte("Second message"))
+			if !errors.Is(err, frost.ErrInvalidNonce) {
+				t.Errorf("Second use of the nonces of participant %d returned %v, want ErrInvalidNonce", c.Identifier, err)
+			}
 		}
 	})
 }
