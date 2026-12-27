@@ -33,6 +33,7 @@ type Node struct {
 	keyPackage  frost.KeyPackage
 	participant signing.Participant
 	server      *http.Server
+	listener    net.Listener // set by Start
 
 	// served is closed when the serving goroutine ends; serveErr is set before that.
 	served   chan struct{}
@@ -104,6 +105,7 @@ func (n *Node) Start() error {
 	// Record the bound address: with port 0 the kernel picks the port, and
 	// that resolved value is what peers must be told to dial.
 	n.addr = ln.Addr().String()
+	n.listener = ln
 
 	n.served = make(chan struct{})
 	go func() {
