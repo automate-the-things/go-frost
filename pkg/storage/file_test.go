@@ -297,6 +297,48 @@ func TestFileBackend_Exists_PathTraversal(t *testing.T) {
 	}
 }
 
+// TestFileBackend_InvalidKey verifies every method that takes a key returns
+// ErrInvalidKey, unwrapped, for each kind of key the backend rejects.
+func TestFileBackend_InvalidKey(t *testing.T) {
+	backend, err := NewFileBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileBackend failed: %v", err)
+	}
+	defer backend.Close()
+
+	callers := []struct {
+		name string
+		call func(key string) error
+	}{
+		{"Put", func(key string) error { return backend.Put(key, []byte("data"), nil) }},
+		{"Get", func(key string) error {
+			data, err := backend.Get(key)
+			if data != nil {
+				t.Errorf("Get(%q) returned data %q, want nil", key, data)
+			}
+			return err
+		}},
+		{"Delete", func(key string) error { return backend.Delete(key) }},
+		{"Exists", func(key string) error {
+			exists, err := backend.Exists(key)
+			if exists {
+				t.Errorf("Exists(%q) returned true, want false", key)
+			}
+			return err
+		}},
+	}
+
+	for _, caller := range callers {
+		for _, key := range []string{"", "..", "../outside", "dir/../key", "dir/..", "a..b"} {
+			t.Run(caller.name+"/"+key, func(t *testing.T) {
+				if err := caller.call(key); err != ErrInvalidKey {
+					t.Errorf("%s(%q) returned %v, want ErrInvalidKey", caller.name, key, err)
+				}
+			})
+		}
+	}
+}
+
 func TestFileBackend_List(t *testing.T) {
 	tmpDir := t.TempDir()
 	backend, _ := NewFileBackend(tmpDir)
