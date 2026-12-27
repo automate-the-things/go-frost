@@ -9,7 +9,8 @@ import "errors"
 
 // ErrNotFound is returned when a storage key is not found.
 //
-// Compatible with go-xkms's storage.ErrNotFound.
+// An adapter for another storage provider must return this error, not the
+// provider's own.
 var ErrNotFound = errors.New("storage: key not found")
 
 // ErrAlreadyExists is returned when attempting to create a key that already exists.
