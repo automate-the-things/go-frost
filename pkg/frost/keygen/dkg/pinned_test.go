@@ -190,6 +190,9 @@ func TestDKG_PinnedOutputs(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Part2(%d) error = %v", id, err)
 				}
+				if len(shares) != len(pinnedIDs)-1 {
+					t.Errorf("Part2(%d) returned %d shares, want %d", id, len(shares), len(pinnedIDs)-1)
+				}
 				addScalar(round2, "own share", id, secret.SecretShare)
 				for _, peer := range pinnedIDs {
 					if peer == id {
@@ -207,6 +210,9 @@ func TestDKG_PinnedOutputs(t *testing.T) {
 				key, public, err := Part3(round2Secrets[id], othersRound1(packages, id), received[id], tc.suite)
 				if err != nil {
 					t.Fatalf("Part3(%d) error = %v", id, err)
+				}
+				if len(public.VerifyingShares) != len(pinnedIDs) {
+					t.Errorf("Part3(%d) returned %d verifying shares, want %d", id, len(public.VerifyingShares), len(pinnedIDs))
 				}
 				checkKeyPackage(t, id, key, public)
 				addScalar(round3, "signing share", id, key.SecretShare)
