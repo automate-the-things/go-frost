@@ -1,6 +1,6 @@
 # Testing Guide
 
-> **Status: REFERENCE** · Last verified: 2026-12-23
+> **Status: REFERENCE** · Last verified: 2026-12-27
 > How go-frost is tested.
 
 Testing guide for go-frost. The `make` targets named here are the ones in the repository `Makefile` (`make help` lists them). Go snippets are illustrative fragments: they leave out the package clause and imports, and the names in them are not tests in the repository unless the text says so.
@@ -14,11 +14,21 @@ Testing guide for go-frost. The `make` targets named here are the ones in the re
 - [Code Coverage](#code-coverage)
 - [Benchmarks](#benchmarks)
 - [Writing Tests](#writing-tests)
+- [Test Organization](#test-organization)
 - [Continuous Integration](#continuous-integration)
+- [Debugging Tests](#debugging-tests)
+- [Best Practices](#best-practices)
+- [Troubleshooting](#troubleshooting)
 
 ## Overview
 
 go-frost follows Test-Driven Development (TDD) principles with a goal of 90%+ code coverage. All tests are meant to be meaningful and to give real protection against regressions and bugs. The 90% figure is a project goal: CI collects coverage and uploads it to Codecov, but it does not fail the build on a threshold, and this guide does not claim a measured number. Run `make coverage` for the current figures.
+
+### Requirements
+
+- Go 1.27.2 or later (see `go.mod`)
+- A C compiler. The race detector needs cgo, and most test targets use `-race`
+- Docker, only for `make test-transport` and the image scan in `make security`
 
 ### Testing Principles
 
@@ -42,9 +52,10 @@ All features follow TDD workflow:
 
 ### Coverage Goals
 
-- **Goal**: 90% code coverage per package (not enforced by CI)
-- **Edge Cases**: All error paths tested
-- **No Skip Guards**: unit tests should not hide behind `-short`. The exceptions are timing measurements: five side-channel tests in `test/rfc` (see [RFC Compliance Tests](#rfc-compliance-tests)) and `TestTimingConstancy` in `pkg/frost/group/p256`. `make test` does not pass `-short`, so it runs the second one.
+- **Goal**: 90% statement coverage per package (not enforced by CI)
+- **Functions**: All public functions tested
+- **Edge Cases**: All error paths and boundary conditions tested
+- **No Skip Guards**: unit tests should not hide behind `-short`. The exceptions are timing measurements: five side-channel tests in `test/rfc` (see [RFC Compliance Tests](#rfc-compliance-tests)) and `TestTimingConstancy` in `pkg/frost/group/p256`. `make test` does not pass `-short`, so it runs `TestTimingConstancy`. That test only logs its timing results and does not fail on them.
 
 ### Test Pyramid
 
@@ -132,23 +143,16 @@ Validates implementation against RFC 9591 test vectors.
 
 **Purpose**: Check the implementation against the vectors of RFC 9591 Appendix E
 
-**Example** (an outline of the test of this name in `test/testvectors/rfc9591_test.go`; it does not compile until the steps use `tv` and `suite`):
-```go
-func TestRFC9591_Ristretto255SHA512_FullProtocol(t *testing.T) {
-    // Validates all components against RFC test vectors
-    tv := Ristretto255SHA512Vector()
-    suite := ristretto255_sha512.New()
+`test/testvectors/rfc9591_test.go` has one `FullProtocol` test per ciphersuite, for example `TestRFC9591_Ristretto255SHA512_FullProtocol`. Each one checks, in order:
 
-    // Validate group keys
-    // Validate participant shares
-    // Validate round 1 commitments
-    // Validate binding factors
-    // Validate signature shares
-    // Validate final signature
-}
-```
+1. The group keys
+2. The participant shares
+3. The round one nonces and commitments
+4. The binding factors
+5. The signature shares
+6. The final signature
 
-`test/testvectors/rfc9591_test.go` also has `TestRFC9591_AllCiphersuites_*` tests and a `FullProtocol` test per ciphersuite (Ed25519, Ed448, P-256, secp256k1).
+The `TestRFC9591_AllCiphersuites_*` tests run on all five ciphersuites. Each checks one step, except `TestRFC9591_AllCiphersuites_FullProtocol`, which checks them all. `vectors.go` holds the vectors.
 
 ### RFC Compliance Tests
 
@@ -156,9 +160,11 @@ func TestRFC9591_Ristretto255SHA512_FullProtocol(t *testing.T) {
 
 - `make test-rfc` runs them with `-short`, which skips the five intensive timing tests in `section7_1_sidechannel_test.go`. Two shorter timing tests in that file still run
 - `make test-rfc-full` runs everything, including those timing tests
-- `make coverage-rfc` also runs everything. Its figure covers the `test/rfc` package itself, not the library code under `pkg/`
+- `make coverage-rfc` also runs everything. Its figure covers the `test/rfc` package itself, not the library code under `pkg/`. If a test fails, it stops before it prints the figure
 
-The timing tests measure nanosecond timing differences and can flake on a CPU-capped shared runner, so no CI workflow runs `test/rfc` or `test/testvectors`; run them locally.
+The timing tests measure nanosecond differences. They can fail on a busy machine. They can also fail because of the race detector, which all three targets use. [Timing tests](../secure-memory/testing.md) says how to run them without it and how to read the result.
+
+No CI workflow runs `test/rfc` or `test/testvectors`; run them locally.
 
 ### Benchmark Tests
 
@@ -268,7 +274,7 @@ go test -race ./...
 ### Generate Coverage Report
 
 ```bash
-# Generate coverage for all packages
+# Generate coverage for the packages under ./pkg/...
 make coverage
 
 # HTML report is written to coverage/coverage.html (it is not opened for you)
@@ -304,14 +310,6 @@ make coverage-rfc
 ```
 
 Each prints `go tool cover -func` output: one line per function with its coverage, then a `total:` line. Profiles are written under `coverage/`.
-
-### Coverage Goals
-
-Each package should aim for:
-- **Statement coverage**: 90% (the project goal; not enforced by CI)
-- **Functions**: All public functions tested
-- **Error Paths**: All error conditions tested
-- **Edge Cases**: Boundary conditions tested
 
 ## Benchmarks
 
@@ -396,6 +394,8 @@ Use table-driven tests for multiple scenarios (illustrative):
 
 ```go
 func TestLagrangeCoefficient(t *testing.T) {
+    grp := ristretto255_sha512.New().Group()
+
     tests := []struct {
         name         string
         identifier   frost.Identifier
@@ -418,7 +418,18 @@ func TestLagrangeCoefficient(t *testing.T) {
 
     for _, tt := range tests {
         t.Run(tt.name, func(t *testing.T) {
-            // Test implementation
+            xi, err := helpers.IdentifierToScalar(grp, tt.identifier)
+            require.NoError(t, err)
+
+            var coords []group.Scalar
+            for _, id := range tt.participants {
+                x, err := helpers.IdentifierToScalar(grp, id)
+                require.NoError(t, err)
+                coords = append(coords, x)
+            }
+
+            _, err = helpers.NewPolynomialHelper(grp).DeriveInterpolatingValue(coords, xi)
+            assert.Equal(t, tt.wantErr, err != nil)
         })
     }
 }
@@ -426,20 +437,21 @@ func TestLagrangeCoefficient(t *testing.T) {
 
 ### Mock Objects
 
-Use mocks for testing interfaces. The repository ships `MockGroup`, `MockElement` and `MockScalar` (`NewMockGroup`, `NewMockGroupWithName`) and a mock ciphersuite:
+Use mocks for testing interfaces. `pkg/frost/helpers/testutil/` has two:
+
+- `mock_group.go`: `MockGroup`, `MockElement` and `MockScalar`. Create a group with `NewMockGroup` or `NewMockGroupWithName`
+- `mock_ciphersuite.go`: `MockCiphersuite`. Create one with `NewMockCiphersuite`
 
 ```go
-// Illustrative: a hand-rolled mock implements the group.Group interface
-type mockGroup struct {
-    name string
-    // ... other fields
-}
+func TestWithMockGroup(t *testing.T) {
+    grp := testutil.NewMockGroupWithName("mock")
+    assert.Equal(t, "mock", grp.Name())
 
-func (m *mockGroup) Name() string { return m.name }
-// ... implement other interface methods
+    var _ group.Group = grp // the mock satisfies the interface
+}
 ```
 
-**Location**: `pkg/frost/helpers/testutil/` (`mock_group.go`, `mock_ciphersuite.go`)
+The mocks do simple modular arithmetic. They are for tests only.
 
 ### Test Helpers
 
@@ -463,6 +475,8 @@ func createTestKeyPackage(id frost.Identifier, suite ciphersuite.Ciphersuite) fr
 
 ### File Structure
 
+Unit tests sit next to the code they test. The first block shows some of the files in one package:
+
 ```
 pkg/frost/signing/
 ├── participant.go           # Implementation
@@ -474,7 +488,8 @@ pkg/frost/signing/
 
 test/
 ├── rfc/                     # RFC 9591 section-by-section tests
-│   ├── section3_test.go ... appendixe_test.go
+│   ├── section3_test.go ... section7_7_validation_test.go
+│   ├── appendixc_test.go, appendixd_test.go, appendixe_test.go
 │   ├── endianness_consistency_test.go
 │   ├── helper.go
 │   └── README.md
@@ -493,6 +508,8 @@ test/
 
 `github.com/stretchr/testify` is a dependency (see `go.mod`) and is used by the tests in `pkg/secmem` and `pkg/frost/keygen`; the other packages, including `pkg/frost/signing` and `test/rfc`, use only the standard `testing` package. Either style is fine; match the package you are editing.
 
+The snippets on this page use these imports. Keep the ones your test needs:
+
 ```go
 import (
     "testing"
@@ -501,7 +518,13 @@ import (
     "github.com/stretchr/testify/require"
 
     "github.com/jeremyhahn/go-frost/pkg/frost"
+    "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
     "github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
+    "github.com/jeremyhahn/go-frost/pkg/frost/group"
+    "github.com/jeremyhahn/go-frost/pkg/frost/helpers"
+    "github.com/jeremyhahn/go-frost/pkg/frost/helpers/testutil"
+    "github.com/jeremyhahn/go-frost/pkg/frost/service"
+    "github.com/jeremyhahn/go-frost/pkg/frost/signing"
 )
 ```
 
@@ -518,7 +541,7 @@ make test
 # Check coverage
 make coverage
 
-# Run linters
+# Run golangci-lint, and actionlint over the workflows
 make lint
 
 # Format code
@@ -527,17 +550,17 @@ make fmt
 
 ### CI Pipeline
 
-The workflow is `.github/workflows/ci.yml`; `make ci` runs part of it locally: `tidy`, `vet`, `lint`, `staticcheck`, `security`, `test`, `build` and `build-lib`. It does not run the integration suite or the FIPS job.
+The workflow is `.github/workflows/ci.yml`; `make ci` runs part of it locally: `tidy`, `vet`, `lint`, `staticcheck`, `security`, `test`, `build` and `build-lib`. It does not run the integration suite, the tests under `cmd/` or the FIPS job. `security` needs `trivy` and Docker, and fails if either is missing. `lint`, `staticcheck` and `security` install their Go tools from the network.
 
 **Checks** (see the workflow for the exact trigger rules):
 1. Unit tests pass (`go test -race ./pkg/... ./cmd/...`)
 2. Integration suite passes (`make integration-test`)
 3. Coverage is generated and uploaded to Codecov (no threshold gate)
-4. Linters and static analysis pass (`go vet`, golangci-lint, staticcheck)
+4. `go.mod` and `go.sum` are tidy, and the linters and static analysis pass (`go vet`, golangci-lint, actionlint, staticcheck)
 5. Security scans pass (gosec, govulncheck, `go mod verify`, trivy on the repository and on the container image)
 6. The CLI and the C libraries build
 7. The build and the unit tests pass in FIPS mode (`GOFIPS140=latest`, `GODEBUG=fips140=only`)
-8. The release recipe's own tests pass (`make test-release-alpha`)
+8. The build tooling's own tests pass (`make test-release-alpha`, `make test-build-tags`, `make test-gates` and `.github/scripts/verify-baked-tool_test.sh`)
 
 Benchmarks are not run or compared in CI, and neither are `test/rfc` or `test/testvectors`.
 
@@ -628,7 +651,7 @@ go test -race -timeout 30s ./pkg/...
 ### Coverage Not Updating
 
 ```bash
-# Clean and regenerate
+# Clean and regenerate. make clean also deletes dist/ and the frost binary
 make clean
 make coverage
 ```
