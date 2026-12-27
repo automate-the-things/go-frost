@@ -26,8 +26,15 @@ import (
 type FrostNonceTracker struct {
 	tracker CommitmentTracker
 
-	// recordMu makes the checks and records of RecordSigningCommitments one step.
+	// recordMu makes the checks and records of RecordSigningCommitments one step
+	// for the calls through this wrapper, if the store has no pair write.
 	recordMu sync.Mutex
+}
+
+// commitmentPairRecorder is a store that records two commitments in one step.
+type commitmentPairRecorder interface {
+	recordCommitmentPair(first, second CommitmentIdentifier) (firstErr, secondErr error)
+	recordsPairsOf(tracker CommitmentTracker) bool
 }
 
 // NewFrostNonceTracker creates a new FROST nonce tracker.
@@ -46,7 +53,9 @@ func NewDefaultFrostNonceTracker() *FrostNonceTracker {
 
 // RecordSigningCommitments records both hiding and binding commitments for a participant.
 // This is called when a participant generates commitments (Round 1).
-// Both commitments are checked before the first one is recorded.
+// The in-memory store checks and records both commitments in one step, or records
+// neither. Another store gets a separate write for each one, so the hiding
+// commitment stays recorded when the write of the binding commitment fails.
 // Returns error if any commitment was already recorded (nonce reuse detected).
 func (t *FrostNonceTracker) RecordSigningCommitments(
 	ctx context.Context,
@@ -90,6 +99,17 @@ func (t *FrostNonceTracker) RecordSigningCommitments(
 	bindingError := func(err error) error {
 		return fmt.Errorf("binding commitment recording failed for participant %d in session %s: %w",
 			participantID, sessionID, err)
+	}
+
+	if store, ok := t.tracker.(commitmentPairRecorder); ok && store.recordsPairsOf(t.tracker) {
+		hidingErr, bindingErr := store.recordCommitmentPair(hidingCommitment, bindingCommitment)
+		if hidingErr != nil {
+			return hidingError(hidingErr)
+		}
+		if bindingErr != nil {
+			return bindingError(bindingErr)
+		}
+		return nil
 	}
 
 	t.recordMu.Lock()
