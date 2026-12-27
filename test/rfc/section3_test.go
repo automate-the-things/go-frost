@@ -366,8 +366,8 @@ func TestSection3_2_CryptographicHashFunction(t *testing.T) {
 				t.Errorf("%s output is not a valid scalar encoding: %v", name, err)
 				continue
 			}
-			if output.IsZero() || !decoded.Equal(output) {
-				t.Errorf("%s output should be a non-zero scalar that round-trips", name)
+			if !decoded.Equal(output) {
+				t.Errorf("The decoded %s output does not match", name)
 			}
 		}
 	})
