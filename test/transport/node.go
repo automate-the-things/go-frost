@@ -45,10 +45,13 @@ type Node struct {
 	served   chan struct{}
 	serveErr error
 
+	// started is set by the first Start and reset if its bind fails.
+	started bool
+
 	// Session management
 	sessions map[string]*NodeSession
 
-	// mu guards sessions, addr, listener and served.
+	// mu guards sessions, addr, listener, served and started.
 	mu sync.RWMutex
 }
 
@@ -106,15 +109,30 @@ func (n *Node) Addr() string {
 // the error. A readiness check alone could not tell this node's server from
 // another process that already holds the port.
 //
+// A node starts once: a further call returns an error and leaves the node as it
+// is, also while the first call still runs. After a failed bind, Start may be
+// called again.
+//
 // Stop may be called at the same time. The node then ends stopped, and Start
 // returns an error if its readiness check did not come through before that.
 func (n *Node) Start() error {
+	n.mu.Lock()
+	started := n.started
+	n.started = true
+	n.mu.Unlock()
+	if started {
+		return fmt.Errorf("node %d: already started", n.id)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), n.startupTimeout)
 	defer cancel()
 
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", n.server.Addr)
 	if err != nil {
+		n.mu.Lock()
+		n.started = false
+		n.mu.Unlock()
 		return fmt.Errorf("node %d: listen on %s: %w", n.id, n.server.Addr, err)
 	}
 
@@ -142,13 +160,21 @@ func (n *Node) Start() error {
 	return nil
 }
 
-// checkHealth requests /health once, on a connection that is not kept open.
+// noRedirect is a CheckRedirect function that makes a client return a redirect as the response.
+func noRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+// checkHealth requests /health once, on a connection that is not kept open. A redirect is a failed check.
 func (n *Node) checkHealth(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s/health", n.Addr()), http.NoBody)
 	if err != nil {
 		return err
 	}
-	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	client := &http.Client{
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: noRedirect,
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

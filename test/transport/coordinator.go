@@ -49,12 +49,21 @@ func NewNetworkCoordinator(
 		groupPublicKey: groupPublicKey,
 		minSigners:     minSigners,
 		client: &http.Client{
-			// A transport of its own, so that closing its idle connections affects no other client. As a clone it
-			// keeps the limits of the default transport, such as the idle timeout.
-			Transport: http.DefaultTransport.(*http.Transport).Clone(),
-			Timeout:   30 * time.Second,
+			Transport:     newTransport(),
+			CheckRedirect: noRedirect,
+			Timeout:       30 * time.Second,
 		},
 	}
+}
+
+// newTransport returns a transport of its own for a coordinator, so that closing its idle connections affects no other
+// client. It is a clone of the default transport and keeps its limits, such as the idle timeout. If the process has
+// replaced the default transport by another type, it is a new transport with an idle timeout.
+func newTransport() *http.Transport {
+	if transport, ok := http.DefaultTransport.(*http.Transport); ok {
+		return transport.Clone()
+	}
+	return &http.Transport{IdleConnTimeout: 90 * time.Second}
 }
 
 // Sign orchestrates a complete distributed signing session.
@@ -214,7 +223,7 @@ func collect[T any](
 }
 
 // post sends req as JSON to an endpoint of a participant node and decodes the JSON response.
-// The client's timeout bounds the whole exchange. A response of more than maxResponseSize bytes is an error.
+// The client's timeout bounds the whole exchange. A redirect is not followed and is an error. A response of more than maxResponseSize bytes is an error.
 func post[T any](
 	ctx context.Context,
 	nc *NetworkCoordinator,
