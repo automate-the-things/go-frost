@@ -15,7 +15,7 @@ var (
 	// ErrNotFIPSSelectable is returned when a ciphersuite is selected while
 	// the FIPS 140-3 module is enforcing approved-algorithm-only operation
 	// (GODEBUG=fips140=only) and this library declines to hand that suite
-	// over, because its underlying primitives are not the FIPS-approved ones.
+	// over, because the local policy selects only FROST(P-256, SHA-256).
 	//
 	// The converse does not hold: no FROST suite is FIPS-compliant, since
 	// FROST is not an approved signature scheme. See suites.FIPSSelectable.

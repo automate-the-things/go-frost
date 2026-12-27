@@ -74,9 +74,10 @@ func NewCoordinatorWithPublicKey(suite ciphersuite.Ciphersuite, participants map
 
 // NewCoordinatorWithAuthenticator creates a new signing coordinator with participant authentication.
 //
-// The authenticator is used to verify that commitments and signature shares
-// come from legitimate participants, preventing impersonation attacks.
-// This implements RFC 9591 Section 7.2 (authenticated channels).
+// The methods AuthenticateCommitment and AuthenticateSignatureShare use the
+// authenticator. The Coordinator interface methods do not call it.
+// RFC 9591 Section 5 assumes an authenticated channel, in order to identify
+// misbehaving participants.
 //
 // Production deployments should use Ed25519Authenticator or equivalent.
 // For testing, use NoOpAuthenticator (insecure, skips authentication).
@@ -92,7 +93,8 @@ func NewCoordinatorWithAuthenticator(suite ciphersuite.Ciphersuite, participants
 
 // NewCoordinatorWithSecurity creates a new signing coordinator with full security features.
 //
-// This constructor enables both authentication and reputation tracking for production deployments.
+// It takes an authenticator, used as in NewCoordinatorWithAuthenticator, and a
+// reputation tracker.
 //
 // Parameters:
 //   - suite: The ciphersuite to use for cryptographic operations
@@ -121,7 +123,7 @@ type coordinator struct {
 	participants      map[frost.Identifier]Participant
 	aggregator        Aggregator
 	groupPublicKey    group.Element
-	authenticator     security.ParticipantAuthenticator // Optional: for authenticated channels (RFC 9591 Section 7.2)
+	authenticator     security.ParticipantAuthenticator // Optional: for authenticated channels (RFC 9591 Section 5)
 	reputationTracker security.ReputationTracker        // Optional: for misbehavior tracking and DoS prevention
 
 	// Nonce management for stateful signing sessions
@@ -266,7 +268,7 @@ func (c *coordinator) RequestSignatureShares(commitmentList frost.CommitmentList
 			return nil, frost.NewParticipantError(commitment.Identifier, "failed to generate signature share", err)
 		}
 
-		// Share verification (RFC 9591 Section 7.4) happens in AggregateWithVerification.
+		// Share verification (RFC 9591 Section 5.4) happens in AggregateWithVerification.
 
 		// 3. Collect signature share
 		signatureShares = append(signatureShares, share)
@@ -318,7 +320,7 @@ func (c *coordinator) Sign(participantIDs []frost.Identifier, msg []byte) (frost
 // AuthenticateCommitment verifies the authenticity of a commitment from a participant.
 //
 // This method should be called when receiving commitments from remote participants
-// to prevent impersonation attacks (RFC 9591 Section 7.2).
+// to prevent impersonation attacks (RFC 9591 Section 5).
 //
 // In a distributed FROST system, this would be called by the network/transport layer
 // when a commitment message is received, before passing it to RequestCommitments.
@@ -349,7 +351,7 @@ func (c *coordinator) AuthenticateCommitment(participantID frost.Identifier, com
 // AuthenticateSignatureShare verifies the authenticity of a signature share from a participant.
 //
 // This method should be called when receiving signature shares from remote participants
-// to prevent impersonation attacks (RFC 9591 Section 7.2).
+// to prevent impersonation attacks (RFC 9591 Section 5).
 //
 // In a distributed FROST system, this would be called by the network/transport layer
 // when a signature share message is received, before passing it to RequestSignatureShares.
