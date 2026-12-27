@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"crypto/fips140"
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -278,6 +280,16 @@ func assertNoFile(t *testing.T, path string) {
 	}
 }
 
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading %s: %v", filepath.Base(path), err)
+	}
+	return data
+}
+
 // generateKeys writes a threshold-of-threshold key file into dir and returns its path.
 func generateKeys(t *testing.T, dir, threshold string) string {
 	t.Helper()
@@ -313,7 +325,7 @@ func TestSign_UsesEverySigner(t *testing.T) {
 	dir := t.TempDir()
 	keys := generateKeys(t, dir, "3")
 
-	for _, signers := range []string{"1,2,3", "1, 2, 3"} {
+	for _, signers := range []string{"1,2,3", "1, 2, 3", "1,3,2", "3,2,1"} {
 		t.Run(signers, func(t *testing.T) {
 			t.Parallel()
 
@@ -354,7 +366,7 @@ func TestParticipantID_RefusesOutOfRange(t *testing.T) {
 
 	keys := generateKeys(t, t.TempDir(), "2")
 
-	for _, id := range []string{"0", "65536", "70000"} {
+	for _, id := range []string{"", "0", "-1", "x", "65536", "70000", "99999999999999999999999"} {
 		t.Run("commit "+id, func(t *testing.T) {
 			t.Parallel()
 
@@ -414,17 +426,165 @@ func TestCommit_WritesBothFiles(t *testing.T) {
 	commitment := filepath.Join(dir, "commitment-1.json")
 	nonces := filepath.Join(dir, "nonces-1.json")
 
-	// The second run replaces the files of the first.
-	for range 2 {
+	// The second run has its own nonces file and replaces the old commitment.
+	for _, nonces := range []string{nonces, filepath.Join(dir, "nonces-1b.json")} {
 		mustRunFrost(t, "commit", "--keys", keys, "--id", "1", "--output", commitment, "--nonces", nonces)
 		for _, path := range []string{commitment, nonces} {
-			data, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatalf("reading %s: %v", filepath.Base(path), err)
-			}
-			if !json.Valid(data) {
+			if !json.Valid(readFile(t, path)) {
 				t.Errorf("%s is not valid JSON", filepath.Base(path))
 			}
 		}
+	}
+}
+
+func TestCommit_RetryKeepsEarlierRound(t *testing.T) {
+	t.Parallel()
+
+	keys := generateKeys(t, t.TempDir(), "2")
+
+	for name, retryOutput := range map[string]string{
+		"same commitment path":       "commitment-1.json",
+		"unwritable commitment path": filepath.Join("missing", "commitment-1.json"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			commitment := filepath.Join(dir, "commitment-1.json")
+			nonces := filepath.Join(dir, "nonces-1.json")
+			mustRunFrost(t, "commit", "--keys", keys, "--id", "1", "--output", commitment, "--nonces", nonces)
+			wantCommitment, wantNonces := readFile(t, commitment), readFile(t, nonces)
+
+			out, code := runFrost(t, "commit", "--keys", keys, "--id", "1",
+				"--output", filepath.Join(dir, retryOutput), "--nonces", nonces)
+			assertRefused(t, out, code)
+			if !strings.Contains(out, "already exists") || !strings.Contains(out, "--nonces") {
+				t.Errorf("the error does not explain the existing nonces file; output:\n%s", out)
+			}
+			if !bytes.Equal(readFile(t, commitment), wantCommitment) {
+				t.Error("the retry changed the commitment file")
+			}
+			if !bytes.Equal(readFile(t, nonces), wantNonces) {
+				t.Error("the retry changed the nonces file")
+			}
+		})
+	}
+}
+
+func TestCommit_ConcurrentRunsShareNoNonces(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	keys := generateKeys(t, dir, "2")
+	nonces := filepath.Join(dir, "nonces-1.json")
+
+	const runs = 4
+	var codes [runs]int
+	commitmentPath := func(i int) string { return filepath.Join(dir, fmt.Sprintf("commitment-%d.json", i)) }
+
+	// The group returns once all its parallel runs have finished.
+	t.Run("group", func(t *testing.T) {
+		for i := range runs {
+			t.Run(fmt.Sprint(i), func(t *testing.T) {
+				t.Parallel()
+				_, codes[i] = runFrost(t, "commit", "--keys", keys, "--id", "1",
+					"--output", commitmentPath(i), "--nonces", nonces)
+			})
+		}
+	})
+
+	succeeded := 0
+	for i, code := range codes {
+		if code == 0 {
+			succeeded++
+			readFile(t, commitmentPath(i))
+		} else {
+			assertNoFile(t, commitmentPath(i))
+		}
+	}
+	if succeeded != 1 {
+		t.Errorf("%d runs succeeded on one nonces path, want 1", succeeded)
+	}
+	if !json.Valid(readFile(t, nonces)) {
+		t.Error("the nonces file is not valid JSON")
+	}
+}
+
+func TestCommit_RefusesOneFileForBothOutputs(t *testing.T) {
+	t.Parallel()
+
+	keys := generateKeys(t, t.TempDir(), "2")
+
+	for _, name := range []string{"same path", "symlink"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			nonces := filepath.Join(dir, "nonces-1.json")
+			output := nonces
+			if name == "symlink" {
+				output = filepath.Join(dir, "commitment-1.json")
+				if err := os.Symlink(nonces, output); err != nil {
+					t.Skipf("creating a symlink: %v", err)
+				}
+			}
+
+			out, code := runFrost(t, "commit", "--keys", keys, "--id", "1", "--output", output, "--nonces", nonces)
+			assertRefused(t, out, code)
+			assertNoFile(t, nonces)
+		})
+	}
+}
+
+func TestCommit_RefusesExistingNoncesFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	keys := generateKeys(t, dir, "2")
+	commitment := filepath.Join(dir, "commitment-1.json")
+	nonces := filepath.Join(dir, "nonces-1.json")
+	if err := os.WriteFile(nonces, []byte("old"), 0600); err != nil {
+		t.Fatalf("writing the old nonces file: %v", err)
+	}
+	if err := os.Chmod(nonces, 0644); err != nil {
+		t.Fatalf("changing the mode: %v", err)
+	}
+
+	out, code := runFrost(t, "commit", "--keys", keys, "--id", "1", "--output", commitment, "--nonces", nonces)
+	assertRefused(t, out, code)
+	assertNoFile(t, commitment)
+	if got := string(readFile(t, nonces)); got != "old" {
+		t.Error("nonces were written to a file with mode 0644")
+	}
+}
+
+func TestCommit_RefusesDanglingNoncesSymlink(t *testing.T) {
+	t.Parallel()
+
+	keys := generateKeys(t, t.TempDir(), "2")
+
+	for name, output := range map[string]string{
+		"writable commitment path":   "commitment-1.json",
+		"unwritable commitment path": filepath.Join("missing", "commitment-1.json"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			target := filepath.Join(dir, "target.json")
+			nonces := filepath.Join(dir, "nonces-1.json")
+			if err := os.Symlink(target, nonces); err != nil {
+				t.Skipf("creating a symlink: %v", err)
+			}
+
+			commitment := filepath.Join(dir, output)
+			out, code := runFrost(t, "commit", "--keys", keys, "--id", "1", "--output", commitment, "--nonces", nonces)
+			assertRefused(t, out, code)
+			assertNoFile(t, target)
+			assertNoFile(t, commitment)
+			if _, err := os.Lstat(nonces); err != nil {
+				t.Errorf("the symlink was changed: %v", err)
+			}
+		})
 	}
 }
