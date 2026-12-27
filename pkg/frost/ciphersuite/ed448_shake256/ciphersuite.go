@@ -22,7 +22,6 @@
 package ed448_shake256
 
 import (
-	"bytes"
 	"slices"
 
 	"github.com/cloudflare/circl/ecc/goldilocks"
@@ -30,6 +29,7 @@ import (
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/internal/suiteutil"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group/ed448"
 )
@@ -221,64 +221,10 @@ func (cs *Ed448SHAKE256) HashToCurve(data []byte) (group.Element, error) {
 // Verification equation: z * G == R + c * PK
 // where c = H2(R || PK || msg)
 func (cs *Ed448SHAKE256) VerifySignature(message []byte, signature []byte, publicKey group.Element) error {
-	// Validate inputs
-	if publicKey == nil {
-		return frost.NewParameterError("publicKey", "public key is nil", frost.ErrInvalidParameters)
-	}
-
-	if publicKey.IsIdentity() {
-		return frost.NewVerificationError("signature", "public key is identity element", frost.ErrIdentityElement)
-	}
-
-	// Signature format: R (57 bytes) || z (57 bytes)
-	if len(signature) != 114 {
-		return frost.NewParameterError("signature", "invalid signature length", frost.ErrInvalidSignature)
-	}
-
-	// Extract R and z from signature
-	rBytes := signature[:57]
-	zBytes := signature[57:114]
-
-	// Deserialize R (commitment)
-	R, err := cs.group.DeserializeElement(rBytes)
-	if err != nil {
-		return frost.NewVerificationError("signature", "failed to deserialize R", err)
-	}
-
-	// Deserialize z (response scalar)
-	z, err := cs.group.DeserializeScalar(zBytes)
-	if err != nil {
-		return frost.NewVerificationError("signature", "failed to deserialize z", err)
-	}
-
-	// Compute challenge: c = H2(R || PK || msg)
-	challengeInput := bytes.NewBuffer(nil)
-	challengeInput.Write(R.Bytes())
-	challengeInput.Write(publicKey.Bytes())
-	challengeInput.Write(message)
-
-	c := cs.H2(challengeInput.Bytes())
-
 	// Verify: [4][z]B == [4]R + [4][c]PK
 	// Per RFC 9591 Section 6.3, Ed448 requires cofactor-multiplied verification
 	// to ensure compatibility with RFC 8032 and reject signatures on small-order points.
-	cofactor := cs.group.Cofactor()
-
-	// Compute left side: [4]([z] * B)
-	zG := cs.group.ScalarBaseMult(z)
-	left := cs.group.ScalarMult(zG, cofactor)
-
-	// Compute right side: [4](R + [c] * PK)
-	cPK := cs.group.ScalarMult(publicKey, c)
-	rPlusCPK := R.Add(cPK)
-	right := cs.group.ScalarMult(rPlusCPK, cofactor)
-
-	// Check if left == right
-	if !left.Equal(right) {
-		return frost.NewVerificationError("signature", "signature verification failed", frost.ErrInvalidSignature)
-	}
-
-	return nil
+	return suiteutil.VerifySignatureCofactored(cs, message, signature, publicKey)
 }
 
 // hashToScalar implements hash-to-scalar for Ed448 using SHAKE256.
@@ -304,11 +250,5 @@ func (cs *Ed448SHAKE256) hashToScalar(domain string, data []byte) group.Scalar {
 // domainSeparate prepends the context string and domain tag to the data.
 // Returns: contextString || domain || data
 func (cs *Ed448SHAKE256) domainSeparate(domain string, data []byte) []byte {
-	result := bytes.NewBuffer(nil)
-	result.WriteString(contextString)
-	result.WriteString(domain)
-	if data != nil {
-		result.Write(data)
-	}
-	return result.Bytes()
+	return suiteutil.DomainSeparate(contextString, domain, data)
 }
