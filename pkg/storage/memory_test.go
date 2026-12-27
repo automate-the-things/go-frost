@@ -391,7 +391,9 @@ func TestMemoryBackend_DataIsolation(t *testing.T) {
 	}
 }
 
-func TestMemoryBackend_cleanExpired(t *testing.T) {
+// TestMemoryBackend_List_ReapsOnlyExpired verifies List removes an entry whose
+// TTL has elapsed from the map, whatever its prefix, and keeps the others.
+func TestMemoryBackend_List_ReapsOnlyExpired(t *testing.T) {
 	mb := NewMemoryBackend().(*MemoryBackend)
 	defer mb.Close()
 
@@ -411,8 +413,14 @@ func TestMemoryBackend_cleanExpired(t *testing.T) {
 	// Wait for expiration
 	time.Sleep(1100 * time.Millisecond)
 
-	// Clean expired entries
-	mb.cleanExpired()
+	// List passes every entry, including those its prefix does not match
+	keys, err := mb.List("permanent/")
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(keys) != 1 || keys[0] != "permanent/key" {
+		t.Errorf("List returned %v, want [permanent/key]", keys)
+	}
 
 	// Verify expired entry was removed
 	mb.mu.Lock()
@@ -428,12 +436,36 @@ func TestMemoryBackend_cleanExpired(t *testing.T) {
 	}
 }
 
-func TestMemoryBackend_cleanExpired_AfterClose(t *testing.T) {
-	mb := NewMemoryBackend().(*MemoryBackend)
-	mb.Close()
+// TestMemoryBackend_ExpiredEntry_AfterClose verifies the paths that reap an
+// expired entry report a closed backend, and do not panic, when the backend was
+// closed while it held one.
+func TestMemoryBackend_ExpiredEntry_AfterClose(t *testing.T) {
+	const key = "expiring/key"
 
-	// Should not panic
-	mb.cleanExpired()
+	mb := NewMemoryBackend().(*MemoryBackend)
+	if err := mb.Put(key, []byte("data"), nil); err != nil {
+		t.Fatalf("Put failed: %v", err)
+	}
+	mb.mu.Lock()
+	mb.data[key].expiration = time.Now().Add(-time.Second)
+	mb.mu.Unlock()
+
+	if err := mb.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	if _, err := mb.Get(key); err != ErrStorageClosed {
+		t.Errorf("Get returned %v, want ErrStorageClosed", err)
+	}
+	if _, err := mb.Exists(key); err != ErrStorageClosed {
+		t.Errorf("Exists returned %v, want ErrStorageClosed", err)
+	}
+	if _, err := mb.List(""); err != ErrStorageClosed {
+		t.Errorf("List returned %v, want ErrStorageClosed", err)
+	}
+	if _, _, err := mb.Take(key); err != ErrStorageClosed {
+		t.Errorf("Take returned %v, want ErrStorageClosed", err)
+	}
 }
 
 func TestDefaultOptions(t *testing.T) {
@@ -773,9 +805,27 @@ func TestMemoryBackend_ReapsExpiredOnEveryPath(t *testing.T) {
 			},
 		},
 		{
-			name: "cleanExpired",
+			name: "Put",
 			pass: func(t *testing.T, backend Backend, memory *MemoryBackend) {
-				memory.cleanExpired()
+				if err := backend.Put(key, []byte("replacement"), nil); err != nil {
+					t.Fatalf("Put failed: %v", err)
+				}
+			},
+		},
+		{
+			name: "Delete",
+			pass: func(t *testing.T, backend Backend, memory *MemoryBackend) {
+				if err := backend.Delete(key); err != nil {
+					t.Fatalf("Delete failed: %v", err)
+				}
+			},
+		},
+		{
+			name: "Close",
+			pass: func(t *testing.T, backend Backend, memory *MemoryBackend) {
+				if err := backend.Close(); err != nil {
+					t.Fatalf("Close failed: %v", err)
+				}
 			},
 		},
 	}
@@ -794,15 +844,16 @@ func TestMemoryBackend_ReapsExpiredOnEveryPath(t *testing.T) {
 			// Expire it by hand rather than by waiting out a TTL, whose
 			// resolution is a whole second.
 			memory.mu.Lock()
-			memory.data[key].expiration = time.Now().Add(-time.Second)
+			expired := memory.data[key]
+			expired.expiration = time.Now().Add(-time.Second)
 			memory.mu.Unlock()
 
 			tt.pass(t, backend, memory)
 
 			memory.mu.Lock()
-			_, stillThere := memory.data[key]
+			current := memory.data[key]
 			memory.mu.Unlock()
-			if stillThere {
+			if current == expired {
 				t.Errorf("%s left the expired entry in the map", tt.name)
 			}
 

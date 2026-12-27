@@ -69,15 +69,20 @@ func NewFileBackend(basePath string) (Backend, error) {
 	}, nil
 }
 
-// Put stores data at the given key with optional metadata/options.
-func (f *FileBackend) Put(key string, data []byte, opts *Options) error {
-	if key == "" {
+// checkKey returns ErrInvalidKey if key is empty or contains "..", and nil
+// otherwise.
+func checkKey(key string) error {
+	if key == "" || strings.Contains(key, "..") {
 		return ErrInvalidKey
 	}
 
-	// Validate key doesn't contain path traversal attempts
-	if strings.Contains(key, "..") {
-		return ErrInvalidKey
+	return nil
+}
+
+// Put stores data at the given key with optional metadata/options.
+func (f *FileBackend) Put(key string, data []byte, opts *Options) error {
+	if err := checkKey(key); err != nil {
+		return err
 	}
 
 	if opts == nil {
@@ -126,13 +131,8 @@ func (f *FileBackend) Put(key string, data []byte, opts *Options) error {
 
 // Get retrieves data for the given key.
 func (f *FileBackend) Get(key string) ([]byte, error) {
-	if key == "" {
-		return nil, ErrInvalidKey
-	}
-
-	// Validate key doesn't contain path traversal attempts
-	if strings.Contains(key, "..") {
-		return nil, ErrInvalidKey
+	if err := checkKey(key); err != nil {
+		return nil, err
 	}
 
 	f.mu.RLock()
@@ -161,13 +161,8 @@ func (f *FileBackend) Get(key string) ([]byte, error) {
 
 // Delete removes the data at the given key.
 func (f *FileBackend) Delete(key string) error {
-	if key == "" {
-		return ErrInvalidKey
-	}
-
-	// Validate key doesn't contain path traversal attempts
-	if strings.Contains(key, "..") {
-		return ErrInvalidKey
+	if err := checkKey(key); err != nil {
+		return err
 	}
 
 	f.mu.Lock()
@@ -198,13 +193,8 @@ func (f *FileBackend) Delete(key string) error {
 
 // Exists checks if a key exists in storage.
 func (f *FileBackend) Exists(key string) (bool, error) {
-	if key == "" {
-		return false, ErrInvalidKey
-	}
-
-	// Validate key doesn't contain path traversal attempts
-	if strings.Contains(key, "..") {
-		return false, ErrInvalidKey
+	if err := checkKey(key); err != nil {
+		return false, err
 	}
 
 	f.mu.RLock()
