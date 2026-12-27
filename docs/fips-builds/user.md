@@ -1,6 +1,6 @@
 # FIPS-mode builds
 
-> **Status: NORMATIVE** · Scope: building the frost command and the C library with Go's FIPS 140 mode · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: building the frost command and the C library with Go's FIPS 140 mode · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 These builds use the Go Cryptographic Module through `GOFIPS140=latest`. They change which ciphersuite you get by default. With `GODEBUG=fips140=only` they also change which ones go-frost will hand out.
@@ -56,12 +56,43 @@ GODEBUG=fips140=off ./dist/fips/frost-fips sign --keys keys.json --message hello
 
 ### Link a C program
 
+Save this as `main.c`. It makes a 2-of-3 key set and prints the size of the group public key:
+
+```c
+#include <stdio.h>
+#include "libfrost-fips.h"
+
+int main(void) {
+    char *keys = NULL;
+    uint8_t *pub = NULL;
+    size_t keys_len = 0, pub_len = 0;
+
+    frost_error_t err = frost_generate_keys(FROST_CIPHERSUITE_P256_SHA256, 2, 3,
+                                            &keys, &keys_len, &pub, &pub_len);
+    if (err != FROST_OK) {
+        fprintf(stderr, "frost error %d\n", (int)err);
+        return 1;
+    }
+    printf("group public key: %zu bytes\n", pub_len);
+    frost_free_string(keys);
+    frost_free_bytes(pub);
+    return 0;
+}
+```
+
+Build the libraries, then link the program with the shared one and run it:
+
 ```bash
+make build-lib-fips
 cc main.c -I dist/fips -L dist/fips -lfrost-fips -o app
 LD_LIBRARY_PATH=dist/fips ./app
 ```
 
-Include `libfrost-fips.h`. The functions are the same as in the normal library; see [C Library](../api/reference.md#c-library).
+It prints `group public key: 33 bytes`.
+
+Link the shared library, not `libfrost-fips.a`. A program linked with the static library stops at start while a FIPS mode is on; see [Troubleshooting](#troubleshooting).
+
+The functions are the same as in the normal library; see [C Library](../api/reference.md#c-library).
 
 A C caller always names the suite, so the default does not apply. Pass `FROST_CIPHERSUITE_P256_SHA256` when `fips140=only` is set.
 
@@ -84,6 +115,7 @@ Do not use `frost_version` from the C library to identify a release: it returns 
 | `ciphersuite is not selectable under FIPS 140-3 enforcement` (`ErrNotFIPSSelectable` in Go) | `fips140=only` is set and the suite is not P-256 | Use P-256, or a different mode |
 | `FROST_ERR_CIPHERSUITE_NOT_ALLOWED` (7) from C | The same | The same |
 | `FROST_ERR_INVALID_PARAMS` (1) from C | Among other causes, the suite number is unknown | Use a value of `frost_ciphersuite_t` |
-| `Error deserializing group public key` from `sign` | Among other causes, the suite in use is not the one that made the keys, for example after a mode change | Name the suite with `--ciphersuite` |
+| `Error deserializing group public key` from `sign`, or `Error deserializing public key` from `verify` | Among other causes, the suite in use is not the one that made the keys or the signature, for example after a mode change | Name the suite with `--ciphersuite` |
 | `cgo: C compiler ... not found` from a library build | cgo needs a C compiler | Install one |
+| `panic: fips140: no verification checksum found` when a C program starts | The program is linked with a static library (`.a`), and a FIPS mode is on. This happens with the normal and the FIPS library | Link the shared library (`.so`) |
 | A C program that links the library ends with a segmentation fault at start | Seen on Alpine (musl libc), with the normal and the FIPS library | Build and run on a glibc system |
