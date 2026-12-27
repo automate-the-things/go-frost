@@ -3,8 +3,6 @@
 > **Status: REFERENCE** · Last verified: 2026-12-27
 > Installation and first-signature walkthrough for go-frost. The contract lives in [API Reference](../api/reference.md).
 
-This guide will help you get started with go-frost, a FROST threshold signature implementation in Go.
-
 ## Table of Contents
 
 - [Installation](#installation)
@@ -13,6 +11,7 @@ This guide will help you get started with go-frost, a FROST threshold signature 
 - [Common Patterns](#common-patterns)
 - [Error Handling](#error-handling)
 - [Next Steps](#next-steps)
+- [Tips and Best Practices](#tips-and-best-practices)
 
 ## Installation
 
@@ -170,6 +169,10 @@ Different participants created valid signature!
 
 ## Common Patterns
 
+The code in this section and the next is in fragments, not complete programs. Each
+import path that starts with `pkg/` is short for
+`github.com/jeremyhahn/go-frost/pkg/`.
+
 ### Pattern 1: Key Package Storage
 
 Each participant stores its own key package. The file store does not encrypt:
@@ -289,7 +292,7 @@ func signWithSession(
 Each participant should check the key package it gets from the trusted dealer:
 
 ```go
-// Fragment. keyPackages comes from frostService.GenerateKeys.
+// Fragment. Import: log. keyPackages comes from frostService.GenerateKeys.
 for i, pkg := range keyPackages {
     err := frostService.VerifyKeyShare(pkg)
     if err != nil {
@@ -303,7 +306,7 @@ for i, pkg := range keyPackages {
 ### Pattern 4: Different Threshold Configurations
 
 ```go
-// Fragment.
+// Fragment. Import: pkg/frost. suite is the ciphersuite, as in the program above.
 
 // 2-of-2: both participants must sign
 twoOfTwo := frost.Configuration{
