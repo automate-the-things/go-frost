@@ -3,7 +3,11 @@ package keystore
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
+
+// errorPrefix starts the text of every error of this package.
+const errorPrefix = "keystore: "
 
 // Base error type for keystore operations.
 type KeystoreError struct {
@@ -11,11 +15,13 @@ type KeystoreError struct {
 	Err error  // Underlying error
 }
 
+// Error returns the operation and the text of the underlying error. The
+// package prefix appears once, also when the underlying error carries it.
 func (e *KeystoreError) Error() string {
 	if e.Err != nil {
-		return fmt.Sprintf("keystore: %s: %v", e.Op, e.Err)
+		return errorPrefix + e.Op + ": " + strings.TrimPrefix(fmt.Sprint(e.Err), errorPrefix)
 	}
-	return fmt.Sprintf("keystore: %s", e.Op)
+	return errorPrefix + e.Op
 }
 
 func (e *KeystoreError) Unwrap() error {
@@ -94,41 +100,41 @@ var (
 // errEmptyPayload is the cause reported when a stored secret payload turns
 // out to be empty: protected memory cannot hold a zero-length secret, so the
 // stored object is unusable.
-var errEmptyPayload = errors.New("stored secret payload is empty")
+var errEmptyPayload = errors.New("keystore: stored secret payload is empty")
 
 // Causes reported by the protected-memory serialization boundary in wire.go.
 var (
 	// errMalformedDocument reports that encoding/json produced something other
 	// than the JSON object the share member is spliced into.
-	errMalformedDocument = errors.New("serialized key package is not a JSON object")
+	errMalformedDocument = errors.New("keystore: serialized key package is not a JSON object")
 
 	// errShareSizeChanged reports that the protected share changed size
 	// between the document being sized and the share being encoded into it.
-	errShareSizeChanged = errors.New("protected secret share changed size during serialization")
+	errShareSizeChanged = errors.New("keystore: protected secret share changed size during serialization")
 
 	// errShareNotBase64 reports that the share member does not hold base64.
 	// The base64 error itself is not reported, since it quotes the input.
-	errShareNotBase64 = errors.New("secret share member is not valid base64")
+	errShareNotBase64 = errors.New("keystore: secret share member is not valid base64")
 
 	// errJSONMalformed reports a document the share scan cannot parse.
-	errJSONMalformed = errors.New("malformed JSON document")
+	errJSONMalformed = errors.New("keystore: malformed JSON document")
 
 	// errJSONMemberMissing reports a document with no such top-level member.
-	errJSONMemberMissing = errors.New("JSON member not found")
+	errJSONMemberMissing = errors.New("keystore: JSON member not found")
 
 	// errJSONNotString reports a member whose value is not a JSON string.
-	errJSONNotString = errors.New("JSON member is not a string")
+	errJSONNotString = errors.New("keystore: JSON member is not a string")
 
 	// errJSONEscapedValue reports a string value carrying a JSON escape, which
 	// base64 never produces and unescaping would route through the heap.
-	errJSONEscapedValue = errors.New("JSON member value contains an escape")
+	errJSONEscapedValue = errors.New("keystore: JSON member value contains an escape")
 
 	// errJSONDuplicateMember reports a member appearing more than once, which
 	// this package would resolve differently from encoding/json.
-	errJSONDuplicateMember = errors.New("JSON member appears more than once")
+	errJSONDuplicateMember = errors.New("keystore: JSON member appears more than once")
 
 	// errJSONEscapedKey reports a member name with a JSON escape, which encoding/json and the raw scan would read differently.
-	errJSONEscapedKey = errors.New("JSON member name contains an escape")
+	errJSONEscapedKey = errors.New("keystore: JSON member name contains an escape")
 )
 
 // IsNotFoundError returns true if the error is a "not found" error.

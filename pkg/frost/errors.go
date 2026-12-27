@@ -19,67 +19,67 @@ type CulpritError interface {
 
 var (
 	// ErrInvalidParameters is returned when function parameters are invalid.
-	ErrInvalidParameters = errors.New("invalid parameters")
+	ErrInvalidParameters = errors.New("frost: invalid parameters")
 
 	// ErrInvalidParticipant is returned when a participant identifier is not recognized.
-	ErrInvalidParticipant = errors.New("invalid participant")
+	ErrInvalidParticipant = errors.New("frost: invalid participant")
 
 	// ErrInvalidCommitment is returned when a commitment is invalid.
-	ErrInvalidCommitment = errors.New("invalid commitment")
+	ErrInvalidCommitment = errors.New("frost: invalid commitment")
 
 	// ErrInvalidSignatureShare is returned when a signature share is invalid.
-	ErrInvalidSignatureShare = errors.New("invalid signature share")
+	ErrInvalidSignatureShare = errors.New("frost: invalid signature share")
 
 	// ErrInvalidSignature is returned when signature verification fails.
-	ErrInvalidSignature = errors.New("invalid signature")
+	ErrInvalidSignature = errors.New("frost: invalid signature")
 
 	// ErrInvalidThreshold is returned when threshold parameters are invalid.
-	ErrInvalidThreshold = errors.New("invalid threshold")
+	ErrInvalidThreshold = errors.New("frost: invalid threshold")
 
 	// ErrInsufficientParticipants is returned when not enough participants are available.
-	ErrInsufficientParticipants = errors.New("insufficient participants")
+	ErrInsufficientParticipants = errors.New("frost: insufficient participants")
 
 	// ErrDuplicateParticipant is returned when duplicate participant identifiers are detected.
-	ErrDuplicateParticipant = errors.New("duplicate participant")
+	ErrDuplicateParticipant = errors.New("frost: duplicate participant")
 
 	// ErrInvalidKeyShare is returned when a key share is invalid.
-	ErrInvalidKeyShare = errors.New("invalid key share")
+	ErrInvalidKeyShare = errors.New("frost: invalid key share")
 
 	// ErrInvalidPolynomial is returned when a polynomial is invalid.
-	ErrInvalidPolynomial = errors.New("invalid polynomial")
+	ErrInvalidPolynomial = errors.New("frost: invalid polynomial")
 
 	// ErrDeserializationFailed is returned when deserialization of group elements or scalars fails.
-	ErrDeserializationFailed = errors.New("deserialization failed")
+	ErrDeserializationFailed = errors.New("frost: deserialization failed")
 
 	// ErrSerializationFailed is returned when serialization of group elements or scalars fails.
-	ErrSerializationFailed = errors.New("serialization failed")
+	ErrSerializationFailed = errors.New("frost: serialization failed")
 
 	// ErrIdentityElement is returned when an identity element is encountered where not allowed.
-	ErrIdentityElement = errors.New("identity element not allowed")
+	ErrIdentityElement = errors.New("frost: identity element not allowed")
 
 	// ErrZeroScalar is returned when a zero scalar is encountered where not allowed.
-	ErrZeroScalar = errors.New("zero scalar not allowed")
+	ErrZeroScalar = errors.New("frost: zero scalar not allowed")
 
 	// ErrInvalidNonce is returned when a nonce is invalid or has been reused.
-	ErrInvalidNonce = errors.New("invalid nonce")
+	ErrInvalidNonce = errors.New("frost: invalid nonce")
 
 	// ErrInvalidBindingFactor is returned when a binding factor computation fails.
-	ErrInvalidBindingFactor = errors.New("invalid binding factor")
+	ErrInvalidBindingFactor = errors.New("frost: invalid binding factor")
 
 	// ErrInvalidGroupCommitment is returned when group commitment computation fails.
-	ErrInvalidGroupCommitment = errors.New("invalid group commitment")
+	ErrInvalidGroupCommitment = errors.New("frost: invalid group commitment")
 
 	// ErrInvalidChallenge is returned when challenge computation fails.
-	ErrInvalidChallenge = errors.New("invalid challenge")
+	ErrInvalidChallenge = errors.New("frost: invalid challenge")
 
 	// ErrUnsortedCommitments is returned when commitment list is not sorted.
-	ErrUnsortedCommitments = errors.New("commitment list must be sorted by identifier")
+	ErrUnsortedCommitments = errors.New("frost: commitment list must be sorted by identifier")
 
 	// ErrEmptyCommitmentList is returned when commitment list is empty.
-	ErrEmptyCommitmentList = errors.New("commitment list cannot be empty")
+	ErrEmptyCommitmentList = errors.New("frost: commitment list cannot be empty")
 
 	// ErrInvalidConfiguration is returned when FROST configuration is invalid.
-	ErrInvalidConfiguration = errors.New("invalid configuration")
+	ErrInvalidConfiguration = errors.New("frost: invalid configuration")
 )
 
 // ParameterError wraps an error with additional context about invalid parameters.

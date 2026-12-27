@@ -72,7 +72,7 @@ func Example_errorSanitization_CommitmentError() {
 	fmt.Println("Commitment error:", err.Error())
 
 	// Output:
-	// Commitment error: commitment validation failed for participant 42: commitment reused - CRITICAL security violation: commitment reused - CRITICAL security violation
+	// Commitment error: commitment validation failed for participant 42: security: commitment reused - CRITICAL security violation: commitment reused - CRITICAL security violation
 }
 
 // Example_errorSanitization_Global demonstrates using the global sanitizer.

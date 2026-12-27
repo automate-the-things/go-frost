@@ -342,3 +342,75 @@ func TestErrorIdentity(t *testing.T) {
 		})
 	}
 }
+
+// TestErrorText pins the text of every error value: the package name, a colon
+// and the message.
+func TestErrorText(t *testing.T) {
+	tests := []struct {
+		err  error
+		want string
+	}{
+		{ErrNotFound, "keystore: not found"},
+		{ErrAlreadyExists, "keystore: already exists"},
+		{ErrInvalidIdentifier, "keystore: invalid identifier"},
+		{ErrInvalidGroupID, "keystore: invalid group ID"},
+		{ErrInvalidKeyID, "keystore: invalid key ID"},
+		{ErrSerializeScalar, "keystore: serialize scalar"},
+		{ErrDeserializeScalar, "keystore: deserialize scalar"},
+		{ErrSerializeElement, "keystore: serialize element"},
+		{ErrDeserializeElement, "keystore: deserialize element"},
+		{ErrMarshalJSON, "keystore: marshal JSON"},
+		{ErrUnmarshalJSON, "keystore: unmarshal JSON"},
+		{ErrStorageBackend, "keystore: storage backend"},
+		{ErrInvalidKeyPackage, "keystore: invalid key package"},
+		{ErrInvalidMetadata, "keystore: invalid metadata"},
+		{ErrMissingSecretShare, "keystore: missing secret share"},
+		{ErrProtectedMemory, "keystore: protected memory"},
+		{ErrPlaintextSerialization, "keystore: plaintext serialization"},
+		{errEmptyPayload, "keystore: stored secret payload is empty"},
+		{errMalformedDocument, "keystore: serialized key package is not a JSON object"},
+		{errShareSizeChanged, "keystore: protected secret share changed size during serialization"},
+		{errShareNotBase64, "keystore: secret share member is not valid base64"},
+		{errJSONMalformed, "keystore: malformed JSON document"},
+		{errJSONMemberMissing, "keystore: JSON member not found"},
+		{errJSONNotString, "keystore: JSON member is not a string"},
+		{errJSONEscapedValue, "keystore: JSON member value contains an escape"},
+		{errJSONDuplicateMember, "keystore: JSON member appears more than once"},
+		{errJSONEscapedKey, "keystore: JSON member name contains an escape"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			if got := tt.err.Error(); got != tt.want {
+				t.Errorf("Error() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestKeystoreError_PrefixOnce checks that a wrapped error of this package does
+// not repeat the package prefix, and that other text is kept as it is.
+func TestKeystoreError_PrefixOnce(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"cause", ErrUnmarshalJSON.Wrap(errJSONMalformed), "keystore: unmarshal JSON: malformed JSON document"},
+		{"nested", ErrStorageBackend.Wrap(ErrNotFound), "keystore: storage backend: not found"},
+		{
+			"nested twice",
+			ErrStorageBackend.Wrap(ErrProtectedMemory.Wrap(errEmptyPayload)),
+			"keystore: storage backend: protected memory: stored secret payload is empty",
+		},
+		{"other package", ErrStorageBackend.Wrap(errors.New("disk: full")), "keystore: storage backend: disk: full"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.err.Error(); got != tt.want {
+				t.Errorf("Error() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

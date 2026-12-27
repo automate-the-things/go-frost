@@ -15,40 +15,67 @@ import (
 // redactedPlaceholder is used to replace sensitive data in error messages.
 const redactedPlaceholder = "[REDACTED]"
 
+// errorPrefix starts the text of every sentinel of this package.
+const errorPrefix = "security: "
+
 // Security-related errors for FROST protocol operations.
 
 var (
 	// ErrCommitmentReused is returned when a commitment (nonce) is reused.
 	// This is a CRITICAL security violation that can lead to complete key recovery.
-	ErrCommitmentReused = errors.New("commitment reused - CRITICAL security violation")
+	ErrCommitmentReused = errors.New("security: commitment reused - CRITICAL security violation")
 
 	// ErrInvalidSession is returned when a session ID is invalid or not found.
-	ErrInvalidSession = errors.New("invalid session ID")
+	ErrInvalidSession = errors.New("security: invalid session ID")
 
 	// ErrSessionExpired is returned when a session has expired.
-	ErrSessionExpired = errors.New("session expired")
+	ErrSessionExpired = errors.New("security: session expired")
 
 	// ErrParticipantNotFound is returned when a participant is not found in the session.
-	ErrParticipantNotFound = errors.New("participant not found")
+	ErrParticipantNotFound = errors.New("security: participant not found")
 
 	// ErrInvalidCommitmentData is returned when commitment data is malformed.
-	ErrInvalidCommitmentData = errors.New("invalid commitment data")
+	ErrInvalidCommitmentData = errors.New("security: invalid commitment data")
 
 	// ErrMessageTooLarge is returned when a message exceeds the maximum allowed size.
 	// This prevents DoS attacks via extremely large messages.
-	ErrMessageTooLarge = errors.New("message size exceeds maximum allowed")
+	ErrMessageTooLarge = errors.New("security: message size exceeds maximum allowed")
 
 	// ErrMessageValidationFailed is returned when message validation fails.
-	ErrMessageValidationFailed = errors.New("message validation failed")
+	ErrMessageValidationFailed = errors.New("security: message validation failed")
 
 	// ErrAuthenticationFailed is returned when participant authentication fails.
 	// This prevents impersonation attacks.
-	ErrAuthenticationFailed = errors.New("participant authentication failed")
+	ErrAuthenticationFailed = errors.New("security: participant authentication failed")
 
 	// ErrParticipantExcluded is returned when an excluded participant attempts to participate.
 	// This indicates the participant has exceeded misbehavior thresholds.
-	ErrParticipantExcluded = errors.New("participant is excluded due to misbehavior")
+	ErrParticipantExcluded = errors.New("security: participant is excluded due to misbehavior")
 )
+
+// sanitizedError adds a sanitized message to an error and keeps that error
+// reachable for errors.Is and errors.As.
+type sanitizedError struct {
+	msg string
+	err error
+}
+
+// Error returns the message followed by the text of the wrapped error. The
+// package prefix of the wrapped error is left out when the message has it.
+func (e *sanitizedError) Error() string {
+	if e.err == nil {
+		return e.msg
+	}
+	text := e.err.Error()
+	if strings.Contains(e.msg, errorPrefix) {
+		text = strings.TrimPrefix(text, errorPrefix)
+	}
+	return e.msg + ": " + text
+}
+
+func (e *sanitizedError) Unwrap() error {
+	return e.err
+}
 
 type ErrorSanitizationMode int
 
@@ -108,7 +135,7 @@ func DefaultDevelopmentErrorConfig() ErrorSanitizerConfig {
 // Example:
 //
 //	sanitizer := NewErrorSanitizer(DefaultProductionErrorConfig())
-//	err := fmt.Errorf("signature verification failed: scalar=0x1234abcd")
+//	err := errors.New("signature verification failed: scalar=0x1234abcd")
 //	safe := sanitizer.Sanitize(err) // Returns "signature verification failed"
 type ErrorSanitizer struct {
 	config ErrorSanitizerConfig
@@ -169,13 +196,13 @@ func (s *ErrorSanitizer) Sanitize(err error) error {
 
 	// Preserve the error type if it's a known error
 	if errors.Is(err, ErrCommitmentReused) {
-		return fmt.Errorf("%s: %w", msg, ErrCommitmentReused)
+		return &sanitizedError{msg: msg, err: ErrCommitmentReused}
 	}
 	if errors.Is(err, ErrAuthenticationFailed) {
-		return fmt.Errorf("%s: %w", msg, ErrAuthenticationFailed)
+		return &sanitizedError{msg: msg, err: ErrAuthenticationFailed}
 	}
 	if errors.Is(err, ErrMessageValidationFailed) {
-		return fmt.Errorf("%s: %w", msg, ErrMessageValidationFailed)
+		return &sanitizedError{msg: msg, err: ErrMessageValidationFailed}
 	}
 
 	return errors.New(msg)
@@ -280,7 +307,7 @@ func (s *ErrorSanitizer) SanitizeCommitmentError(sessionID string, participantID
 		msg = msgCommitmentValidationFailed
 	}
 
-	return fmt.Errorf("%s: %w", msg, sanitizedBase)
+	return &sanitizedError{msg: msg, err: sanitizedBase}
 }
 
 // SanitizeVerificationError creates a sanitized error for verification failures.
@@ -294,7 +321,7 @@ func (s *ErrorSanitizer) SanitizeVerificationError(operation string, baseErr err
 
 	msg := fmt.Sprintf("verification failed for %s", operation)
 	if sanitizedBase != nil {
-		return fmt.Errorf("%s: %w", msg, sanitizedBase)
+		return &sanitizedError{msg: msg, err: sanitizedBase}
 	}
 	return errors.New(msg)
 }

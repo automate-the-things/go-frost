@@ -3,14 +3,18 @@ package ciphersuite
 import (
 	"errors"
 	"strconv"
+	"strings"
 )
+
+// errorPrefix starts the text of every sentinel of this package.
+const errorPrefix = "ciphersuite: "
 
 // Errors reported when a ciphersuite identifier cannot be resolved. They are
 // sentinels so a caller can classify the failure with errors.Is without
 // depending on whichever lookup produced it.
 var (
 	// ErrUnknownCiphersuite is returned when an identifier names no ciphersuite.
-	ErrUnknownCiphersuite = errors.New("unknown ciphersuite")
+	ErrUnknownCiphersuite = errors.New("ciphersuite: unknown ciphersuite")
 
 	// ErrNotFIPSSelectable is returned when a ciphersuite is selected while
 	// the FIPS 140-3 module is enforcing approved-algorithm-only operation
@@ -19,7 +23,7 @@ var (
 	//
 	// The converse does not hold: no FROST suite is FIPS-compliant, since
 	// FROST is not an approved signature scheme. See suites.FIPSSelectable.
-	ErrNotFIPSSelectable = errors.New("ciphersuite is not selectable under FIPS 140-3 enforcement")
+	ErrNotFIPSSelectable = errors.New("ciphersuite: ciphersuite is not selectable under FIPS 140-3 enforcement")
 )
 
 // LookupError reports a failure to resolve a ciphersuite identifier. It keeps
@@ -35,8 +39,10 @@ type LookupError struct {
 	Err error
 }
 
+// Error returns the identifier and the reason. The text names the package once,
+// so the prefix of the reason is left out.
 func (e *LookupError) Error() string {
-	return "ciphersuite " + strconv.Quote(e.ID) + ": " + e.Err.Error()
+	return "ciphersuite " + strconv.Quote(e.ID) + ": " + strings.TrimPrefix(e.Err.Error(), errorPrefix)
 }
 
 func (e *LookupError) Unwrap() error {

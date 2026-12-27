@@ -583,6 +583,90 @@ func TestErrorIdentity(t *testing.T) {
 	}
 }
 
+// TestErrorText pins the text of every error value: the package name, a colon
+// and the message.
+func TestErrorText(t *testing.T) {
+	tests := []struct {
+		err  error
+		want string
+	}{
+		{ErrCommitmentReused, "security: commitment reused - CRITICAL security violation"},
+		{ErrInvalidSession, "security: invalid session ID"},
+		{ErrSessionExpired, "security: session expired"},
+		{ErrParticipantNotFound, "security: participant not found"},
+		{ErrInvalidCommitmentData, "security: invalid commitment data"},
+		{ErrMessageTooLarge, "security: message size exceeds maximum allowed"},
+		{ErrMessageValidationFailed, "security: message validation failed"},
+		{ErrAuthenticationFailed, "security: participant authentication failed"},
+		{ErrParticipantExcluded, "security: participant is excluded due to misbehavior"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			if got := tt.err.Error(); got != tt.want {
+				t.Errorf("Error() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestErrorSanitizer_Text pins the text of sanitized errors. The package prefix
+// appears once, also when the message and the kept sentinel both carry it.
+func TestErrorSanitizer_Text(t *testing.T) {
+	s := NewErrorSanitizer(DefaultProductionErrorConfig())
+	const validation = "message validation failed"
+
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			"kept sentinel",
+			s.Sanitize(ErrMessageValidationFailed),
+			"security: " + validation + ": " + validation,
+		},
+		{
+			"kept sentinel with details",
+			s.Sanitize(fmt.Errorf("details: %w", ErrMessageValidationFailed)),
+			"details: security: " + validation + ": " + validation,
+		},
+		{
+			"dropped sentinel",
+			s.Sanitize(ErrParticipantNotFound),
+			"security: participant not found",
+		},
+		{
+			"commitment",
+			s.SanitizeCommitmentError("session-1", 7, ErrMessageValidationFailed),
+			"commitment validation failed for participant 7: security: " + validation + ": " + validation,
+		},
+		{
+			"verification",
+			s.SanitizeVerificationError("op", ErrParticipantNotFound),
+			"verification failed for op: security: participant not found",
+		},
+		{
+			"verification without cause",
+			s.SanitizeVerificationError("op", nil),
+			"verification failed for op",
+		},
+		{
+			"commitment without cause",
+			s.SanitizeCommitmentError("session-1", 7, nil),
+			"commitment validation failed for participant 7",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.err.Error(); got != tt.want {
+				t.Errorf("Error() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 // Benchmark tests to ensure sanitization doesn't have excessive overhead
 func BenchmarkErrorSanitizer_Production(b *testing.B) {
 	sanitizer := NewErrorSanitizer(DefaultProductionErrorConfig())
