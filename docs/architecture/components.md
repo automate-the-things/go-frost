@@ -1,6 +1,6 @@
 # go-frost Architecture Design Summary
 
-> **Status: REFERENCE** · Last verified: 2026-12-23
+> **Status: REFERENCE** · Last verified: 2026-12-27
 > As-built component summary of go-frost. Package paths are relative to the repository root.
 
 ## Overview
@@ -20,7 +20,6 @@ go-frost implements RFC 9591 FROST (Flexible Round-Optimized Schnorr Threshold) 
 
 **Design Decisions**:
 - Interface-based design allows multiple group implementations (Ed25519, Ed448, ristretto255, P-256, secp256k1)
-- No `unsafe` in the library packages (only the `cmd/libfrost` C bindings use it)
 - Fixed-length serialization for each group
 
 ### Layer 2: Ciphersuite Abstraction (`pkg/frost/ciphersuite/`)
@@ -48,7 +47,7 @@ go-frost implements RFC 9591 FROST (Flexible Round-Optimized Schnorr Threshold) 
 **Purpose**: Protocol helper functions
 
 **Key Components**:
-- `NonceGenerator`: Nonce generation (RFC 9591 Section 4.1)
+- `NonceGenerator`: Nonce generation (RFC 9591 Section 4.1). The signing layer does not use it; `Participant.RoundOne` generates its own nonces
 - `PolynomialHelper`: Polynomial operations (evaluate, interpolate)
 - `BindingFactorComputer`: Compute binding factors per RFC 9591
 - `GroupCommitmentComputer`: Aggregate participant commitments
@@ -189,7 +188,8 @@ Where each part of the RFC is implemented:
 |---|---|
 | Prime-order group (Section 3.1) | `pkg/frost/group/` |
 | Hash functions (Section 3.2), ciphersuites (Section 6) | `pkg/frost/ciphersuite/` |
-| Nonce generation (4.1), polynomials (4.2), list operations (4.3), binding factors (4.4), group commitment (4.5), signature challenge (4.6) | `pkg/frost/helpers/` |
+| Nonce generation (4.1) | `pkg/frost/signing/` (`RoundOne`), `pkg/frost/helpers/` (`NonceGenerator`) |
+| Polynomials (4.2), list operations (4.3), binding factors (4.4), group commitment (4.5), signature challenge (4.6) | `pkg/frost/helpers/` |
 | Two-round signing protocol (Section 5) | `pkg/frost/signing/` |
 | Trusted dealer key generation (Appendix C), VSS (Appendix C.2) | `pkg/frost/keygen/` |
 

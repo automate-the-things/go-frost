@@ -1,6 +1,6 @@
 # Security
 
-> **Status: NORMATIVE** · Scope: applications that use go-frost · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: applications that use go-frost · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 This page lists what an application must do to use go-frost safely, and links to the page that explains each point. go-frost is an alpha version, and no security audit of it is recorded in this repository.

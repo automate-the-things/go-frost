@@ -1,6 +1,6 @@
 # Error sanitization
 
-> **Status: NORMATIVE** · Scope: go-frost error sanitization and message validation · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: go-frost error sanitization and message validation · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 The `security` package can redact key material from error text and can check a message before it is signed. The library does neither for you: signing, key generation and the `frost` command do not call `security.SanitizeError` or any `MessageValidator`. Call them where an error leaves your process and where a message enters it.

@@ -1,6 +1,6 @@
 # Identifiable abort
 
-> **Status: NORMATIVE** · Scope: identifiable abort in `pkg/frost/signing`, `pkg/frost/security` and `pkg/frost/service` · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: identifiable abort in `pkg/frost/signing`, `pkg/frost/security` and `pkg/frost/service` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 A signing session either yields a valid signature or aborts. The abort is identifiable when the caller learns which participant sent an invalid signature share ([RFC 9591](../reference/rfc9591.txt) §5.4).
