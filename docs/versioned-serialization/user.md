@@ -1,6 +1,6 @@
 # Versioned serialization
 
-> **Status: NORMATIVE** · Scope: the byte format of `pkg/frost/serialization` · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: the byte format of `pkg/frost/serialization` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 `serialization.Serializer` turns protocol values into bytes, so that you can send them to another machine or store them. It also turns the bytes back into values.
