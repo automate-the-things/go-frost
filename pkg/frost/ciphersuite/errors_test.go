@@ -42,3 +42,53 @@ func TestErrorIdentity(t *testing.T) {
 		})
 	}
 }
+
+// TestErrorText pins the text of every error value: the package name, a colon
+// and the message.
+func TestErrorText(t *testing.T) {
+	tests := []struct {
+		err  error
+		want string
+	}{
+		{ErrUnknownCiphersuite, "ciphersuite: unknown ciphersuite"},
+		{ErrNotFIPSSelectable, "ciphersuite: ciphersuite is not selectable under FIPS 140-3 enforcement"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			if got := tt.err.Error(); got != tt.want {
+				t.Errorf("Error() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestLookupError_Error checks that the text names the package once, and that
+// the text of a reason from elsewhere is kept as it is.
+func TestLookupError_Error(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			"unknown",
+			NewLookupError("some-id", ErrUnknownCiphersuite),
+			`ciphersuite "some-id": unknown ciphersuite`,
+		},
+		{
+			"not selectable",
+			NewLookupError("some-id", ErrNotFIPSSelectable),
+			`ciphersuite "some-id": ciphersuite is not selectable under FIPS 140-3 enforcement`,
+		},
+		{"other reason", NewLookupError("some-id", errors.New("other: reason")), `ciphersuite "some-id": other: reason`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.err.Error(); got != tt.want {
+				t.Errorf("Error() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

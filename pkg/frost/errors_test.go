@@ -19,7 +19,7 @@ func TestParameterError_Error(t *testing.T) {
 				Reason:    "must be greater than zero",
 				Err:       ErrInvalidThreshold,
 			},
-			expected: "parameter threshold is invalid: must be greater than zero: invalid threshold",
+			expected: "parameter threshold is invalid: must be greater than zero: frost: invalid threshold",
 		},
 		{
 			name: "without wrapped error",
@@ -137,7 +137,7 @@ func TestParticipantError_Error(t *testing.T) {
 				Reason:     "not found",
 				Err:        ErrInvalidParticipant,
 			},
-			expected: "participant 5: not found: invalid participant",
+			expected: "participant 5: not found: frost: invalid participant",
 		},
 		{
 			name: "without wrapped error",
@@ -255,7 +255,7 @@ func TestVerificationError_Error(t *testing.T) {
 				Reason:    "invalid proof",
 				Err:       ErrInvalidSignatureShare,
 			},
-			expected: "verification failed for signature share: invalid proof: invalid signature share",
+			expected: "verification failed for signature share: invalid proof: frost: invalid signature share",
 		},
 		{
 			name: "without wrapped error",
@@ -479,7 +479,7 @@ func TestSignatureShareError_Error(t *testing.T) {
 		{
 			name:     "no culprits, with wrapped error",
 			err:      NewSignatureShareError(nil, "verification failed", ErrInvalidSignatureShare),
-			contains: "invalid signature share: verification failed: invalid signature share",
+			contains: "invalid signature share: verification failed: frost: invalid signature share",
 		},
 		{
 			name:     "single culprit, no wrapped error",
@@ -489,7 +489,7 @@ func TestSignatureShareError_Error(t *testing.T) {
 		{
 			name:     "single culprit, with wrapped error",
 			err:      NewSignatureShareError([]Identifier{5}, "bad proof", ErrInvalidSignatureShare),
-			contains: "invalid signature share from participant 5: bad proof: invalid signature share",
+			contains: "invalid signature share from participant 5: bad proof: frost: invalid signature share",
 		},
 		{
 			name:     "multiple culprits, no wrapped error",
@@ -499,7 +499,7 @@ func TestSignatureShareError_Error(t *testing.T) {
 		{
 			name:     "multiple culprits, with wrapped error",
 			err:      NewSignatureShareError([]Identifier{1, 2}, "verification failed", ErrInvalidSignatureShare),
-			contains: "invalid signature shares from 2 participants: verification failed: invalid signature share",
+			contains: "invalid signature shares from 2 participants: verification failed: frost: invalid signature share",
 		},
 	}
 
@@ -579,7 +579,7 @@ func TestProofOfKnowledgeError_Error(t *testing.T) {
 		{
 			name:     "with wrapped error",
 			err:      NewProofOfKnowledgeError(Identifier(3), "commitment mismatch", ErrInvalidCommitment),
-			expected: "invalid proof of knowledge from participant 3: commitment mismatch: invalid commitment",
+			expected: "invalid proof of knowledge from participant 3: commitment mismatch: frost: invalid commitment",
 		},
 		{
 			name:     "without wrapped error",
@@ -634,7 +634,7 @@ func TestSecretShareError_Error(t *testing.T) {
 		{
 			name:     "with wrapped error",
 			err:      NewSecretShareError(Identifier(4), "polynomial mismatch", ErrInvalidKeyShare),
-			expected: "invalid secret share from participant 4: polynomial mismatch: invalid key share",
+			expected: "invalid secret share from participant 4: polynomial mismatch: frost: invalid key share",
 		},
 		{
 			name:     "without wrapped error",
@@ -822,6 +822,45 @@ func TestErrorTypeIdentity(t *testing.T) {
 				if got := target.as(tt.err); got != want {
 					t.Errorf("errors.As(err, %s) = %v, want %v", target.name, got, want)
 				}
+			}
+		})
+	}
+}
+
+// TestErrorText pins the text of every error value: the package name, a colon
+// and the message.
+func TestErrorText(t *testing.T) {
+	tests := []struct {
+		err  error
+		want string
+	}{
+		{ErrInvalidParameters, "frost: invalid parameters"},
+		{ErrInvalidParticipant, "frost: invalid participant"},
+		{ErrInvalidCommitment, "frost: invalid commitment"},
+		{ErrInvalidSignatureShare, "frost: invalid signature share"},
+		{ErrInvalidSignature, "frost: invalid signature"},
+		{ErrInvalidThreshold, "frost: invalid threshold"},
+		{ErrInsufficientParticipants, "frost: insufficient participants"},
+		{ErrDuplicateParticipant, "frost: duplicate participant"},
+		{ErrInvalidKeyShare, "frost: invalid key share"},
+		{ErrInvalidPolynomial, "frost: invalid polynomial"},
+		{ErrDeserializationFailed, "frost: deserialization failed"},
+		{ErrSerializationFailed, "frost: serialization failed"},
+		{ErrIdentityElement, "frost: identity element not allowed"},
+		{ErrZeroScalar, "frost: zero scalar not allowed"},
+		{ErrInvalidNonce, "frost: invalid nonce"},
+		{ErrInvalidBindingFactor, "frost: invalid binding factor"},
+		{ErrInvalidGroupCommitment, "frost: invalid group commitment"},
+		{ErrInvalidChallenge, "frost: invalid challenge"},
+		{ErrUnsortedCommitments, "frost: commitment list must be sorted by identifier"},
+		{ErrEmptyCommitmentList, "frost: commitment list cannot be empty"},
+		{ErrInvalidConfiguration, "frost: invalid configuration"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			if got := tt.err.Error(); got != tt.want {
+				t.Errorf("Error() = %q, want %q", got, tt.want)
 			}
 		})
 	}
