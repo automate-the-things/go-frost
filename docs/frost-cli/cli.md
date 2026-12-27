@@ -166,11 +166,14 @@ frost commit --keys participant-1.json --id 1
 Send the commitment file to the coordinator. It holds `identifier`,
 `hiding_commitment` and `binding_commitment`.
 
-`commit` replaces an existing commitment file, but it never overwrites a nonces
-file. If the `--nonces` path exists, it exits 1 and changes nothing: delete the old
-file once its signing round is finished or abandoned, or choose another path.
-`--output` and `--nonces` must be different files. If the commitment cannot be
-written, `commit` removes the nonces file it created.
+`commit` replaces an existing commitment file only once the new one and its nonces
+are written, so a failed write leaves the old one as it was. It needs write access
+to the directory of the commitment file. It never overwrites a nonces file. If the
+`--nonces` path exists, it exits 1 and changes nothing: delete the old file once its
+signing round is finished or abandoned, or choose another path. `--output` and
+`--nonces` must be different files. If the commitment cannot be written, `commit`
+removes the nonces file it created. If another process replaces either file while
+`commit` runs, it exits 1; do not share a commitment from a run that failed.
 
 **The nonces file is secret.** The participant must:
 

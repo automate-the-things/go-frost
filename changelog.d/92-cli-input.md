@@ -7,6 +7,7 @@
   number
 - **`frost commit`** (#92) writes the nonces file before the commitment file,
   so a failed run no longer leaves a commitment without its nonces. When the
-  commitment cannot be written, the nonces file the run created is removed. An
-  existing nonces file is refused, never overwritten, and `--output` and
-  `--nonces` must be different files
+  commitment cannot be written, the nonces file the run created is removed and
+  an earlier commitment file is left as it was. An existing nonces file is
+  refused, never overwritten, and `--output` and `--nonces` must be different
+  files
