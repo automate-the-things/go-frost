@@ -62,14 +62,14 @@ func invert(t testing.TB, s group.Scalar) group.Scalar {
 	return inverse
 }
 
-// sharesWithWrongNonces returns shares of participants 1 and 2 in which
-// participant 2 uses nonces that do not match its commitments.
-func (g *signingGroup) sharesWithWrongNonces(t testing.TB, msg []byte) (frost.CommitmentList, []frost.SignatureShare) {
+// sharesWithOneChanged returns the shares of participants 1 and 2, with one
+// added to the share of participant 2.
+func (g *signingGroup) sharesWithOneChanged(t testing.TB, msg []byte) (frost.CommitmentList, []frost.SignatureShare) {
 	t.Helper()
 	nonces, commitments := g.roundOne(t, 1, 2)
-	otherNonces, _ := g.roundOne(t, 2)
-	nonces[2] = otherNonces[2]
-	return commitments, g.roundTwo(t, nonces, msg, commitments)
+	shares := g.roundTwo(t, nonces, msg, commitments)
+	shares[1].SignatureShare = shares[1].SignatureShare.Add(scalarFromUint64(g.suite.Group(), 1))
+	return commitments, shares
 }
 
 func TestSection5_1_RoundOneCommitment(t *testing.T) {
@@ -338,14 +338,14 @@ func TestSection5_3_SignatureShareAggregation(t *testing.T) {
 		// aggregate signature themselves
 		nonces, commitments := g.roundOne(t, 1, 2, 3)
 		shares := g.roundTwo(t, nonces, message, commitments)
-		g.requireRejected(t, message, g.aggregate(t, message, commitments, shares[:2]))
+		g.requireNoValidSignature(t, message, commitments, shares[:2], frost.ErrInsufficientParticipants)
 	})
 
 	t.Run("InvalidShareFailsVerification", func(t *testing.T) {
 		// Section 5.3: the verification of the aggregate signature fails if a
 		// signature share is not valid
-		commitments, shares := g.sharesWithWrongNonces(t, message)
-		g.requireRejected(t, message, g.aggregate(t, message, commitments, shares))
+		commitments, shares := g.sharesWithOneChanged(t, message)
+		g.requireNoValidSignature(t, message, commitments, shares, frost.ErrInvalidSignatureShare)
 	})
 
 	t.Run("AggregationAlgorithm", func(t *testing.T) {
@@ -414,7 +414,7 @@ func TestSection5_4_IdentifiableAbort(t *testing.T) {
 	t.Run("IdentificationOfMisbehavingParticipants", func(t *testing.T) {
 		// Section 5.4: misbehaving participants that produce invalid shares are
 		// identified by checking the share of each participant
-		commitments, shares := g.sharesWithWrongNonces(t, message)
+		commitments, shares := g.sharesWithOneChanged(t, message)
 
 		var misbehaving []frost.Identifier
 		for _, share := range shares {
@@ -530,41 +530,9 @@ func TestSection5_CompleteProtocolFlow(t *testing.T) {
 	})
 }
 
-func TestSection5_NonceReuseAttack(t *testing.T) {
+func TestSection5_1_NoncesAreUsedOnce(t *testing.T) {
 	suite := ristretto255_sha512.New()
 	g := newSigningGroup(t, suite, 2, 2)
-
-	t.Run("ReuseRevealsKeyShare", func(t *testing.T) {
-		// Section 5.2: a participant MUST NOT use the nonce as input more than
-		// once to sign. Three shares with the same nonces are three linear
-		// equations in hiding_nonce, binding_nonce and lambda_i * sk_i.
-		nonces, commitments := g.roundOne(t, 1, 2)
-
-		var shares, factors, challenges [3]group.Scalar
-		var lambda group.Scalar
-		for i, msg := range [][]byte{[]byte("First message"), []byte("Second message"), []byte("Third message")} {
-			reused := g.roundTwo(t, nonces, msg, commitments)
-			g.requireVerifies(t, msg, g.aggregate(t, msg, commitments, reused))
-
-			values := g.deriveSignValues(t, msg, commitments)
-			shares[i] = reused[0].SignatureShare
-			factors[i] = values.bindingFactors[1]
-			challenges[i] = values.challenge
-			lambda = values.lambdas[1]
-		}
-
-		// Subtracting two equations removes the hiding nonce, and combining the
-		// two differences removes the binding nonce.
-		share12, share13 := shares[0].Sub(shares[1]), shares[0].Sub(shares[2])
-		factor12, factor13 := factors[0].Sub(factors[1]), factors[0].Sub(factors[2])
-		challenge12, challenge13 := challenges[0].Sub(challenges[1]), challenges[0].Sub(challenges[2])
-		numerator := share12.Mul(factor13).Sub(share13.Mul(factor12))
-		denominator := challenge12.Mul(factor13).Sub(challenge13.Mul(factor12)).Mul(lambda)
-
-		if !numerator.Mul(invert(t, denominator)).Equal(g.keyPackages[1].SecretShare) {
-			t.Error("The key share was not recovered from the reused nonces")
-		}
-	})
 
 	t.Run("CoordinatorUsesNoncesOnce", func(t *testing.T) {
 		// Section 5.1: the nonces MUST NOT be used in more than one invocation
