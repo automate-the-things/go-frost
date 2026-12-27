@@ -1,6 +1,6 @@
 # Reference Documents
 
-> **Status: REFERENCE** · Last verified: 2026-12-23
+> **Status: REFERENCE** · Last verified: 2026-12-27
 > The published documents go-frost is built from, kept here for reference.
 > They belong to their authors; this index says which code follows them.
 

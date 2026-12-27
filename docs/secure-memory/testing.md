@@ -1,6 +1,6 @@
 # Timing tests
 
-> **Status: NORMATIVE** · Scope: `test/rfc/section7_1_sidechannel_test.go` · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: `test/rfc/section7_1_sidechannel_test.go` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 The timing tests look for a relation between secret data and running time. They measure two groups of inputs and compare the means with Welch's t-test. A pass means that this run found no large difference. It does not prove that an operation is constant-time.
@@ -16,7 +16,10 @@ Run them on an idle machine and repeat a failed run before you act on it: other 
 | Target | Timing tests | Notes |
 |---|---|---|
 | `make test-rfc` | Only the two that ignore `-short` | Uses the race detector |
-| `make test-rfc-full` | All | Uses the race detector, which changes timings. Prefer the command above |
+| `make test-rfc-full` | All | Uses the race detector |
+| `make coverage-rfc` | All | Uses the race detector. Prints no coverage figure if a test fails |
+
+The race detector changes timings. With it, `TestScalarEqualityTiming` can fail on a machine where the command above passes. Use the command above to judge a result.
 
 CI does not run the timing tests.
 
@@ -26,7 +29,7 @@ CI does not run the timing tests.
 |---|---|---|
 | `TestScalarMultiplicationTiming` | `ScalarMult` with three groups of random scalars | Yes |
 | `TestScalarBaseMultiplicationTiming` | `ScalarBaseMult` with two groups of random scalars | Yes |
-| `TestNonceGenerationTiming` | Nonce generation in two groups of runs | No |
+| `TestNonceGenerationTiming` | Nonce generation with two groups of random secrets | No |
 | `TestSignatureShareVerificationTiming` | Verification of valid and invalid shares | Yes |
 | `TestScalarEqualityTiming` | `Equal` on equal and unequal scalars | Yes |
 | `TestElementEqualityTiming` | `Equal` on equal and unequal elements | Yes |
@@ -34,7 +37,7 @@ CI does not run the timing tests.
 
 ## When a test fails
 
-Each group has 2,000 samples, taken after 200 warm-up runs. A test fails when the absolute t-statistic is above 5.0. There are two exceptions:
+Each group has 2,000 samples, taken after 200 warm-up runs (1,000 in `TestScalarEqualityTiming`). A test fails when the absolute t-statistic is above 5.0. There are two exceptions:
 
 - `TestHashOperationTiming` only logs its result. It never fails.
 - `TestScalarEqualityTiming` does not fail when the t-statistic is above 5.0 and the means differ by less than 5 ns. It logs a note instead. Such a run is over the threshold: read the log, and do not count it as evidence of constant time.
