@@ -3,13 +3,19 @@
 package transport
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
@@ -384,4 +390,93 @@ func TestNodeStop(t *testing.T) {
 	if err := node.checkHealth(t.Context()); !errors.Is(err, syscall.ECONNREFUSED) {
 		t.Errorf("Expected a refused connection after Stop, got: %v", err)
 	}
+}
+
+// TestResponseSizeLimit tests that a response of the maximum size is read, and that a longer one is an error even
+// if the part within the limit can be decoded.
+func TestResponseSizeLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+		want error
+	}{
+		{"exactly the limit", maxResponseSize, nil},
+		{"one byte more", maxResponseSize + 1, errResponseTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer := []byte(`{"valid":true}`)
+			answer = append(answer, bytes.Repeat([]byte(" "), tc.size-len(answer))...)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if _, err := w.Write(answer); err != nil {
+					t.Errorf("write answer: %v", err)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			c := &cluster{suite: ristretto255_sha512.New(), minSigners: 2}
+			coordinator := c.coordinator(t, map[frost.Identifier]string{1: server.Listener.Addr().String()})
+			resp, err := post[VerifyResponse](t.Context(), coordinator, 1, "verify", VerifyRequest{})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Expected error %v, got: %v", tc.want, err)
+			}
+			if resp.Valid != (tc.want == nil) {
+				t.Errorf("Unexpected decoded response: %+v", resp)
+			}
+		})
+	}
+}
+
+// TestVerifySignatureBadInput tests that an unknown participant and an incomplete signature are errors.
+func TestVerifySignatureBadInput(t *testing.T) {
+	c := startCluster(t, 2, 3, 1, 2)
+	coordinator := c.coordinator(t, addrsOf(c.nodes...))
+	message := []byte("message")
+	signature := signAndVerify(t, coordinator, []frost.Identifier{1, 2}, 1, message)
+
+	for _, tc := range []struct {
+		name        string
+		participant frost.Identifier
+		signature   frost.Signature
+		want        string
+	}{
+		{"unknown participant, zero-value signature", 9, frost.Signature{}, "no address found for participant 9"},
+		{"R missing", 1, frost.Signature{Z: signature.Z}, "signature has no R"},
+		{"Z missing", 1, frost.Signature{R: signature.R}, "signature has no Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			valid, err := coordinator.VerifySignature(tc.participant, message, tc.signature)
+			if valid || err == nil || err.Error() != tc.want {
+				t.Errorf("Expected error %q, got: valid=%t, error %v", tc.want, valid, err)
+			}
+		})
+	}
+}
+
+// TestCollectCancelsAndWaits tests that a failed request cancels the others, and that collect returns only after
+// they have ended. In the synctest bubble a request that is never canceled is a deadlock, which fails the test.
+func TestCollectCancelsAndWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		errFailed := errors.New("request failed")
+		running := make(chan struct{})
+		var ended atomic.Bool
+
+		_, err := collect([]frost.Identifier{1, 2}, func(ctx context.Context, id frost.Identifier) (int, error) {
+			if id == 2 {
+				<-running
+				return 0, errFailed
+			}
+			close(running)
+			<-ctx.Done()
+			// Give a collect that does not wait the time to return before this request ends.
+			synctest.Wait()
+			ended.Store(true)
+			return 0, ctx.Err()
+		})
+		if !ended.Load() {
+			t.Error("collect returned before the canceled request had ended")
+		}
+		if !errors.Is(err, errFailed) {
+			t.Errorf("Expected the error of the failed request, got: %v", err)
+		}
+	})
 }

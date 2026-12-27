@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,13 @@ import (
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
 	"github.com/jeremyhahn/go-frost/pkg/frost/signing"
 )
+
+// maxResponseSize is the largest response body, in bytes, that a coordinator accepts. The largest answer of this
+// protocol is one of round 1, with a session ID and two commitments. It stays below 1 KiB.
+const maxResponseSize = 64 << 10
+
+// errResponseTooLarge reports a response body of more than maxResponseSize bytes.
+var errResponseTooLarge = fmt.Errorf("response is longer than %d bytes", maxResponseSize)
 
 // NetworkCoordinator orchestrates distributed FROST signing over HTTP.
 type NetworkCoordinator struct {
@@ -129,12 +137,23 @@ func (nc *NetworkCoordinator) collectSignatureShares(
 	})
 }
 
-// VerifySignature verifies a signature by querying a node.
+// VerifySignature verifies a signature by querying a node. An unknown participant and a signature without R or Z
+// are errors, and no request is sent for them.
 func (nc *NetworkCoordinator) VerifySignature(
 	participantID frost.Identifier,
 	message []byte,
 	signature frost.Signature,
 ) (bool, error) {
+	if _, err := nc.addrOf(participantID); err != nil {
+		return false, err
+	}
+	if signature.R == nil {
+		return false, errors.New("signature has no R")
+	}
+	if signature.Z == nil {
+		return false, errors.New("signature has no Z")
+	}
+
 	resp, err := post[VerifyResponse](context.Background(), nc, participantID, "verify", VerifyRequest{
 		Message:        message,
 		SignatureR:     signature.R.Bytes(),
@@ -142,6 +161,15 @@ func (nc *NetworkCoordinator) VerifySignature(
 		GroupPublicKey: nc.groupPublicKey,
 	})
 	return resp.Valid, err
+}
+
+// addrOf returns the address of a participant node.
+func (nc *NetworkCoordinator) addrOf(participantID frost.Identifier) (string, error) {
+	addr, exists := nc.nodeAddrs[participantID]
+	if !exists {
+		return "", fmt.Errorf("no address found for participant %d", participantID)
+	}
+	return addr, nil
 }
 
 // collect calls request for all participants concurrently and returns the results in the order of participantIDs.
@@ -178,7 +206,7 @@ func collect[T any](
 }
 
 // post sends req as JSON to an endpoint of a participant node and decodes the JSON response.
-// The client's timeout bounds the whole exchange.
+// The client's timeout bounds the whole exchange. A response of more than maxResponseSize bytes is an error.
 func post[T any](
 	ctx context.Context,
 	nc *NetworkCoordinator,
@@ -192,9 +220,9 @@ func post[T any](
 		return zero, fmt.Errorf("participant %d /%s: %s: %w", participantID, endpoint, action, err)
 	}
 
-	addr, exists := nc.nodeAddrs[participantID]
-	if !exists {
-		return result, fmt.Errorf("no address found for participant %d", participantID)
+	addr, err := nc.addrOf(participantID)
+	if err != nil {
+		return result, err
 	}
 
 	body, err := json.Marshal(req)
@@ -213,7 +241,11 @@ func post[T any](
 	if err != nil {
 		return fail("send request", err)
 	}
-	respBody, err := io.ReadAll(resp.Body)
+	// One byte more than the limit tells an answer that is too long from one of exactly the limit.
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
+	if err == nil && len(respBody) > maxResponseSize {
+		err = errResponseTooLarge
+	}
 	if closeErr := resp.Body.Close(); err == nil {
 		err = closeErr
 	}
