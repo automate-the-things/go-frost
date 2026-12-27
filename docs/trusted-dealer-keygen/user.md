@@ -1,6 +1,6 @@
 # Trusted dealer key generation
 
-> **Status: NORMATIVE** · Scope: key generation, share checks and recovery with `pkg/frost/keygen` · Last verified: 2026-12-24
+> **Status: NORMATIVE** · Scope: key generation, share checks and recovery with `pkg/frost/keygen` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 A trusted dealer creates the group secret, splits it into shares and gives one share to each participant. The method is described in [RFC 9591](../reference/rfc9591.txt), Appendix C.

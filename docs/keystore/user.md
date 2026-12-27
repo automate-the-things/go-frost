@@ -1,6 +1,6 @@
 # Keystore
 
-> **Status: NORMATIVE** · Scope: `pkg/frost/keystore` · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: `pkg/frost/keystore` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 The keystore saves FROST key packages and group public keys, and loads them
@@ -315,7 +315,7 @@ that of the error you look for, for example `keystore.ErrStorageBackend.Op`.
 
 | Error | Cause | Action |
 |-------|-------|--------|
-| `group is required`, `storage backend is required` | `Config` is incomplete (plain error) | Set `Group` and `Storage` |
+| `config is required`, `group is required`, `storage backend is required` | `Config` is nil or incomplete (plain error) | Set `Group` and `Storage` |
 | `public key is required` | `nil` group public key (plain error) | Pass the key |
 | `ErrAlreadyExists` | The ID is taken | Choose another ID, or delete the old entry on purpose |
 | `ErrInvalidKeyPackage` | `nil` package, or no secret share in it | Pass a complete key package |

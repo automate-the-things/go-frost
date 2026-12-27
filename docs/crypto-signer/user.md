@@ -1,6 +1,6 @@
 # Crypto signer
 
-> **Status: NORMATIVE** · Scope: Ed25519 keys that authenticate FROST messages, package `pkg/signer` · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: Ed25519 keys that authenticate FROST messages, package `pkg/signer` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 A participant signs its commitments and signature shares so that the receiver can tell who sent them. The `signer` package holds the key for that, either in software or behind Go's `crypto.Signer` interface, for example in a hardware module.
