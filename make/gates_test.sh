@@ -32,11 +32,12 @@ expect() {
   log="$dir/log"
   mkdir -p "$dir/path" "$dir/bin"
   : >"$log"
-  # go env GOPATH prints the case directory; any other go command does nothing.
+  # go env GOPATH prints the case directory; a go command that starts with $changed fails; any other does nothing.
   # shellcheck disable=SC2016 # The stub expands $1 and $2.
-  printf '#!/bin/sh\nif [ "$1 $2" = "env GOPATH" ]; then echo "%s"; fi\n' "$dir" >"$dir/path/go"
+  printf '#!/bin/sh\n[ "$1 $2" != "env GOPATH" ] || echo "%s"\ncase "$1 $2" in "%s"*) exit 1 ;; esac\n' \
+    "$dir" "${changed:--}" >"${dir:?}/path/go"
   chmod +x "$dir/path/go"
-  for tool in golangci-lint actionlint gosec govulncheck docker trivy; do
+  for tool in golangci-lint actionlint gosec govulncheck staticcheck docker trivy; do
     status=0
     if [ "$tool" = "$changed" ]; then
       [ "$state" != missing ] || continue
@@ -73,26 +74,41 @@ expect fail 'security, trivy reports a finding' security 'trivy fs' broken trivy
 expect fail 'trivy without trivy' trivy - missing trivy
 expect fail 'trivy-image without trivy' trivy-image - missing trivy
 expect fail 'trivy-image without docker' trivy-image - missing docker
+for target in lint gosec govulncheck staticcheck; do
+  for command in 'env GOBIN' 'env GOPATH' 'install '; do
+    expect fail "$target, go $command fails" "$target" - broken "$command"
+  done
+done
+for target in gosec govulncheck staticcheck; do
+  expect fail "$target reports a problem" "$target" "$target" broken "$target"
+done
 
-# installed_copy_runs <gobin|gopath> <target> <tool>...: the target runs the copies it installed.
-# gobin sets GOBIN; gopath leaves it empty and gives GOPATH two entries. Every other bin directory holds an old copy.
+# installed_copy_runs <gobin|argument|gopath> <directory name> <target> <tool>...: the target installs into the right
+# directory and runs the copies it installed. gobin sets GOBIN in the environment, argument on the make command line;
+# gopath leaves it empty and gives GOPATH two entries. Every other bin directory holds an old copy.
 installed_copy_runs() {
-  local layout="$1" target="$2" dir log bin gobin='' gopath old tool out ok=yes
-  shift 2
+  local layout="$1" name="$2" target="$3" top dir log bin gobin='' gopath old tool out installs='' ok=yes
+  local arguments=()
+  shift 3
   cases=$((cases + 1))
-  dir="$work/$cases"
-  log="$dir/log"
-  mkdir -p "$dir/path" "$dir/new" "$dir/gobin" "$dir/first/bin" "$dir/second/bin"
+  top="$work/$cases"
+  dir="$top/$name"
+  log="$top/log"
+  mkdir -p "$top/path" "$top/new" "$dir/gobin" "$dir/first/bin" "$dir/second/bin"
   : >"${log:?}"
-  bin="$dir/first/bin"
-  gopath="$dir/first:$dir/second"
-  if [ "$layout" = gobin ]; then
-    gopath="$dir/first"
-    gobin="$dir/gobin"
-    bin="$gobin"
-  fi
+  bin="$dir/gobin"
+  gopath="$dir/first"
+  case "$layout" in
+    gobin) gobin="$bin" ;;
+    argument) arguments=("GOBIN=${bin//\$/\$\$}") ;; # make expands $ in an argument
+    gopath)
+      bin="$dir/first/bin"
+      gopath="$dir/first:$dir/second"
+      ;;
+  esac
   for tool in "$@"; do
-    stub "$dir/new" "$tool" "$log" 0
+    installs+="install $bin"$'\n'
+    stub "$top/new" "$tool" "$log" 0
     for old in "$dir/gobin" "$dir/first/bin" "$dir/second/bin"; do
       [ "$old" != "$bin" ] || continue
       printf '#!/bin/sh\necho "old %s" >>"%s"\n' "$tool" "$log" >"${old:?}/${tool:?}"
@@ -100,52 +116,63 @@ installed_copy_runs() {
     done
   done
   # Like go: install writes to GOBIN, or to bin in the first GOPATH entry when GOBIN is empty.
-  cat >"${dir:?}/path/go" <<EOF
+  cat >"${top:?}/path/go" <<'EOF'
 #!/bin/sh
-case "\$1 \$2" in
-  'env GOBIN') echo "\$GOBIN" ;;
-  'env GOPATH') echo "$gopath" ;;
+case "$1 $2" in
+  'env GOBIN') printf '%s\n' "$GOBIN" ;;
+  'env GOPATH') printf '%s\n' "$GOPATH" ;;
   'install '*)
-    tool="\${2##*/}"
-    tool="\${tool%@*}"
-    "$(command -v cp)" "$dir/new/\$tool" "\${GOBIN:-$dir/first/bin}/\$tool"
+    dest="${GOBIN:-${GOPATH%%:*}/bin}"
+    tool="${2##*/}"
+    tool="${tool%@*}"
+    printf 'install %s\n' "$dest" >>"${STUB_TOP:?}/log"
+    cp "$STUB_TOP/new/$tool" "$dest/$tool"
     ;;
 esac
 EOF
-  chmod +x "$dir/path/go"
-  out="$(GOBIN="$gobin" PATH="$dir/path" "$make_bin" --no-print-directory -C "$repo_root" "$target" 2>&1)" || ok=no
+  chmod +x "$top/path/go"
+  ln -s "$(command -v cp)" "$top/path/cp"
+  out="$(GOBIN="$gobin" GOPATH="$gopath" STUB_TOP="$top" PATH="$top/path" "$make_bin" --no-print-directory \
+    -C "$repo_root" "$target" ${arguments[@]+"${arguments[@]}"} 2>&1)" || ok=no
   for tool in "$@"; do
     grep -q -- "^$tool" "$log" || ok=no
   done
   ! grep -q '^old ' "$log" || ok=no
+  [ "$(grep '^install ' "$log")" = "${installs%$'\n'}" ] || ok=no
   if [ "$ok" = yes ]; then
-    echo "ok: $target runs the copy it installed ($layout)"
+    echo "ok: $target runs the copy it installed ($layout, $name)"
   else
-    echo "FAIL: $target does not run the copy it installed ($layout); ran:"$'\n'"$(cat "$log")"$'\n'"$out" >&2
+    echo "FAIL: $target does not install to and run from $bin ($layout, $name); ran:"$'\n'"$(cat "$log")"$'\n'"$out" >&2
     failures=$((failures + 1))
   fi
 }
 
-for layout in gobin gopath; do
-  installed_copy_runs "$layout" lint golangci-lint actionlint
-  installed_copy_runs "$layout" gosec gosec
-  installed_copy_runs "$layout" govulncheck govulncheck
-  installed_copy_runs "$layout" staticcheck staticcheck
+# shellcheck disable=SC2016 # A literal $USER in a directory name.
+for name in plain 'a $USER "b'; do
+  for layout in gobin argument gopath; do
+    installed_copy_runs "$layout" "$name" lint golangci-lint actionlint
+    installed_copy_runs "$layout" "$name" gosec gosec
+    installed_copy_runs "$layout" "$name" govulncheck govulncheck
+    installed_copy_runs "$layout" "$name" staticcheck staticcheck
+  done
 done
 
-# A target that runs no installed tool must not ask go for the tool directory.
-mkdir -p "$work/lazy"
-stub "$work/lazy" go "$work/lazy/log" 0
-: >"${work:?}/lazy/log"
-if ! out="$(PATH="$work/lazy:$PATH" "$make_bin" -n --no-print-directory -C "$repo_root" test 2>&1)"; then
-  echo "FAIL: make -n test:"$'\n'"$out" >&2
-  failures=$((failures + 1))
-elif [ -s "$work/lazy/log" ]; then
-  echo "FAIL: make -n test runs: $(cat "$work/lazy/log")" >&2
-  failures=$((failures + 1))
-else
-  echo 'ok: make -n test does not resolve the tool directory'
-fi
+# A dry run must not run go.
+mkdir -p "$work/dry"
+stub "$work/dry" go "$work/dry/log" 0
+: >"${work:?}/dry/log"
+for target in test lint gosec govulncheck staticcheck; do
+  if ! out="$(PATH="$work/dry:$PATH" "$make_bin" -n --no-print-directory -C "$repo_root" "$target" 2>&1)"; then
+    echo "FAIL: make -n $target:"$'\n'"$out" >&2
+    failures=$((failures + 1))
+  elif [ -s "$work/dry/log" ]; then
+    echo "FAIL: make -n $target runs: $(cat "$work/dry/log")" >&2
+    failures=$((failures + 1))
+    : >"${work:?}/dry/log"
+  else
+    echo "ok: make -n $target does not run go"
+  fi
+done
 
 ci_yml="$repo_root/.github/workflows/ci.yml"
 version_re='^v[0-9]+\.[0-9]+\.[0-9]+$'
@@ -155,9 +182,13 @@ ci_version() {
   sed -nE "s/^ +$1: *['\"]?([^'\" ]*)['\"]? *\$/\1/p" "$ci_yml"
 }
 
+# The <module>@<version> of every pinned call.
+pins=()
+
 # pinned <target> <module path of the command> <version>: the target installs the tool at exactly this complete version.
 pinned() {
   local target="$1" module="$2" want="$3" out got
+  pins+=("$module@$want")
   if ! [[ "$want" =~ $version_re ]]; then
     echo "FAIL: $module: no complete version to compare with, got '$want'" >&2
     failures=$((failures + 1))
@@ -184,13 +215,42 @@ pinned govulncheck golang.org/x/vuln/cmd/govulncheck "$(ci_version GOVULNCHECK_V
 # ci.yml installs staticcheck @latest, so it names no version to read.
 pinned staticcheck honnef.co/go/tools/cmd/staticcheck v0.8.2
 
-# Any other target: no install line of the Makefile may name @latest.
-if grep -nE 'go (install|get|run) .*@latest' "$repo_root/Makefile" >&2; then
-  echo 'FAIL: the Makefile installs a tool @latest' >&2
-  failures=$((failures + 1))
-else
-  echo 'ok: the Makefile installs no tool @latest'
-fi
+# The one install that names no tool: deps-latest raises the requirements in go.mod.
+# shellcheck disable=SC2016 # Literal recipe text.
+pins+=('$m@$V')
+
+# unlisted_installs <makefile>: prints each <module>@<version> that the makefile gives to go install, get or run and
+# that is not in pins. Make expands the whole text of the makefile, so variables and called definitions are resolved.
+unlisted_installs() {
+  local probe="$work/probe.mk" text
+  {
+    echo 'define MAKEFILE_TEXT'
+    sed -e ':a' -e '/\\$/{N;s/\\\n/ /;ba' -e '}' "$1" | sed '/^[[:space:]]*#/d'
+    printf 'endef\n$(info $(MAKEFILE_TEXT))\n'
+  } >"${probe:?}"
+  text="$("$make_bin" -n --no-print-directory -C "$repo_root" -f "$1" -f "$probe" help)" || return 1
+  { grep -oE '\bgo +(install|get|run) [^;&|]*' <<<"$text" || true; } | tr -d "\"'" |
+    { grep -oE '[^[:space:]]+@[^[:space:]]*' || true; } | { grep -vxF -f <(printf '%s\n' "${pins[@]}") || true; }
+}
+
+# expect_unlisted <description> <makefile> <expected output>
+expect_unlisted() {
+  local got
+  got="$(unlisted_installs "$2")" || got='make failed'
+  if [ "$got" = "$3" ]; then
+    echo "ok: $1"
+  else
+    echo "FAIL: $1: installs outside the pinned list: '$got', want '$3'" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+expect_unlisted 'every install of the Makefile is pinned' "$repo_root/Makefile" ''
+cp "$repo_root/Makefile" "$work/added.mk"
+# shellcheck disable=SC2016 # Makefile text.
+printf '\nX_VERSION := latest\nadded:\n\t@go install \\\n\t  example.com/x@$(X_VERSION)\n\t$(GOCMD) run example.com/y@$(X_VERSION) .\n' \
+  >>"${work:?}/added.mk"
+expect_unlisted 'an added tool at latest is named' "$work/added.mk" $'example.com/x@latest\nexample.com/y@latest'
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed" >&2

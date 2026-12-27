@@ -17,8 +17,6 @@ pass() {
 
 # A parent make passes its command-line variables down through MAKEFLAGS.
 unset GO_BUILD_TAGS MAKEFLAGS MFLAGS
-# The lint and scan tools run from GOBIN; make -n never opens it.
-export GOBIN=/gobin
 
 # check <target> <command> <flag> <own tags> <arguments>
 # The dry run must print exactly "<command>[ <flag>=<own tags>,<GO_BUILD_TAGS>] <arguments>".
@@ -48,10 +46,10 @@ check() {
   check coverage 'go test' -tags '' '-race -coverprofile=./coverage/coverage.out -covermode=atomic ./pkg/...'
   check integration-test 'go test' -tags integration '-race -timeout 300s ./test/transport/'
   check vet 'go vet' -tags '' './pkg/...'
-  check lint '"/gobin/golangci-lint" run' --build-tags '' '--timeout=5m ./...'
-  check staticcheck '"/gobin/staticcheck"' -tags '' './...'
-  check security '"/gobin/gosec"' -tags '' '-quiet -exclude=G101,G104,G115,G304,G306,G404 ./...'
-  check security '"/gobin/govulncheck"' -tags '' './...'
+  check lint '"$dir/golangci-lint" run' --build-tags '' '--timeout=5m ./...'
+  check staticcheck '"$dir/staticcheck"' -tags '' './...'
+  check security '"$dir/gosec"' -tags '' '-quiet -exclude=G101,G104,G115,G304,G306,G404 ./...'
+  check security '"$dir/govulncheck"' -tags '' './...'
 }
 
 if [ "$failures" -gt 0 ]; then

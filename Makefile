@@ -223,40 +223,40 @@ GOSEC_VERSION := v2.30.0
 GOVULNCHECK_VERSION := v1.8.0
 STATICCHECK_VERSION := v0.8.2
 
-# Where the lint and scan tools are installed and run from: GOBIN, or bin in the first GOPATH entry when GOBIN is empty.
-# The first use runs the shell and keeps the result, so a target that uses no tool never asks go.
-TOOL_DIR_COMMAND = dir="$$(go env GOBIN)"; if [ -z "$$dir" ]; then dir="$$(go env GOPATH)"; dir="$${dir%%:*}/bin"; fi; echo "$$dir"
-TOOL_DIR = $(eval TOOL_DIR := $$(shell $$(TOOL_DIR_COMMAND)))$(TOOL_DIR)
+# $(call INSTALL_TOOL,<module>@<version>) && "$$dir/<tool>" ...: installs the tool, then runs that copy and prints its command.
+# dir is GOBIN, or bin in the first GOPATH entry when GOBIN is empty. The recipe's shell resolves it, so make never parses it.
+INSTALL_TOOL = dir="$$(go env GOBIN)" && if [ -z "$$dir" ]; then dir="$$(go env GOPATH)" && dir="$${dir%%:*}/bin"; fi && \
+	GOBIN="$$dir" go install $(1) && set -x
 
 .PHONY: lint
 ## lint: Run golangci-lint, and actionlint over .github/workflows
 lint:
 	@echo "Running linters..."
-	@GOBIN="$(TOOL_DIR)" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
-	"$(TOOL_DIR)/golangci-lint" run$(if $(TAG_LIST),$(space)--build-tags=$(TAG_LIST)) --timeout=5m ./...
-	@GOBIN="$(TOOL_DIR)" go install github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
-	"$(TOOL_DIR)/actionlint"
+	@$(call INSTALL_TOOL,github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)) && \
+	"$$dir/golangci-lint" run$(if $(TAG_LIST),$(space)--build-tags=$(TAG_LIST)) --timeout=5m ./...
+	@$(call INSTALL_TOOL,github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)) && \
+	"$$dir/actionlint"
 
 .PHONY: gosec
 ## gosec: Run security scanner
 gosec:
 	@echo "Running gosec security scanner..."
-	@GOBIN="$(TOOL_DIR)" go install github.com/securego/gosec/v2/cmd/gosec@$(GOSEC_VERSION)
-	"$(TOOL_DIR)/gosec"$(TAGS_FLAG) -quiet -exclude=G101,G104,G115,G304,G306,G404 ./...
+	@$(call INSTALL_TOOL,github.com/securego/gosec/v2/cmd/gosec@$(GOSEC_VERSION)) && \
+	"$$dir/gosec"$(TAGS_FLAG) -quiet -exclude=G101,G104,G115,G304,G306,G404 ./...
 
 .PHONY: govulncheck
 ## govulncheck: Check for known vulnerabilities
 govulncheck:
 	@echo "Running govulncheck..."
-	@GOBIN="$(TOOL_DIR)" go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
-	"$(TOOL_DIR)/govulncheck"$(TAGS_FLAG) ./...
+	@$(call INSTALL_TOOL,golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)) && \
+	"$$dir/govulncheck"$(TAGS_FLAG) ./...
 
 .PHONY: staticcheck
 ## staticcheck: Run staticcheck linter
 staticcheck:
 	@echo "Running staticcheck..."
-	@GOBIN="$(TOOL_DIR)" go install honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION)
-	"$(TOOL_DIR)/staticcheck"$(TAGS_FLAG) ./...
+	@$(call INSTALL_TOOL,honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION)) && \
+	"$$dir/staticcheck"$(TAGS_FLAG) ./...
 
 .PHONY: modverify
 ## modverify: Verify module integrity against go.sum
