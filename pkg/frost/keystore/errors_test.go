@@ -253,3 +253,92 @@ func TestKeystoreError_ErrorsIs(t *testing.T) {
 		t.Error("errors.Is should find wrapped base error")
 	}
 }
+
+// TestErrorIdentity pins errors.Is and errors.As for every error value of the
+// package. A value matches itself and no other. Wrap returns a new
+// KeystoreError, so its result matches the cause and not the receiver.
+func TestErrorIdentity(t *testing.T) {
+	operations := []struct {
+		name string
+		err  *KeystoreError
+	}{
+		{"ErrNotFound", ErrNotFound},
+		{"ErrAlreadyExists", ErrAlreadyExists},
+		{"ErrInvalidIdentifier", ErrInvalidIdentifier},
+		{"ErrInvalidGroupID", ErrInvalidGroupID},
+		{"ErrInvalidKeyID", ErrInvalidKeyID},
+		{"ErrSerializeScalar", ErrSerializeScalar},
+		{"ErrDeserializeScalar", ErrDeserializeScalar},
+		{"ErrSerializeElement", ErrSerializeElement},
+		{"ErrDeserializeElement", ErrDeserializeElement},
+		{"ErrMarshalJSON", ErrMarshalJSON},
+		{"ErrUnmarshalJSON", ErrUnmarshalJSON},
+		{"ErrStorageBackend", ErrStorageBackend},
+		{"ErrInvalidKeyPackage", ErrInvalidKeyPackage},
+		{"ErrInvalidMetadata", ErrInvalidMetadata},
+		{"ErrMissingSecretShare", ErrMissingSecretShare},
+		{"ErrProtectedMemory", ErrProtectedMemory},
+		{"ErrPlaintextSerialization", ErrPlaintextSerialization},
+	}
+	causes := []struct {
+		name string
+		err  error
+	}{
+		{"errEmptyPayload", errEmptyPayload},
+		{"errMalformedDocument", errMalformedDocument},
+		{"errShareSizeChanged", errShareSizeChanged},
+		{"errShareNotBase64", errShareNotBase64},
+		{"errJSONMalformed", errJSONMalformed},
+		{"errJSONMemberMissing", errJSONMemberMissing},
+		{"errJSONNotString", errJSONNotString},
+		{"errJSONEscapedValue", errJSONEscapedValue},
+		{"errJSONDuplicateMember", errJSONDuplicateMember},
+		{"errJSONEscapedKey", errJSONEscapedKey},
+	}
+
+	for _, op := range operations {
+		t.Run(op.name, func(t *testing.T) {
+			for _, target := range operations {
+				want := target.name == op.name
+				if got := errors.Is(op.err, target.err); got != want {
+					t.Errorf("errors.Is(err, %s) = %v, want %v", target.name, got, want)
+				}
+			}
+
+			for _, cause := range causes {
+				wrapped := op.err.Wrap(cause.err)
+				if errors.Is(wrapped, op.err) {
+					t.Errorf("wrapped %s: errors.Is matches the receiver", cause.name)
+				}
+				for _, target := range causes {
+					want := target.name == cause.name
+					if got := errors.Is(wrapped, target.err); got != want {
+						t.Errorf("wrapped %s: errors.Is(err, %s) = %v, want %v", cause.name, target.name, got, want)
+					}
+				}
+				var kErr *KeystoreError
+				if !errors.As(wrapped, &kErr) {
+					t.Fatalf("wrapped %s: errors.As(err, *KeystoreError) = false, want true", cause.name)
+				}
+				if kErr.Op != op.err.Op {
+					t.Errorf("wrapped %s: Op = %q, want %q", cause.name, kErr.Op, op.err.Op)
+				}
+			}
+		})
+	}
+
+	for _, cause := range causes {
+		t.Run(cause.name, func(t *testing.T) {
+			for _, target := range causes {
+				want := target.name == cause.name
+				if got := errors.Is(cause.err, target.err); got != want {
+					t.Errorf("errors.Is(err, %s) = %v, want %v", target.name, got, want)
+				}
+			}
+			var kErr *KeystoreError
+			if errors.As(cause.err, &kErr) {
+				t.Error("errors.As(err, *KeystoreError) = true, want false")
+			}
+		})
+	}
+}
