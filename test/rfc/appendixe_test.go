@@ -3,6 +3,7 @@ package rfc
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -24,15 +25,23 @@ type appendixEVector struct {
 	*testvectors.TestVector
 	section string
 	suite   ciphersuite.Ciphersuite
+	// participant2Share is "P2 participant_share". Participant 2 has a share of
+	// the key but does not sign.
+	participant2Share string
 }
 
 func appendixEVectors() []appendixEVector {
 	return []appendixEVector{
-		{testvectors.Ed25519SHA512Vector(), "E.1", ed25519_sha512.New()},
-		{testvectors.Ed448SHAKE256Vector(), "E.2", ed448_shake256.New()},
-		{testvectors.Ristretto255SHA512Vector(), "E.3", ristretto255_sha512.New()},
-		{testvectors.P256SHA256Vector(), "E.4", p256_sha256.New()},
-		{testvectors.Secp256k1SHA256Vector(), "E.5", secp256k1_sha256.New()},
+		{testvectors.Ed25519SHA512Vector(), "E.1", ed25519_sha512.New(),
+			"a91e66e012e4364ac9aaa405fcafd370402d9859f7b6685c07eed76bf409e80d"},
+		{testvectors.Ed448SHAKE256Vector(), "E.2", ed448_shake256.New(),
+			"2503d56c4f516444a45b080182b8a2ebbe4d9b2ab509f25308c88c0ea7ccdc44e2ef4fc4f63403a11b116372438a1e287265cadeff1fcb0700"},
+		{testvectors.Ristretto255SHA512Vector(), "E.3", ristretto255_sha512.New(),
+			"b06fc5eac20b4f6e1b271d9df2343d843e1e1fb03c4cbb673f2872d459ce6f01"},
+		{testvectors.P256SHA256Vector(), "E.4", p256_sha256.New(),
+			"8d8e787bef0ff6c2f494ca45f4dad198c6bee01212d6c84067159c52e1863ad5"},
+		{testvectors.Secp256k1SHA256Vector(), "E.5", secp256k1_sha256.New(),
+			"04f0feac2edcedc6ce1253b7fab8c86b856a797f44d83d82a385554e6e401984"},
 	}
 }
 
@@ -174,7 +183,11 @@ func TestAppendixE_3_Ristretto255SHA512(t *testing.T) {
 		signature = "fc45655fbc66bbffad654ea4ce5fdae253a49a64ace25d9adb62010dd9fb2555" +
 			"2164141787162e5b4cab915b4aa45d94655dbb9ed7c378a53b980a0be220a802"
 	)
-	v := appendixEVector{testvectors.Ristretto255SHA512Vector(), "E.3", ristretto255_sha512.New()}
+	v := appendixEVector{
+		TestVector: testvectors.Ristretto255SHA512Vector(),
+		section:    "E.3",
+		suite:      ristretto255_sha512.New(),
+	}
 	grp := v.suite.Group()
 
 	if v.Name != "FROST(ristretto255, SHA-512)" {
@@ -213,16 +226,25 @@ func TestAppendixE_IntermediateValues(t *testing.T) {
 	t.Run("ParticipantShares", func(t *testing.T) {
 		forEachVector(t, func(t *testing.T, v appendixEVector) {
 			grp := v.suite.Group()
-			if len(v.Participants) != v.NumParticipants {
-				t.Errorf("The vector has %d participants, want %d", len(v.Participants), v.NumParticipants)
+			for _, id := range v.ParticipantList {
+				if _, ok := v.Participants[id]; !ok {
+					t.Errorf("Participant %d of the participant list has no values", id)
+				}
 			}
 			polynomial := frost.Polynomial{Coefficients: []group.Scalar{decodeScalar(t, grp, v.GroupSecretKey)}}
 			for _, coefficient := range v.SharePolynomialCoefficients {
 				polynomial.Coefficients = append(polynomial.Coefficients, decodeScalar(t, grp, coefficient))
 			}
-			for id, p := range v.Participants {
-				share := helpers.NewPolynomialHelper(grp).Evaluate(polynomial, scalarFromUint64(grp, id))
-				requireHex(t, "participant_share", grp.SerializeScalar(share), p.Share)
+			for id := uint64(1); id <= uint64(v.MaxParticipants); id++ {
+				share := grp.SerializeScalar(
+					helpers.NewPolynomialHelper(grp).Evaluate(polynomial, scalarFromUint64(grp, id)))
+				name := fmt.Sprintf("P%d participant_share", id)
+				if id == 2 {
+					requireHex(t, name, share, v.participant2Share)
+				}
+				if p, ok := v.Participants[id]; ok {
+					requireHex(t, name, share, p.Share)
+				}
 			}
 		})
 	})
