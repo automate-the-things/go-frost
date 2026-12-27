@@ -1,8 +1,6 @@
 package signing
 
 import (
-	"slices"
-
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group"
@@ -216,7 +214,8 @@ func sumSignatureShares(grp group.Group, groupCommitment group.Element, signatur
 type shareVerifier struct {
 	suite              ciphersuite.Ciphersuite
 	commitmentList     frost.CommitmentList
-	bindingFactors     frost.BindingFactorList
+	bindingFactors     frost.BindingFactorList  // in the order of commitmentList
+	indexes            map[frost.Identifier]int // positions in both lists
 	groupCommitment    group.Element
 	challenge          group.Scalar
 	participantScalars []group.Scalar
@@ -236,7 +235,9 @@ func newShareVerifier(suite ciphersuite.Ciphersuite, groupPublicKey group.Elemen
 
 	// Participant identifiers as scalars for the Lagrange interpolation
 	participantScalars := make([]group.Scalar, len(commitmentList))
+	indexes := make(map[frost.Identifier]int, len(commitmentList))
 	for i, commitment := range commitmentList {
+		indexes[commitment.Identifier] = i
 		participantScalars[i], err = helpers.IdentifierToScalar(suite.Group(), commitment.Identifier)
 		if err != nil {
 			return nil, frost.NewParameterError("participantScalar", "failed to create", err)
@@ -247,6 +248,7 @@ func newShareVerifier(suite ciphersuite.Ciphersuite, groupPublicKey group.Elemen
 		suite:              suite,
 		commitmentList:     commitmentList,
 		bindingFactors:     bindingFactors,
+		indexes:            indexes,
 		groupCommitment:    groupCommitment,
 		challenge:          challenge,
 		participantScalars: participantScalars,
@@ -258,19 +260,13 @@ func newShareVerifier(suite ciphersuite.Ciphersuite, groupPublicKey group.Elemen
 func (v *shareVerifier) verify(share frost.SignatureShare, verificationKey group.Element) error {
 	grp := v.suite.Group()
 
-	bindingFactor, err := helpers.NewBindingFactorComputer(v.suite).GetBindingFactor(v.bindingFactors, share.Identifier)
-	if err != nil {
-		return frost.NewParticipantError(share.Identifier, "binding factor not found", err)
-	}
-
-	index := slices.IndexFunc(v.commitmentList, func(c frost.SigningCommitments) bool {
-		return c.Identifier == share.Identifier
-	})
-	if index < 0 {
-		return frost.NewParticipantError(share.Identifier,
-			"commitment not found in commitment list", frost.ErrInvalidCommitment)
+	index, ok := v.indexes[share.Identifier]
+	if !ok {
+		return frost.NewParticipantError(share.Identifier, "binding factor not found",
+			frost.NewParticipantError(share.Identifier, "binding factor not found", frost.ErrInvalidParticipant))
 	}
 	commitment := v.commitmentList[index]
+	bindingFactor := v.bindingFactors[index].BindingFactor
 
 	// Compute lambda_i (Lagrange coefficient) for this participant
 	shareIDScalar, err := helpers.IdentifierToScalar(grp, share.Identifier)

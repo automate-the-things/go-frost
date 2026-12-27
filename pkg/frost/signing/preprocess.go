@@ -94,7 +94,7 @@ func Preprocess(
 		}
 		binding, err = grp.RandomScalar()
 		if err != nil {
-			return nil, nil, frost.NewParameterError("bindingNonce", "failed to generate", err)
+			return hiding, nil, frost.NewParameterError("bindingNonce", "failed to generate", err)
 		}
 		return hiding, binding, nil
 	})
@@ -152,7 +152,9 @@ func deriveNonce(suite ciphersuite.Ciphersuite, seed []byte, i int, label string
 }
 
 // newPreprocessedNonces builds count nonce pairs from the scalars that
-// nextNonces returns for each index. On an error it calls Zeroize on the earlier pairs.
+// nextNonces returns for each index. If nextNonces fails, it returns the scalars
+// it already made together with the error, and nil for the others. On an error
+// newPreprocessedNonces calls Zeroize on every scalar it received.
 func newPreprocessedNonces(
 	count int,
 	identifier frost.Identifier,
@@ -173,8 +175,9 @@ func newPreprocessedNonces(
 			err = checkNonceCommitments(commitments[i])
 		}
 		if err != nil {
-			for j := range i {
-				nonces[j].Zeroize()
+			zeroizeScalars(hiding, binding)
+			for _, n := range nonces[:i] {
+				zeroizeScalars(n.HidingNonce, n.BindingNonce)
 			}
 			return nil, err
 		}
@@ -189,6 +192,15 @@ func newPreprocessedNonces(
 		Nonces:      nonces,
 		Commitments: commitments,
 	}, nil
+}
+
+// zeroizeScalars calls Zeroize on each scalar that is not nil.
+func zeroizeScalars(scalars ...group.Scalar) {
+	for _, scalar := range scalars {
+		if scalar != nil {
+			scalar.Zeroize()
+		}
+	}
 }
 
 // checkNonceCommitments returns an error if a commitment is the identity element.
