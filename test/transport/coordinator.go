@@ -4,6 +4,8 @@ package transport
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -38,15 +40,17 @@ func NewNetworkCoordinator(
 		groupPublicKey: groupPublicKey,
 		minSigners:     minSigners,
 		client: &http.Client{
-			Timeout: 30 * time.Second,
+			// A transport of its own, so that closing its idle connections affects no other client.
+			Transport: &http.Transport{},
+			Timeout:   30 * time.Second,
 		},
 	}
 }
 
 // Sign orchestrates a complete distributed signing session.
 func (nc *NetworkCoordinator) Sign(participantIDs []frost.Identifier, message []byte) (frost.Signature, error) {
-	// Generate unique session ID
-	sessionID := fmt.Sprintf("session-%d", time.Now().UnixNano())
+	// Random, so that sessions started at the same instant do not share an ID
+	sessionID := rand.Text()
 
 	// Round 1: Collect commitments from all participants
 	commitments, err := nc.collectCommitments(sessionID, participantIDs)
@@ -79,23 +83,9 @@ func (nc *NetworkCoordinator) Sign(participantIDs []frost.Identifier, message []
 	}
 
 	// Deserialize commitments for aggregation
-	frostCommitments := make(frost.CommitmentList, len(commitments))
-	for i, sc := range commitments {
-		hiding, err := nc.suite.Group().DeserializeElement(sc.HidingNonceCommitment)
-		if err != nil {
-			return frost.Signature{}, fmt.Errorf("failed to deserialize hiding commitment: %w", err)
-		}
-
-		binding, err := nc.suite.Group().DeserializeElement(sc.BindingNonceCommitment)
-		if err != nil {
-			return frost.Signature{}, fmt.Errorf("failed to deserialize binding commitment: %w", err)
-		}
-
-		frostCommitments[i] = frost.SigningCommitments{
-			Identifier:             sc.Identifier,
-			HidingNonceCommitment:  hiding,
-			BindingNonceCommitment: binding,
-		}
+	frostCommitments, err := deserializeCommitments(nc.suite, commitments)
+	if err != nil {
+		return frost.Signature{}, err
 	}
 
 	// Deserialize group public key
@@ -116,30 +106,10 @@ func (nc *NetworkCoordinator) Sign(participantIDs []frost.Identifier, message []
 
 // collectCommitments collects commitments from all participants in round one.
 func (nc *NetworkCoordinator) collectCommitments(sessionID string, participantIDs []frost.Identifier) ([]SerializableCommitments, error) {
-	commitments := make([]SerializableCommitments, len(participantIDs))
-	errors := make(chan error, len(participantIDs))
-
-	// Collect commitments concurrently
-	for i, id := range participantIDs {
-		go func(index int, participantID frost.Identifier) {
-			commitment, err := nc.requestRoundOne(participantID, sessionID)
-			if err != nil {
-				errors <- fmt.Errorf("participant %d round one failed: %w", participantID, err)
-				return
-			}
-			commitments[index] = commitment
-			errors <- nil
-		}(i, id)
-	}
-
-	// Wait for all responses
-	for range participantIDs {
-		if err := <-errors; err != nil {
-			return nil, err
-		}
-	}
-
-	return commitments, nil
+	return collect(participantIDs, func(ctx context.Context, id frost.Identifier) (SerializableCommitments, error) {
+		resp, err := post[RoundOneResponse](ctx, nc, id, "round1", RoundOneRequest{SessionID: sessionID})
+		return resp.Commitments, err
+	})
 }
 
 // collectSignatureShares collects signature shares from all participants in round two.
@@ -149,109 +119,14 @@ func (nc *NetworkCoordinator) collectSignatureShares(
 	message []byte,
 	commitments []SerializableCommitments,
 ) ([]RoundTwoResponse, error) {
-	shares := make([]RoundTwoResponse, len(participantIDs))
-	errors := make(chan error, len(participantIDs))
-
-	// Collect signature shares concurrently
-	for i, id := range participantIDs {
-		go func(index int, participantID frost.Identifier) {
-			share, err := nc.requestRoundTwo(participantID, sessionID, message, commitments)
-			if err != nil {
-				errors <- fmt.Errorf("participant %d round two failed: %w", participantID, err)
-				return
-			}
-			shares[index] = share
-			errors <- nil
-		}(i, id)
-	}
-
-	// Wait for all responses
-	for range participantIDs {
-		if err := <-errors; err != nil {
-			return nil, err
-		}
-	}
-
-	return shares, nil
-}
-
-// requestRoundOne sends a round one request to a participant node.
-func (nc *NetworkCoordinator) requestRoundOne(participantID frost.Identifier, sessionID string) (SerializableCommitments, error) {
-	addr, exists := nc.nodeAddrs[participantID]
-	if !exists {
-		return SerializableCommitments{}, fmt.Errorf("no address found for participant %d", participantID)
-	}
-
-	req := RoundOneRequest{
-		SessionID: sessionID,
-	}
-
-	body, err := json.Marshal(req)
-	if err != nil {
-		return SerializableCommitments{}, fmt.Errorf("failed to marshal request: %w", err)
-	}
-
-	url := fmt.Sprintf("http://%s/round1", addr)
-	resp, err := nc.client.Post(url, "application/json", bytes.NewReader(body))
-	if err != nil {
-		return SerializableCommitments{}, fmt.Errorf("failed to send request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return SerializableCommitments{}, fmt.Errorf("round one failed with status %d: %s", resp.StatusCode, string(bodyBytes))
-	}
-
-	var roundOneResp RoundOneResponse
-	if err := json.NewDecoder(resp.Body).Decode(&roundOneResp); err != nil {
-		return SerializableCommitments{}, fmt.Errorf("failed to decode response: %w", err)
-	}
-
-	return roundOneResp.Commitments, nil
-}
-
-// requestRoundTwo sends a round two request to a participant node.
-func (nc *NetworkCoordinator) requestRoundTwo(
-	participantID frost.Identifier,
-	sessionID string,
-	message []byte,
-	commitments []SerializableCommitments,
-) (RoundTwoResponse, error) {
-	addr, exists := nc.nodeAddrs[participantID]
-	if !exists {
-		return RoundTwoResponse{}, fmt.Errorf("no address found for participant %d", participantID)
-	}
-
 	req := RoundTwoRequest{
 		SessionID:      sessionID,
 		Message:        message,
 		CommitmentList: commitments,
 	}
-
-	body, err := json.Marshal(req)
-	if err != nil {
-		return RoundTwoResponse{}, fmt.Errorf("failed to marshal request: %w", err)
-	}
-
-	url := fmt.Sprintf("http://%s/round2", addr)
-	resp, err := nc.client.Post(url, "application/json", bytes.NewReader(body))
-	if err != nil {
-		return RoundTwoResponse{}, fmt.Errorf("failed to send request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return RoundTwoResponse{}, fmt.Errorf("round two failed with status %d: %s", resp.StatusCode, string(bodyBytes))
-	}
-
-	var roundTwoResp RoundTwoResponse
-	if err := json.NewDecoder(resp.Body).Decode(&roundTwoResp); err != nil {
-		return RoundTwoResponse{}, fmt.Errorf("failed to decode response: %w", err)
-	}
-
-	return roundTwoResp, nil
+	return collect(participantIDs, func(ctx context.Context, id frost.Identifier) (RoundTwoResponse, error) {
+		return post[RoundTwoResponse](ctx, nc, id, "round2", req)
+	})
 }
 
 // VerifySignature verifies a signature by querying a node.
@@ -260,39 +135,98 @@ func (nc *NetworkCoordinator) VerifySignature(
 	message []byte,
 	signature frost.Signature,
 ) (bool, error) {
-	addr, exists := nc.nodeAddrs[participantID]
-	if !exists {
-		return false, fmt.Errorf("no address found for participant %d", participantID)
-	}
-
-	req := VerifyRequest{
+	resp, err := post[VerifyResponse](context.Background(), nc, participantID, "verify", VerifyRequest{
 		Message:        message,
 		SignatureR:     signature.R.Bytes(),
 		SignatureZ:     signature.Z.Bytes(),
 		GroupPublicKey: nc.groupPublicKey,
+	})
+	return resp.Valid, err
+}
+
+// collect calls request for all participants concurrently and returns the results in the order of participantIDs.
+// The first failure cancels the other requests. collect returns only when every request has ended.
+func collect[T any](
+	participantIDs []frost.Identifier,
+	request func(context.Context, frost.Identifier) (T, error),
+) ([]T, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	results := make([]T, len(participantIDs))
+	errs := make(chan error, len(participantIDs))
+	for i, id := range participantIDs {
+		go func() {
+			var err error
+			results[i], err = request(ctx, id)
+			errs <- err
+		}()
+	}
+
+	// Keep the first error: the later ones can be the result of the cancellation.
+	var firstErr error
+	for range participantIDs {
+		if err := <-errs; err != nil && firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return results, nil
+}
+
+// post sends req as JSON to an endpoint of a participant node and decodes the JSON response.
+// The client's timeout bounds the whole exchange.
+func post[T any](
+	ctx context.Context,
+	nc *NetworkCoordinator,
+	participantID frost.Identifier,
+	endpoint string,
+	req any,
+) (T, error) {
+	var result T
+	fail := func(action string, err error) (T, error) {
+		var zero T
+		return zero, fmt.Errorf("participant %d /%s: %s: %w", participantID, endpoint, action, err)
+	}
+
+	addr, exists := nc.nodeAddrs[participantID]
+	if !exists {
+		return result, fmt.Errorf("no address found for participant %d", participantID)
 	}
 
 	body, err := json.Marshal(req)
 	if err != nil {
-		return false, fmt.Errorf("failed to marshal request: %w", err)
+		return fail("marshal request", err)
 	}
 
-	url := fmt.Sprintf("http://%s/verify", addr)
-	resp, err := nc.client.Post(url, "application/json", bytes.NewReader(body))
+	url := fmt.Sprintf("http://%s/%s", addr, endpoint)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return false, fmt.Errorf("failed to send request: %w", err)
+		return fail("create request", err)
 	}
-	defer resp.Body.Close()
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := nc.client.Do(httpReq)
+	if err != nil {
+		return fail("send request", err)
+	}
+	respBody, err := io.ReadAll(resp.Body)
+	if closeErr := resp.Body.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fail(fmt.Sprintf("read response with status %d", resp.StatusCode), err)
+	}
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return false, fmt.Errorf("verify failed with status %d: %s", resp.StatusCode, string(bodyBytes))
+		return result, fmt.Errorf("participant %d /%s: status %d: %s",
+			participantID, endpoint, resp.StatusCode, bytes.TrimSpace(respBody))
 	}
-
-	var verifyResp VerifyResponse
-	if err := json.NewDecoder(resp.Body).Decode(&verifyResp); err != nil {
-		return false, fmt.Errorf("failed to decode response: %w", err)
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return fail("decode response", err)
 	}
-
-	return verifyResp.Valid, nil
+	return result, nil
 }

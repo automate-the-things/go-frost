@@ -1,19 +1,84 @@
 //go:build integration
 
-// Package transport tests FROST over real HTTP between independent participant nodes, including failures and concurrent sessions.
 package transport
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
 	"github.com/jeremyhahn/go-frost/pkg/frost/service"
 )
+
+// cluster is a signing group with its running nodes.
+type cluster struct {
+	suite          ciphersuite.Ciphersuite
+	minSigners     uint32
+	groupPublicKey []byte
+	nodes          []*Node
+}
+
+// startCluster generates keys for participants 1 to maxSigners and starts the nodes of the participants in running,
+// or of all participants if running is empty. The nodes are stopped when the test ends.
+func startCluster(t *testing.T, minSigners, maxSigners uint32, running ...frost.Identifier) *cluster {
+	t.Helper()
+	suite := ristretto255_sha512.New()
+
+	participantIDs := make([]frost.Identifier, maxSigners)
+	for i := range participantIDs {
+		participantIDs[i] = frost.Identifier(i + 1)
+	}
+	config := frost.Configuration{
+		MinSigners: minSigners,
+		MaxSigners: maxSigners,
+		Group:      suite.Group(),
+	}
+	keyPackages, groupPubKey, err := service.NewFrostService(suite).GenerateKeys(config, participantIDs)
+	if err != nil {
+		t.Fatalf("GenerateKeys failed: %v", err)
+	}
+
+	if len(running) == 0 {
+		running = participantIDs
+	}
+	c := &cluster{suite: suite, minSigners: minSigners, groupPublicKey: groupPubKey.Bytes()}
+	for _, id := range running {
+		node := NewNode(id, "127.0.0.1:0", suite, keyPackages[id-1])
+		startNode(t, node)
+		c.nodes = append(c.nodes, node)
+	}
+	return c
+}
+
+// startNode starts a node and stops it when the test ends.
+func startNode(t *testing.T, node *Node) {
+	t.Helper()
+	if err := node.Start(); err != nil {
+		t.Fatalf("Failed to start node: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := node.Stop(); err != nil {
+			t.Errorf("Failed to stop node: %v", err)
+		}
+	})
+}
+
+// coordinator returns a coordinator that knows the nodes at addrs. Its idle connections are closed when the test
+// ends. Cleanups run last in, first out, so this happens before the nodes stop and wait for their connections.
+func (c *cluster) coordinator(t *testing.T, addrs map[frost.Identifier]string) *NetworkCoordinator {
+	t.Helper()
+	nc := NewNetworkCoordinator(c.suite, addrs, c.groupPublicKey, c.minSigners)
+	t.Cleanup(nc.client.CloseIdleConnections)
+	return nc
+}
 
 // addrsOf maps each node to the address it actually bound. Nodes are created
 // with port 0, so the real port is only known after Start returns.
@@ -25,94 +90,84 @@ func addrsOf(nodes ...*Node) map[frost.Identifier]string {
 	return addrs
 }
 
+// listen returns a listener on a free loopback port. Nothing accepts its connections.
+func listen(t *testing.T) net.Listener {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen on a free port: %v", err)
+	}
+	return ln
+}
+
 // unusedAddr returns a loopback address nothing listens on, for tests that need an unreachable peer.
 func unusedAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve unused address: %v", err)
-	}
-	addr := ln.Addr().String()
+	ln := listen(t)
 	if err := ln.Close(); err != nil {
 		t.Fatalf("release reserved address: %v", err)
 	}
-	return addr
+	return ln.Addr().String()
+}
+
+// stalledAddr returns a loopback address that takes connections and never answers.
+func stalledAddr(t *testing.T) string {
+	t.Helper()
+	ln := listen(t)
+	t.Cleanup(func() {
+		if err := ln.Close(); err != nil {
+			t.Errorf("close stalled listener: %v", err)
+		}
+	})
+	return ln.Addr().String()
+}
+
+// requireVerifies fails the test unless the verifier node accepts the signature.
+func requireVerifies(t *testing.T, nc *NetworkCoordinator, verifier frost.Identifier, message []byte, signature frost.Signature) {
+	t.Helper()
+	valid, err := nc.VerifySignature(verifier, message, signature)
+	if err != nil {
+		t.Fatalf("Verification request failed: %v", err)
+	}
+	if !valid {
+		t.Fatal("Signature verification failed")
+	}
+}
+
+// signAndVerify signs with the given participants and has the verifier node check the signature.
+func signAndVerify(
+	t *testing.T,
+	nc *NetworkCoordinator,
+	participants []frost.Identifier,
+	verifier frost.Identifier,
+	message []byte,
+) frost.Signature {
+	t.Helper()
+	signature, err := nc.Sign(participants, message)
+	if err != nil {
+		t.Fatalf("Distributed signing failed: %v", err)
+	}
+	if signature.R == nil || signature.Z == nil {
+		t.Fatal("Signature has nil components")
+	}
+	requireVerifies(t, nc, verifier, message, signature)
+	return signature
 }
 
 // TestDistributedSigning2of3 tests a 2-of-3 threshold signature over the network.
 func TestDistributedSigning2of3(t *testing.T) {
-	suite := ristretto255_sha512.New()
-	frostService := service.NewFrostService(suite)
+	c := startCluster(t, 2, 3)
+	coordinator := c.coordinator(t, addrsOf(c.nodes...))
 
-	// Configure 2-of-3 threshold
-	config := frost.Configuration{
-		MinSigners: 2,
-		MaxSigners: 3,
-		Group:      suite.Group(),
-	}
-
-	participantIDs := []frost.Identifier{1, 2, 3}
-	keyPackages, groupPubKey, err := frostService.GenerateKeys(config, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateKeys failed: %v", err)
-	}
-
-	// Create nodes on different ports
-	nodes := []*Node{
-		NewNode(1, "127.0.0.1:0", suite, keyPackages[0]),
-		NewNode(2, "127.0.0.1:0", suite, keyPackages[1]),
-		NewNode(3, "127.0.0.1:0", suite, keyPackages[2]),
-	}
-
-	// Start all nodes
-	for _, node := range nodes {
-		if err := node.Start(); err != nil {
-			t.Fatalf("Failed to start node %d: %v", node.id, err)
-		}
-		defer node.Stop()
-	}
-
-	// Create network coordinator with all nodes for verification
-	nodeAddrs := addrsOf(nodes...)
-
-	coordinator := NewNetworkCoordinator(
-		suite,
-		nodeAddrs,
-		groupPubKey.Bytes(),
-		config.MinSigners,
-	)
-
-	// Sign a message using participants 1 and 2
 	message := []byte("Distributed FROST signature test")
-	signingParticipants := []frost.Identifier{1, 2}
-
-	signature, err := coordinator.Sign(signingParticipants, message)
-	if err != nil {
-		t.Fatalf("Distributed signing failed: %v", err)
-	}
-
-	// Verify signature is not empty
-	if signature.R == nil || signature.Z == nil {
-		t.Fatal("Signature has nil components")
-	}
-
-	// Verify signature using node 3
-	valid, err := coordinator.VerifySignature(3, message, signature)
-	if err != nil {
-		t.Fatalf("Verification request failed: %v", err)
-	}
-
-	if !valid {
-		t.Error("Signature verification failed")
-	}
+	signature := signAndVerify(t, coordinator, []frost.Identifier{1, 2}, 3, message)
 
 	// Verify with wrong message should fail
-	wrongMessage := []byte("Wrong message")
-	valid, err = coordinator.VerifySignature(3, wrongMessage, signature)
+	valid, err := coordinator.VerifySignature(3, []byte("Wrong message"), signature)
 	if err != nil {
 		t.Fatalf("Verification request failed: %v", err)
 	}
-
 	if valid {
 		t.Error("Signature should not verify with wrong message")
 	}
@@ -120,165 +175,51 @@ func TestDistributedSigning2of3(t *testing.T) {
 
 // TestDistributedSigning3of5 tests a 3-of-5 threshold signature over the network.
 func TestDistributedSigning3of5(t *testing.T) {
-	suite := ristretto255_sha512.New()
-	frostService := service.NewFrostService(suite)
-
-	// Configure 3-of-5 threshold
-	config := frost.Configuration{
-		MinSigners: 3,
-		MaxSigners: 5,
-		Group:      suite.Group(),
-	}
-
-	participantIDs := []frost.Identifier{1, 2, 3, 4, 5}
-	keyPackages, groupPubKey, err := frostService.GenerateKeys(config, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateKeys failed: %v", err)
-	}
-
-	// Create nodes on different ports
-	nodes := []*Node{
-		NewNode(1, "127.0.0.1:0", suite, keyPackages[0]),
-		NewNode(2, "127.0.0.1:0", suite, keyPackages[1]),
-		NewNode(3, "127.0.0.1:0", suite, keyPackages[2]),
-		NewNode(4, "127.0.0.1:0", suite, keyPackages[3]),
-		NewNode(5, "127.0.0.1:0", suite, keyPackages[4]),
-	}
-
-	// Start all nodes
-	for _, node := range nodes {
-		if err := node.Start(); err != nil {
-			t.Fatalf("Failed to start node %d: %v", node.id, err)
-		}
-		defer node.Stop()
-	}
-
-	// Create network coordinator with all nodes for verification
-	nodeAddrs := addrsOf(nodes...)
-
-	coordinator := NewNetworkCoordinator(
-		suite,
-		nodeAddrs,
-		groupPubKey.Bytes(),
-		config.MinSigners,
-	)
-
-	// Sign a message using participants 1, 2, and 3
-	message := []byte("3-of-5 distributed signature")
-	signingParticipants := []frost.Identifier{1, 2, 3}
-
-	signature, err := coordinator.Sign(signingParticipants, message)
-	if err != nil {
-		t.Fatalf("Distributed signing failed: %v", err)
-	}
-
-	// Verify signature using node 4
-	valid, err := coordinator.VerifySignature(4, message, signature)
-	if err != nil {
-		t.Fatalf("Verification request failed: %v", err)
-	}
-
-	if !valid {
-		t.Error("Signature verification failed")
-	}
+	c := startCluster(t, 3, 5)
+	coordinator := c.coordinator(t, addrsOf(c.nodes...))
+	signAndVerify(t, coordinator, []frost.Identifier{1, 2, 3}, 4, []byte("3-of-5 distributed signature"))
 }
 
 // TestMultipleDistributedSessions tests multiple concurrent signing sessions.
 func TestMultipleDistributedSessions(t *testing.T) {
-	suite := ristretto255_sha512.New()
-	frostService := service.NewFrostService(suite)
+	c := startCluster(t, 2, 3)
+	coordinator := c.coordinator(t, addrsOf(c.nodes...))
 
-	// Configure 2-of-3 threshold
-	config := frost.Configuration{
-		MinSigners: 2,
-		MaxSigners: 3,
-		Group:      suite.Group(),
-	}
-
-	participantIDs := []frost.Identifier{1, 2, 3}
-	keyPackages, groupPubKey, err := frostService.GenerateKeys(config, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateKeys failed: %v", err)
-	}
-
-	// Create nodes on different ports
-	nodes := []*Node{
-		NewNode(1, "127.0.0.1:0", suite, keyPackages[0]),
-		NewNode(2, "127.0.0.1:0", suite, keyPackages[1]),
-		NewNode(3, "127.0.0.1:0", suite, keyPackages[2]),
-	}
-
-	// Start all nodes
-	for _, node := range nodes {
-		if err := node.Start(); err != nil {
-			t.Fatalf("Failed to start node %d: %v", node.id, err)
-		}
-		defer node.Stop()
-	}
-
-	// Create network coordinator with all nodes for verification
-	nodeAddrs := addrsOf(nodes...)
-
-	coordinator := NewNetworkCoordinator(
-		suite,
-		nodeAddrs,
-		groupPubKey.Bytes(),
-		config.MinSigners,
-	)
-
-	// Sign multiple messages concurrently
-	concurrency := 5
+	const concurrency = 5
 	messages := make([][]byte, concurrency)
-	for i := 0; i < concurrency; i++ {
+	for i := range messages {
 		messages[i] = []byte(fmt.Sprintf("Concurrent message %d", i))
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(concurrency)
-	errors := make(chan error, concurrency)
 	signatures := make([]frost.Signature, concurrency)
-
-	for i := 0; i < concurrency; i++ {
-		go func(index int) {
-			defer wg.Done()
-
-			signingParticipants := []frost.Identifier{1, 2}
-			sig, err := coordinator.Sign(signingParticipants, messages[index])
+	var wg sync.WaitGroup
+	for i, message := range messages {
+		wg.Go(func() {
+			sig, err := coordinator.Sign([]frost.Identifier{1, 2}, message)
 			if err != nil {
-				errors <- fmt.Errorf("concurrent signing %d failed: %v", index, err)
+				t.Errorf("concurrent signing %d failed: %v", i, err)
 				return
 			}
-
-			signatures[index] = sig
+			signatures[i] = sig
 
 			// Verify immediately
-			valid, err := coordinator.VerifySignature(3, messages[index], sig)
+			valid, err := coordinator.VerifySignature(3, message, sig)
 			if err != nil {
-				errors <- fmt.Errorf("concurrent verification %d failed: %v", index, err)
-				return
+				t.Errorf("concurrent verification %d failed: %v", i, err)
+			} else if !valid {
+				t.Errorf("concurrent signature %d verification failed", i)
 			}
-
-			if !valid {
-				errors <- fmt.Errorf("concurrent signature %d verification failed", index)
-				return
-			}
-
-			errors <- nil
-		}(i)
+		})
 	}
-
 	wg.Wait()
-	close(errors)
 
-	// Check for any errors
-	for err := range errors {
-		if err != nil {
-			t.Error(err)
-		}
+	// A failed session has no signature to compare
+	if t.Failed() {
+		return
 	}
 
 	// Verify all signatures are different
-	for i := 0; i < concurrency; i++ {
+	for i := range signatures {
 		for j := i + 1; j < concurrency; j++ {
 			if signatures[i].R.Equal(signatures[j].R) {
 				t.Errorf("Signatures %d and %d have the same R value", i, j)
@@ -290,38 +231,7 @@ func TestMultipleDistributedSessions(t *testing.T) {
 // TestDifferentParticipantCombinations tests different participant combinations
 // in a distributed environment.
 func TestDifferentParticipantCombinations(t *testing.T) {
-	suite := ristretto255_sha512.New()
-	frostService := service.NewFrostService(suite)
-
-	// Configure 2-of-4 threshold
-	config := frost.Configuration{
-		MinSigners: 2,
-		MaxSigners: 4,
-		Group:      suite.Group(),
-	}
-
-	participantIDs := []frost.Identifier{1, 2, 3, 4}
-	keyPackages, groupPubKey, err := frostService.GenerateKeys(config, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateKeys failed: %v", err)
-	}
-
-	// Create nodes on different ports
-	nodes := []*Node{
-		NewNode(1, "127.0.0.1:0", suite, keyPackages[0]),
-		NewNode(2, "127.0.0.1:0", suite, keyPackages[1]),
-		NewNode(3, "127.0.0.1:0", suite, keyPackages[2]),
-		NewNode(4, "127.0.0.1:0", suite, keyPackages[3]),
-	}
-
-	// Start all nodes
-	for _, node := range nodes {
-		if err := node.Start(); err != nil {
-			t.Fatalf("Failed to start node %d: %v", node.id, err)
-		}
-		defer node.Stop()
-	}
-
+	c := startCluster(t, 2, 4)
 	message := []byte("Test different combinations")
 
 	// Test all possible 2-of-4 combinations
@@ -340,291 +250,81 @@ func TestDifferentParticipantCombinations(t *testing.T) {
 
 	for _, combo := range combinations {
 		t.Run(combo.name, func(t *testing.T) {
-			// Create coordinator with all nodes (for verification)
-			nodeAddrs := addrsOf(nodes...)
-
-			coordinator := NewNetworkCoordinator(
-				suite,
-				nodeAddrs,
-				groupPubKey.Bytes(),
-				config.MinSigners,
-			)
-
-			// Sign with this combination
-			signature, err := coordinator.Sign(combo.participants, message)
-			if err != nil {
-				t.Fatalf("Signing failed: %v", err)
-			}
-
-			// Verify with non-participating node
-			valid, err := coordinator.VerifySignature(combo.verifier, message, signature)
-			if err != nil {
-				t.Fatalf("Verification request failed: %v", err)
-			}
-
-			if !valid {
-				t.Error("Signature verification failed")
-			}
+			coordinator := c.coordinator(t, addrsOf(c.nodes...))
+			signAndVerify(t, coordinator, combo.participants, combo.verifier, message)
 		})
 	}
 }
 
 // TestNodeFailureHandling tests behavior when a node is unavailable.
 func TestNodeFailureHandling(t *testing.T) {
-	suite := ristretto255_sha512.New()
-	frostService := service.NewFrostService(suite)
-
-	// Configure 2-of-3 threshold
-	config := frost.Configuration{
-		MinSigners: 2,
-		MaxSigners: 3,
-		Group:      suite.Group(),
-	}
-
-	participantIDs := []frost.Identifier{1, 2, 3}
-	keyPackages, groupPubKey, err := frostService.GenerateKeys(config, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateKeys failed: %v", err)
-	}
-
-	// Create only 2 nodes (node 2 is "offline")
-	nodes := []*Node{
-		NewNode(1, "127.0.0.1:0", suite, keyPackages[0]),
-		NewNode(3, "127.0.0.1:0", suite, keyPackages[2]),
-	}
-
-	// Start available nodes
-	for _, node := range nodes {
-		if err := node.Start(); err != nil {
-			t.Fatalf("Failed to start node %d: %v", node.id, err)
-		}
-		defer node.Stop()
-	}
+	c := startCluster(t, 2, 3, 1, 3) // node 2 is "offline"
+	message := []byte("Test with failed node")
 
 	// Try to sign with node 1 and unavailable node 2
-	nodeAddrs := map[frost.Identifier]string{
-		nodes[0].id: nodes[0].Addr(),
-		2:           unusedAddr(t), // this node was never started
-	}
-
-	coordinator := NewNetworkCoordinator(
-		suite,
-		nodeAddrs,
-		groupPubKey.Bytes(),
-		config.MinSigners,
-	)
-
-	message := []byte("Test with failed node")
-	signingParticipants := []frost.Identifier{1, 2}
-
-	_, err = coordinator.Sign(signingParticipants, message)
+	addrs := addrsOf(c.nodes...)
+	addrs[2] = unusedAddr(t)
+	_, err := c.coordinator(t, addrs).Sign([]frost.Identifier{1, 2}, message)
 	if err == nil {
-		t.Error("Expected signing to fail with unavailable node")
+		t.Fatal("Expected signing to fail with unavailable node")
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) || !strings.Contains(err.Error(), "participant 2 ") {
+		t.Errorf("Expected a refused connection to participant 2, got: %v", err)
 	}
 
 	// Now sign with available nodes 1 and 3
-	nodeAddrs = addrsOf(nodes...)
-
-	coordinator = NewNetworkCoordinator(
-		suite,
-		nodeAddrs,
-		groupPubKey.Bytes(),
-		config.MinSigners,
-	)
-
-	signingParticipants = []frost.Identifier{1, 3}
-	signature, err := coordinator.Sign(signingParticipants, message)
-	if err != nil {
-		t.Fatalf("Signing with available nodes failed: %v", err)
-	}
-
-	// Verify signature
-	valid, err := coordinator.VerifySignature(3, message, signature)
-	if err != nil {
-		t.Fatalf("Verification request failed: %v", err)
-	}
-
-	if !valid {
-		t.Error("Signature verification failed")
-	}
+	signAndVerify(t, c.coordinator(t, addrsOf(c.nodes...)), []frost.Identifier{1, 3}, 3, message)
 }
 
-// TestNetworkTimeout tests timeout behavior.
+// TestNetworkTimeout tests that a node that never answers ends the signing with a timeout,
+// and that signing works afterwards when every node answers.
 func TestNetworkTimeout(t *testing.T) {
-	suite := ristretto255_sha512.New()
-	frostService := service.NewFrostService(suite)
-
-	// Configure 2-of-3 threshold
-	config := frost.Configuration{
-		MinSigners: 2,
-		MaxSigners: 3,
-		Group:      suite.Group(),
-	}
-
-	participantIDs := []frost.Identifier{1, 2, 3}
-	keyPackages, groupPubKey, err := frostService.GenerateKeys(config, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateKeys failed: %v", err)
-	}
-
-	// Create nodes
-	nodes := []*Node{
-		NewNode(1, "127.0.0.1:0", suite, keyPackages[0]),
-		NewNode(2, "127.0.0.1:0", suite, keyPackages[1]),
-	}
-
-	// Start nodes
-	for _, node := range nodes {
-		if err := node.Start(); err != nil {
-			t.Fatalf("Failed to start node %d: %v", node.id, err)
-		}
-		defer node.Stop()
-	}
-
+	c := startCluster(t, 2, 3, 1, 2)
 	message := []byte("Timeout test")
 	signingParticipants := []frost.Identifier{1, 2}
 
-	// Test with very short timeout - create a separate coordinator for this test
-	nodeAddrs := addrsOf(nodes...)
+	addrs := addrsOf(c.nodes...)
+	addrs[2] = stalledAddr(t)
+	shortTimeoutCoordinator := c.coordinator(t, addrs)
+	shortTimeoutCoordinator.client.Timeout = 100 * time.Millisecond
 
-	shortTimeoutCoordinator := NewNetworkCoordinator(
-		suite,
-		nodeAddrs,
-		groupPubKey.Bytes(),
-		config.MinSigners,
-	)
-	shortTimeoutCoordinator.client.Timeout = 1 * time.Nanosecond
-
-	// This should timeout
-	_, err = shortTimeoutCoordinator.Sign(signingParticipants, message)
+	_, err := shortTimeoutCoordinator.Sign(signingParticipants, message)
 	if err == nil {
-		// With such a short timeout, we expect an error, but depending on timing
-		// it might succeed. This is okay - we're just testing the timeout mechanism.
-		t.Log("Sign completed (timeout may not have been triggered)")
+		t.Fatal("Expected signing to fail with a node that never answers")
+	}
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Errorf("Expected a timeout, got: %v", err)
 	}
 
-	// Create a new coordinator with normal timeout and verify it works
-	coordinator := NewNetworkCoordinator(
-		suite,
-		nodeAddrs,
-		groupPubKey.Bytes(),
-		config.MinSigners,
-	)
-
-	signature, err := coordinator.Sign(signingParticipants, message)
-	if err != nil {
-		t.Fatalf("Signing with normal timeout failed: %v", err)
-	}
-
-	valid, err := coordinator.VerifySignature(1, message, signature)
-	if err != nil {
-		t.Fatalf("Verification request failed: %v", err)
-	}
-
-	if !valid {
-		t.Error("Signature verification failed")
-	}
+	// A coordinator with the normal timeout and the real address of node 2 works
+	signAndVerify(t, c.coordinator(t, addrsOf(c.nodes...)), signingParticipants, 1, message)
 }
 
 // TestSessionIsolation verifies that different sessions don't interfere.
 func TestSessionIsolation(t *testing.T) {
-	suite := ristretto255_sha512.New()
-	frostService := service.NewFrostService(suite)
-
-	// Configure 2-of-3 threshold
-	config := frost.Configuration{
-		MinSigners: 2,
-		MaxSigners: 3,
-		Group:      suite.Group(),
-	}
-
-	participantIDs := []frost.Identifier{1, 2, 3}
-	keyPackages, groupPubKey, err := frostService.GenerateKeys(config, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateKeys failed: %v", err)
-	}
-
-	// Create nodes
-	nodes := []*Node{
-		NewNode(1, "127.0.0.1:0", suite, keyPackages[0]),
-		NewNode(2, "127.0.0.1:0", suite, keyPackages[1]),
-		NewNode(3, "127.0.0.1:0", suite, keyPackages[2]),
-	}
-
-	// Start nodes
-	for _, node := range nodes {
-		if err := node.Start(); err != nil {
-			t.Fatalf("Failed to start node %d: %v", node.id, err)
-		}
-		defer node.Stop()
-	}
-
-	// Create two coordinators for parallel sessions with all nodes for verification
-	nodeAddrs := addrsOf(nodes...)
-
-	coordinator1 := NewNetworkCoordinator(
-		suite,
-		nodeAddrs,
-		groupPubKey.Bytes(),
-		config.MinSigners,
-	)
-
-	coordinator2 := NewNetworkCoordinator(
-		suite,
-		nodeAddrs,
-		groupPubKey.Bytes(),
-		config.MinSigners,
-	)
+	c := startCluster(t, 2, 3)
+	coordinator1 := c.coordinator(t, addrsOf(c.nodes...))
+	coordinator2 := c.coordinator(t, addrsOf(c.nodes...))
 
 	// Sign two different messages in parallel
-	var wg sync.WaitGroup
-	wg.Add(2)
-
 	message1 := []byte("Session 1 message")
 	message2 := []byte("Session 2 message")
 	signingParticipants := []frost.Identifier{1, 2}
 
 	var sig1, sig2 frost.Signature
 	var err1, err2 error
-
-	go func() {
-		defer wg.Done()
-		sig1, err1 = coordinator1.Sign(signingParticipants, message1)
-	}()
-
-	go func() {
-		defer wg.Done()
-		sig2, err2 = coordinator2.Sign(signingParticipants, message2)
-	}()
-
+	var wg sync.WaitGroup
+	wg.Go(func() { sig1, err1 = coordinator1.Sign(signingParticipants, message1) })
+	wg.Go(func() { sig2, err2 = coordinator2.Sign(signingParticipants, message2) })
 	wg.Wait()
 
-	if err1 != nil {
-		t.Errorf("Session 1 signing failed: %v", err1)
+	if err := errors.Join(err1, err2); err != nil {
+		t.Fatalf("Parallel signing failed: %v", err)
 	}
 
-	if err2 != nil {
-		t.Errorf("Session 2 signing failed: %v", err2)
-	}
-
-	// Verify both signatures
-	valid1, err := coordinator1.VerifySignature(3, message1, sig1)
-	if err != nil {
-		t.Fatalf("Session 1 verification request failed: %v", err)
-	}
-
-	if !valid1 {
-		t.Error("Session 1 signature verification failed")
-	}
-
-	valid2, err := coordinator2.VerifySignature(3, message2, sig2)
-	if err != nil {
-		t.Fatalf("Session 2 verification request failed: %v", err)
-	}
-
-	if !valid2 {
-		t.Error("Session 2 signature verification failed")
-	}
+	requireVerifies(t, coordinator1, 3, message1, sig1)
+	requireVerifies(t, coordinator2, 3, message2, sig2)
 
 	// Verify signatures are different
 	if sig1.R.Equal(sig2.R) {
@@ -634,66 +334,54 @@ func TestSessionIsolation(t *testing.T) {
 
 // TestLargeScaleDistributed tests a larger distributed deployment.
 func TestLargeScaleDistributed(t *testing.T) {
-	suite := ristretto255_sha512.New()
-	frostService := service.NewFrostService(suite)
-
-	// Configure 5-of-7 threshold
-	config := frost.Configuration{
-		MinSigners: 5,
-		MaxSigners: 7,
-		Group:      suite.Group(),
-	}
-
-	participantIDs := make([]frost.Identifier, 7)
-	for i := 0; i < 7; i++ {
-		participantIDs[i] = frost.Identifier(i + 1)
-	}
-
-	keyPackages, groupPubKey, err := frostService.GenerateKeys(config, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateKeys failed: %v", err)
-	}
-
-	// Create 7 nodes
-	nodes := make([]*Node, 7)
-	for i := 0; i < 7; i++ {
-		nodes[i] = NewNode(frost.Identifier(i+1), "127.0.0.1:0", suite, keyPackages[i])
-	}
-
-	// Start all nodes
-	for _, node := range nodes {
-		if err := node.Start(); err != nil {
-			t.Fatalf("Failed to start node %d: %v", node.id, err)
-		}
-		defer node.Stop()
-	}
-
-	// Create coordinator with all nodes for verification
-	nodeAddrs := addrsOf(nodes...)
-
-	coordinator := NewNetworkCoordinator(
-		suite,
-		nodeAddrs,
-		groupPubKey.Bytes(),
-		config.MinSigners,
-	)
+	c := startCluster(t, 5, 7)
+	coordinator := c.coordinator(t, addrsOf(c.nodes...))
 
 	// Sign with exactly the threshold (5 participants)
-	message := []byte("Large scale distributed test")
-	signingParticipants := []frost.Identifier{1, 2, 3, 4, 5}
+	signAndVerify(t, coordinator, []frost.Identifier{1, 2, 3, 4, 5}, 6, []byte("Large scale distributed test"))
+}
 
-	signature, err := coordinator.Sign(signingParticipants, message)
-	if err != nil {
-		t.Fatalf("Distributed signing failed: %v", err)
+// TestVerifyUndecodableSignature tests that a signature that cannot be decoded is an error, not an invalid signature.
+func TestVerifyUndecodableSignature(t *testing.T) {
+	c := startCluster(t, 2, 3)
+	coordinator := c.coordinator(t, addrsOf(c.nodes...))
+
+	_, err := post[VerifyResponse](t.Context(), coordinator, 1, "verify", VerifyRequest{
+		Message:        []byte("message"),
+		SignatureR:     []byte{1},
+		SignatureZ:     []byte{1},
+		GroupPublicKey: c.groupPublicKey,
+	})
+	if err == nil || !strings.Contains(err.Error(), "status 400: Invalid signature R") {
+		t.Errorf("Expected status 400 for signature R, got: %v", err)
+	}
+}
+
+// TestNodeStartAddressInUse tests that a node reports a port that is already taken.
+func TestNodeStartAddressInUse(t *testing.T) {
+	c := startCluster(t, 2, 3, 1)
+	taken := c.nodes[0]
+
+	err := NewNode(2, taken.Addr(), c.suite, taken.keyPackage).Start()
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Errorf("Expected an address in use, got: %v", err)
+	}
+}
+
+// TestNodeStop tests that a stopped node has ended its serving goroutine and refuses connections.
+func TestNodeStop(t *testing.T) {
+	c := startCluster(t, 2, 3, 1)
+	node := c.nodes[0]
+	if err := node.Stop(); err != nil {
+		t.Fatalf("Stop failed: %v", err)
 	}
 
-	// Verify using node 6
-	valid, err := coordinator.VerifySignature(6, message, signature)
-	if err != nil {
-		t.Fatalf("Verification request failed: %v", err)
+	select {
+	case <-node.served:
+	default:
+		t.Error("The serving goroutine still runs after Stop")
 	}
-
-	if !valid {
-		t.Error("Signature verification failed")
+	if err := node.checkHealth(t.Context()); !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Errorf("Expected a refused connection after Stop, got: %v", err)
 	}
 }
