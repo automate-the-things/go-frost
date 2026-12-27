@@ -21,7 +21,7 @@ import (
 	"github.com/jeremyhahn/go-frost/pkg/frost/signing"
 )
 
-// lifecycleTimeout bounds the readiness check in Start and the graceful shutdown in Stop.
+// lifecycleTimeout bounds the readiness check in Start and, by default, the graceful shutdown in Stop.
 const lifecycleTimeout = 5 * time.Second
 
 // Node represents a FROST participant node that exposes HTTP endpoints
@@ -34,6 +34,9 @@ type Node struct {
 	participant signing.Participant
 	server      *http.Server
 	listener    net.Listener // set by Start
+
+	// shutdownTimeout bounds the graceful shutdown in Stop.
+	shutdownTimeout time.Duration
 
 	// served is closed when the serving goroutine ends; serveErr is set before that.
 	served   chan struct{}
@@ -61,6 +64,8 @@ func NewNode(id frost.Identifier, addr string, suite ciphersuite.Ciphersuite, ke
 		keyPackage:  keyPackage,
 		participant: signing.NewParticipant(keyPackage, suite),
 		sessions:    make(map[string]*NodeSession),
+
+		shutdownTimeout: lifecycleTimeout,
 	}
 
 	mux := http.NewServeMux()
@@ -145,9 +150,9 @@ func (n *Node) checkHealth(ctx context.Context) error {
 }
 
 // Stop shuts the HTTP server down and waits for the serving goroutine to end.
-// Connections still open after lifecycleTimeout are closed and reported as an error.
+// Connections still open after shutdownTimeout are closed and reported as an error.
 func (n *Node) Stop() error {
-	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), n.shutdownTimeout)
 	defer cancel()
 
 	var errs []error
