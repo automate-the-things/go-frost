@@ -1,17 +1,3 @@
-// Package signing implements rerandomized FROST for unlinkable signatures.
-//
-// Re-randomized FROST allows producing signatures that are unlinkable to the
-// original public key. This is useful for privacy-preserving applications
-// where you want to prove ownership of a key without revealing which key.
-//
-// The protocol works by:
-// 1. Computing a randomizer from the signing package and randomness
-// 2. Each participant randomizes their key package by adding the randomizer to their secret share
-// 3. The aggregator uses the randomized public key package
-// 4. The final signature verifies against the randomized public key
-//
-// Security: The randomizer MUST be sent to all participants via a confidential channel.
-// All participants MUST use the same randomizer value.
 package signing
 
 import (
@@ -22,6 +8,19 @@ import (
 )
 
 // RandomizedParams contains the parameters for a rerandomized signing session.
+//
+// Re-randomized FROST allows producing signatures that are unlinkable to the original
+// public key. This is useful for privacy-preserving applications where you want to
+// prove ownership of a key without revealing which key.
+//
+// The protocol works by:
+//  1. Computing a randomizer from the signing package and randomness
+//  2. Each participant randomizes their key package by adding the randomizer to their secret share
+//  3. The aggregator uses the randomized public key package
+//  4. The final signature verifies against the randomized public key
+//
+// Security: The randomizer MUST be sent to all participants via a confidential
+// channel. All participants MUST use the same randomizer value.
 type RandomizedParams struct {
 	// Randomizer is the scalar used to randomize keys
 	Randomizer group.Scalar
@@ -83,7 +82,8 @@ func NewRandomizedParams(
 // to ensure binding to the specific signing session.
 //
 // Inputs:
-//   - signingPackage: The signing package for this session
+//   - msg: The message to sign
+//   - commitmentList: The participants' commitments for this session
 //   - randomness: Additional randomness (from coordinator)
 //   - groupPublicKey: The original group public key
 //   - suite: The ciphersuite to use
@@ -129,7 +129,7 @@ func ComputeRandomizer(
 // Inputs:
 //   - keyPackage: The original key package
 //   - params: The randomized parameters (with shared randomizer)
-//   - suite: The ciphersuite to use
+//   - the ciphersuite parameter is unused
 //
 // Outputs:
 //   - randomizedKeyPackage: The key package with randomized secret share

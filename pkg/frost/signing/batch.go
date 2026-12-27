@@ -198,12 +198,16 @@ func (bv *BatchVerifier) Clear() {
 // VerifyAll is a convenience function that verifies multiple signatures in a batch.
 //
 // Inputs:
-//   - signatures: Slice of (verifyingKey, signature, message) tuples
+//   - verifyingKeys: The verifying key for each signature
+//   - signatures: The signatures to verify
+//   - messages: The message for each signature
 //   - suite: The ciphersuite to use
+//
+// The three slices are parallel: index i of each describes the same signature.
 //
 // Outputs:
 //   - nil if all signatures are valid
-//   - error if any signature is invalid
+//   - error if any signature is invalid, the slice lengths differ, or the slices are empty
 func VerifyAll(
 	verifyingKeys []group.Element,
 	signatures []frost.Signature,

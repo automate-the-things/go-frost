@@ -182,14 +182,14 @@ func (s *signingSession) Cancel() error {
 	return nil
 }
 
-// sessionManager implements SessionManager interface.
+// sessionManagerImpl implements the SessionManager interface.
 type sessionManagerImpl struct {
 	service  FrostService
 	sessions map[string]SigningSession
 	mu       sync.RWMutex
 }
 
-// NewSessionManager implements the package-level function.
+// newSessionManager creates a SessionManager with no sessions that uses the given service.
 func newSessionManager(service FrostService) SessionManager {
 	return &sessionManagerImpl{
 		service:  service,

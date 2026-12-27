@@ -1,9 +1,3 @@
-// Package signing implements the two-round FROST signing protocol.
-//
-// The FROST signing protocol consists of:
-// - Round 1: Commitment generation
-// - Round 2: Signature share generation
-// - Aggregation: Signature share aggregation
 package signing
 
 import (
@@ -18,6 +12,11 @@ import (
 )
 
 // Participant represents a signing participant in the FROST protocol.
+//
+// The FROST signing protocol consists of:
+// - Round 1: Commitment generation
+// - Round 2: Signature share generation
+// - Aggregation: Signature share aggregation
 type Participant interface {
 	// Identifier returns the participant's unique identifier.
 	Identifier() frost.Identifier
@@ -59,7 +58,7 @@ type Participant interface {
 	// - commitmentList: The commitment list used in signing
 	//
 	// Outputs:
-	// - valid: True if the signature share is valid
+	// - error: nil if the signature share is valid, non-nil otherwise
 	//
 	// This is used for identifiable abort to detect malicious participants.
 	VerifySignatureShare(share frost.SignatureShare, msg []byte, commitmentList frost.CommitmentList) error
