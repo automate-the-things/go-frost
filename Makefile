@@ -32,7 +32,6 @@ DIST_DIR=./dist
 
 # Directories
 PKG_DIR=./pkg/...
-INTERNAL_DIR=./internal/...
 CMD_DIR=./cmd/...
 TEST_DIR=./test/...
 
@@ -118,15 +117,10 @@ build-all: build build-lib build-fips build-lib-fips
 
 .PHONY: test
 ## test: Run all unit tests
+# Same packages and timeout as the CI Unit Tests job.
 test:
 	@echo "Running unit tests..."
-	@$(GOCMD) list$(TAGS_FLAG) -f '{{if .TestGoFiles}}{{.ImportPath}}{{end}}' ./pkg/... | \
-		xargs -r $(GOTEST) -v -race -timeout 60s
-	@if [ -n "$$(find internal -name '*.go' 2>/dev/null)" ]; then \
-		$(GOTEST) -v -race -timeout 30s $(INTERNAL_DIR); \
-	else \
-		echo "Skipping internal/ (no Go packages found)"; \
-	fi
+	@$(GOTEST) -v -race -timeout 5m $(PKG_DIR) $(CMD_DIR)
 
 .PHONY: integration-test
 ## integration-test: Run the build-tagged integration suite (devops.md §4)
@@ -222,14 +216,18 @@ bench:
 	@echo "Running benchmarks..."
 	$(GOTEST) -bench=. -benchmem $(PKG_DIR)
 
-# Same version as the CI Lint job.
+# Same versions as the CI Lint and Security Scan jobs. CI names no staticcheck version.
 ACTIONLINT_VERSION := v1.7.12
+GOLANGCI_LINT_VERSION := v2.14.0
+GOSEC_VERSION := v2.30.0
+GOVULNCHECK_VERSION := v1.8.0
+STATICCHECK_VERSION := v0.8.2
 
 .PHONY: lint
 ## lint: Run golangci-lint, and actionlint over .github/workflows
 lint:
 	@echo "Running linters..."
-	@go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
+	@go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 	$$(go env GOPATH)/bin/golangci-lint run$(if $(TAG_LIST),$(space)--build-tags=$(TAG_LIST)) --timeout=5m ./...
 	@go install github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
 	$$(go env GOPATH)/bin/actionlint
@@ -238,21 +236,21 @@ lint:
 ## gosec: Run security scanner
 gosec:
 	@echo "Running gosec security scanner..."
-	@go install github.com/securego/gosec/v2/cmd/gosec@latest
+	@go install github.com/securego/gosec/v2/cmd/gosec@$(GOSEC_VERSION)
 	$$(go env GOPATH)/bin/gosec$(TAGS_FLAG) -quiet -exclude=G101,G104,G115,G304,G306,G404 ./...
 
 .PHONY: govulncheck
 ## govulncheck: Check for known vulnerabilities
 govulncheck:
 	@echo "Running govulncheck..."
-	@go install golang.org/x/vuln/cmd/govulncheck@latest
+	@go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 	$$(go env GOPATH)/bin/govulncheck$(TAGS_FLAG) ./...
 
 .PHONY: staticcheck
 ## staticcheck: Run staticcheck linter
 staticcheck:
 	@echo "Running staticcheck..."
-	@go install honnef.co/go/tools/cmd/staticcheck@latest
+	@go install honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION)
 	$$(go env GOPATH)/bin/staticcheck$(TAGS_FLAG) ./...
 
 .PHONY: modverify
@@ -297,7 +295,6 @@ ci: tidy vet lint staticcheck security test build build-lib
 fmt:
 	@echo "Formatting code..."
 	$(GOFMT) $(PKG_DIR)
-	@if [ -d "./internal" ]; then $(GOFMT) $(INTERNAL_DIR); fi
 	$(GOFMT) $(CMD_DIR)
 
 .PHONY: vet
@@ -305,7 +302,6 @@ fmt:
 vet:
 	@echo "Running go vet..."
 	$(GOVET) $(PKG_DIR)
-	@if [ -d "./internal" ]; then $(GOVET) $(INTERNAL_DIR); fi
 	$(GOVET) $(CMD_DIR)
 
 .PHONY: tidy

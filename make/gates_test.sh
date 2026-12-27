@@ -74,6 +74,34 @@ expect fail 'trivy without trivy' trivy - missing trivy
 expect fail 'trivy-image without trivy' trivy-image - missing trivy
 expect fail 'trivy-image without docker' trivy-image - missing docker
 
+# pinned <target> <module path of the command>: the target installs the tool at a version, never @latest.
+pinned() {
+  local target="$1" module="$2" out
+  if ! out="$("$make_bin" -n --no-print-directory -C "$repo_root" "$target" 2>&1)"; then
+    echo "FAIL: make -n $target:"$'\n'"$out" >&2
+    failures=$((failures + 1))
+  elif grep -qF '@latest' <<<"$out" || ! grep -qE "go install $module@v[0-9]" <<<"$out"; then
+    echo "FAIL: $target does not install $module at a pinned version:"$'\n'"$out" >&2
+    failures=$((failures + 1))
+  else
+    echo "ok: $target pins $module"
+  fi
+}
+
+pinned lint github.com/golangci/golangci-lint/v2/cmd/golangci-lint
+pinned lint github.com/rhysd/actionlint/cmd/actionlint
+pinned gosec github.com/securego/gosec/v2/cmd/gosec
+pinned govulncheck golang.org/x/vuln/cmd/govulncheck
+pinned staticcheck honnef.co/go/tools/cmd/staticcheck
+
+# Any other target: no install line of the Makefile may name @latest.
+if grep -nE 'go (install|get|run) .*@latest' "$repo_root/Makefile" >&2; then
+  echo 'FAIL: the Makefile installs a tool @latest' >&2
+  failures=$((failures + 1))
+else
+  echo 'ok: the Makefile installs no tool @latest'
+fi
+
 if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed" >&2
   exit 1
