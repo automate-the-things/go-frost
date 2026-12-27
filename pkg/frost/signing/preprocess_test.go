@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
@@ -447,32 +448,20 @@ func TestPreprocessDeterministic_FixedSeed(t *testing.T) {
 	}
 }
 
-// trackedScalar records a call of Sub, which SigningNonces.Zeroize uses.
-type trackedScalar struct {
-	group.Scalar
-	zeroized *bool
-}
-
-func (s trackedScalar) Sub(group.Scalar) group.Scalar {
-	*s.zeroized = true
-	return s
-}
-
-// nonceGroup hands out tracked scalars. It fails on one RandomScalar call or
-// returns the identity from the listed ScalarBaseMult calls.
+// nonceGroup keeps every nonce it hands out. It fails on one RandomScalar call
+// or returns the identity from the listed ScalarBaseMult calls.
 type nonceGroup struct {
 	group.Group
-	zeroized                []*bool // one per scalar, in the order handed out
+	issued                  []group.Scalar
 	randomCalls, failRandom int
 	multCalls               int
 	identity                map[int]bool
 	err                     error
 }
 
-func (g *nonceGroup) track(scalar group.Scalar) group.Scalar {
-	zeroized := new(bool)
-	g.zeroized = append(g.zeroized, zeroized)
-	return trackedScalar{scalar, zeroized}
+func (g *nonceGroup) issue(scalar group.Scalar) group.Scalar {
+	g.issued = append(g.issued, scalar)
+	return scalar
 }
 
 func (g *nonceGroup) RandomScalar() (group.Scalar, error) {
@@ -481,7 +470,10 @@ func (g *nonceGroup) RandomScalar() (group.Scalar, error) {
 		return nil, g.err
 	}
 	scalar, err := g.Group.RandomScalar()
-	return g.track(scalar), err
+	if err != nil {
+		return nil, err
+	}
+	return g.issue(scalar), nil
 }
 
 func (g *nonceGroup) ScalarBaseMult(scalar group.Scalar) group.Element {
@@ -489,66 +481,73 @@ func (g *nonceGroup) ScalarBaseMult(scalar group.Scalar) group.Element {
 	if g.identity[g.multCalls] {
 		return g.Identity()
 	}
-	return g.Group.ScalarBaseMult(scalar.(trackedScalar).Scalar)
+	return g.Group.ScalarBaseMult(scalar)
 }
 
-// TestPreprocess_FailureAtThirdPair lets the third of four nonce pairs fail and
-// checks the error and that the two earlier pairs are zeroized.
-func TestPreprocess_FailureAtThirdPair(t *testing.T) {
+// TestPreprocess_FailedPair lets the first or the third of four nonce pairs fail
+// and checks the error and that every nonce issued before it is zero.
+func TestPreprocess_FailedPair(t *testing.T) {
 	errRandom := errors.New("no randomness")
 	identityText := " is invalid: commitment is identity: " + frost.ErrIdentityElement.Error()
 
+	// The call numbers are relative to the failing pair.
 	tests := []struct {
 		name       string
 		failRandom int
-		identity   map[int]bool
+		identity   []int
+		issued     int // nonces of the failing pair issued before the error
 		text       string
 		target     error
 	}{
-		{"hiding nonce", 5, nil, "parameter hidingNonce is invalid: failed to generate: no randomness", errRandom},
-		{"binding nonce", 6, nil, "parameter bindingNonce is invalid: failed to generate: no randomness", errRandom},
-		{"hiding commitment", 0, map[int]bool{5: true}, "parameter hidingCommitment" + identityText, frost.ErrIdentityElement},
-		{"binding commitment", 0, map[int]bool{6: true}, "parameter bindingCommitment" + identityText, frost.ErrIdentityElement},
-		{"both commitments", 0, map[int]bool{5: true, 6: true}, "parameter hidingCommitment" + identityText, frost.ErrIdentityElement},
+		{"hiding nonce", 1, nil, 0, "parameter hidingNonce is invalid: failed to generate: no randomness", errRandom},
+		{"binding nonce", 2, nil, 1, "parameter bindingNonce is invalid: failed to generate: no randomness", errRandom},
+		{"hiding commitment", 0, []int{1}, 2, "parameter hidingCommitment" + identityText, frost.ErrIdentityElement},
+		{"binding commitment", 0, []int{2}, 2, "parameter bindingCommitment" + identityText, frost.ErrIdentityElement},
+		{"both commitments", 0, []int{1, 2}, 2, "parameter hidingCommitment" + identityText, frost.ErrIdentityElement},
 	}
 	for _, tt := range tests {
-		for _, deterministic := range []bool{false, true} {
-			if deterministic && tt.failRandom != 0 {
-				continue // derived nonces use no randomness
-			}
-			name := tt.name + "/random"
-			if deterministic {
-				name = tt.name + "/deterministic"
-			}
-			t.Run(name, func(t *testing.T) {
-				base := ristretto255_sha512.New()
-				grp := &nonceGroup{Group: base.Group(), failRandom: tt.failRandom, identity: tt.identity, err: errRandom}
-				suite := &hookSuite{Ciphersuite: base, grp: grp, h3: func(m []byte) group.Scalar {
-					return grp.track(base.H3(m))
-				}}
-
-				var got *PreprocessedNonces
-				var err error
-				if deterministic {
-					got, err = PreprocessDeterministic(4, 1, []byte("seed"), suite)
-				} else {
-					got, err = Preprocess(4, 1, base.Group().NewScalar(), suite)
+		for _, earlier := range []int{0, 2} {
+			for _, deterministic := range []bool{false, true} {
+				if deterministic && tt.failRandom != 0 {
+					continue // derived nonces use no randomness
 				}
-				if got != nil {
-					t.Error("nonces returned together with an error")
-				}
-				if err == nil || err.Error() != tt.text || !errors.Is(err, tt.target) {
-					t.Errorf("error %v, want %q", err, tt.text)
-				}
-				if len(grp.zeroized) < 4 {
-					t.Fatalf("%d nonces generated, want at least 4", len(grp.zeroized))
-				}
-				for i, zeroized := range grp.zeroized[:4] {
-					if !*zeroized {
-						t.Errorf("nonce %d of the two earlier pairs is not zeroized", i)
+				name := fmt.Sprintf("%s/pair %d/deterministic=%t", tt.name, earlier+1, deterministic)
+				t.Run(name, func(t *testing.T) {
+					base := ristretto255_sha512.New()
+					grp := &nonceGroup{Group: base.Group(), identity: map[int]bool{}, err: errRandom}
+					if tt.failRandom != 0 {
+						grp.failRandom = 2*earlier + tt.failRandom
 					}
-				}
-			})
+					for _, call := range tt.identity {
+						grp.identity[2*earlier+call] = true
+					}
+					suite := &hookSuite{Ciphersuite: base, grp: grp, h3: func(m []byte) group.Scalar {
+						return grp.issue(base.H3(m))
+					}}
+
+					var got *PreprocessedNonces
+					var err error
+					if deterministic {
+						got, err = PreprocessDeterministic(4, 1, []byte("seed"), suite)
+					} else {
+						got, err = Preprocess(4, 1, base.Group().NewScalar(), suite)
+					}
+					if got != nil {
+						t.Error("nonces returned together with an error")
+					}
+					if err == nil || err.Error() != tt.text || !errors.Is(err, tt.target) {
+						t.Errorf("error %v, want %q", err, tt.text)
+					}
+					if want := 2*earlier + tt.issued; len(grp.issued) != want {
+						t.Errorf("%d nonces issued, want %d", len(grp.issued), want)
+					}
+					for i, scalar := range grp.issued {
+						if !scalar.IsZero() {
+							t.Errorf("issued nonce %d is not zero", i)
+						}
+					}
+				})
+			}
 		}
 	}
 }
