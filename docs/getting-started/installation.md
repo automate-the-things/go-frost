@@ -1,6 +1,6 @@
 # Getting Started with go-frost
 
-> **Status: REFERENCE** · Last verified: 2026-10-09
+> **Status: REFERENCE** · Last verified: 2026-12-23
 > Installation and first-signature walkthrough for go-frost. The contract lives in [API Reference](../api/reference.md).
 
 This guide will help you get started with go-frost, a FROST threshold signature implementation in Go.
@@ -18,18 +18,22 @@ This guide will help you get started with go-frost, a FROST threshold signature 
 
 ### Prerequisites
 
-- Go 1.27.0 or later
+- Go 1.27.2 or later
 - Git
 
 ### Install the Package
 
+In your own module, or in a new one:
+
 ```bash
+mkdir frost-demo && cd frost-demo
+go mod init example.com/frost-demo
 go get github.com/jeremyhahn/go-frost
 ```
 
 ### Verify Installation
 
-Create a simple test file:
+Create `main.go`:
 
 ```go
 package main
@@ -45,9 +49,10 @@ func main() {
 }
 ```
 
-Run it:
+Add the packages it imports to `go.mod` and `go.sum`, then run it:
 
 ```bash
+go mod tidy
 go run main.go
 ```
 
@@ -76,7 +81,9 @@ FROST uses a two-round protocol:
 
 ## Your First FROST Signature
 
-Here's a complete example of creating a 2-of-3 threshold signature:
+This program makes a 2-of-3 threshold signature. It holds every share in one
+process, so it shows the API and gives no threshold protection. In real use each
+participant holds only its own key package.
 
 ```go
 package main
@@ -149,65 +156,124 @@ func main() {
 
 ### Pattern 1: Key Package Storage
 
-Key packages contain sensitive material and should be stored securely:
+Each participant stores its own key package. The file store does not encrypt:
+put the directory on an encrypted file system that only this participant can
+read.
 
 ```go
-// Each participant should store their own key package
-func storeKeyPackage(pkg frost.KeyPackage, participantID frost.Identifier) error {
-    // In production, encrypt and store securely
-    // This is just an example
-    return nil
+// Fragment. Imports: pkg/frost, pkg/frost/keystore and
+// pkg/frost/ciphersuite/ristretto255_sha512.
+
+// openStore opens the key store. The caller closes it.
+func openStore(dir string) (keystore.KeyStore, error) {
+    backend, err := keystore.NewFileStorage(dir)
+    if err != nil {
+        return nil, err
+    }
+    return keystore.NewKeychainStore(&keystore.Config{
+        Group:   ristretto255_sha512.New().Group(),
+        Storage: backend,
+    })
 }
 
-// Retrieve when needed for signing
-func loadKeyPackage(participantID frost.Identifier) (frost.KeyPackage, error) {
-    var pkg frost.KeyPackage
-    // Load from secure storage
-    return pkg, nil
+// saveKeyPackage stores one package of a 2-of-3 group. It fails if the key ID
+// is already in the store.
+func saveKeyPackage(store keystore.KeyStore, pkg frost.KeyPackage) error {
+    return store.StoreKeyPackage("my-key", "my-group", &pkg, 2, 3)
+}
+
+func loadKeyPackage(store keystore.KeyStore) (*frost.KeyPackage, error) {
+    pkg, _, err := store.GetKeyPackage("my-key")
+    return pkg, err
 }
 ```
 
-### Pattern 2: Asynchronous Signing with Sessions
+### Pattern 2: Two-Round Signing with a Session
 
-For distributed systems where participants don't sign synchronously:
+A session collects the round one commitments for one message and returns them in
+the order that round two needs. Create it with exactly the participants
+that will sign: `GetCommitmentList` returns an error until all of them have added a
+commitment. Combine the signature shares with an
+`Aggregator`.
+
+This function shows all the steps in one place. In real use each participant
+runs `RoundOne` and `RoundTwo` on its own machine and sends only its commitment
+and its signature share. It uses each nonce for one signature, keeps it private,
+and discards it afterwards.
 
 ```go
-// Create a session manager
-sessionManager := service.NewSessionManager(frostService)
+// Fragment. Imports: pkg/frost, pkg/frost/service and pkg/frost/signing.
+// signers holds the key packages of the participants that sign.
+func signWithSession(
+    frostService service.FrostService,
+    signers []frost.KeyPackage,
+    minSigners uint32,
+    message []byte,
+) (frost.Signature, error) {
+    var none frost.Signature
+    suite := frostService.GetCiphersuite()
 
-// Coordinator creates a signing session
-participantIDs := []frost.Identifier{1, 2, 3}
-message := []byte("Document to sign")
-session, err := sessionManager.CreateSession(participantIDs, message)
-if err != nil {
-    log.Fatal(err)
-}
+    ids := make([]frost.Identifier, len(signers))
+    for i, pkg := range signers {
+        ids[i] = pkg.Identifier
+    }
 
-// Participants join asynchronously and add commitments
-commitment1 := frost.SigningCommitments{
-    Identifier:             1,
-    HidingNonceCommitment:  /* from participant 1 */,
-    BindingNonceCommitment: /* from participant 1 */,
-}
-err = session.AddCommitment(commitment1)
+    session, err := service.NewSessionManager(frostService).CreateSession(ids, message)
+    if err != nil {
+        return none, err
+    }
 
-// After enough commitments, proceed to round 2
-commitmentList, err := session.GetCommitmentList()
+    // Round one: each participant makes nonces and sends its commitment.
+    participants := make([]signing.Participant, len(signers))
+    nonces := make([]frost.SigningNonces, len(signers))
+    for i, pkg := range signers {
+        participants[i] = signing.NewParticipant(pkg, suite)
 
-// Participants add signature shares
-// ... (similar pattern)
+        nonce, commitment, err := participants[i].RoundOne()
+        if err != nil {
+            return none, err
+        }
+        nonces[i] = nonce
 
-// Get final signature when complete
-if session.IsComplete() {
-    signature, err := session.GetSignature()
+        if err := session.AddCommitment(commitment); err != nil {
+            return none, err
+        }
+    }
+
+    commitments, err := session.GetCommitmentList()
+    if err != nil {
+        return none, err
+    }
+
+    // Round two: each participant sends its signature share.
+    shares := make([]frost.SignatureShare, len(signers))
+    for i, participant := range participants {
+        shares[i], err = participant.RoundTwo(nonces[i], message, commitments)
+        if err != nil {
+            return none, err
+        }
+    }
+
+    // Combine the shares, then verify the result before using it.
+    groupPublicKey := signers[0].GroupPublicKey
+    signature, err := signing.NewAggregator(suite, minSigners).
+        Aggregate(groupPublicKey, commitments, message, shares)
+    if err != nil {
+        return none, err
+    }
+    if err := frostService.Verify(message, signature, groupPublicKey); err != nil {
+        return none, err
+    }
+    return signature, nil
 }
 ```
 
 ### Pattern 3: Verifying Key Shares
 
-Participants should verify their key shares after key generation:
+Each participant should check the key package it gets from the trusted dealer:
 
 ```go
+// Fragment. keyPackages comes from frostService.GenerateKeys.
 for i, pkg := range keyPackages {
     err := frostService.VerifyKeyShare(pkg)
     if err != nil {
@@ -221,22 +287,24 @@ for i, pkg := range keyPackages {
 ### Pattern 4: Different Threshold Configurations
 
 ```go
-// 2-of-2 (multisig)
-config := frost.Configuration{
+// Fragment.
+
+// 2-of-2: both participants must sign
+twoOfTwo := frost.Configuration{
     MinSigners: 2,
     MaxSigners: 2,
     Group:      suite.Group(),
 }
 
-// 3-of-5 (typical threshold)
-config := frost.Configuration{
+// 3-of-5: two participants can be missing
+threeOfFive := frost.Configuration{
     MinSigners: 3,
     MaxSigners: 5,
     Group:      suite.Group(),
 }
 
-// 5-of-9 (high security, high availability)
-config := frost.Configuration{
+// 5-of-9: four participants can be missing
+fiveOfNine := frost.Configuration{
     MinSigners: 5,
     MaxSigners: 9,
     Group:      suite.Group(),
@@ -245,14 +313,18 @@ config := frost.Configuration{
 
 ## Error Handling
 
-go-frost uses typed errors for proper error handling:
+go-frost returns typed errors. Check for a specific condition with `errors.Is`
+first, because a typed error such as `ParameterError` can wrap it:
 
 ```go
-import "errors"
-
+// Fragment. Imports: errors, log and pkg/frost.
 signature, err := frostService.Sign(keyPackages, message)
 if err != nil {
-    // Check for specific error types
+    if errors.Is(err, frost.ErrInsufficientParticipants) {
+        log.Println("Need more participants to sign")
+        return
+    }
+
     var paramErr *frost.ParameterError
     if errors.As(err, &paramErr) {
         log.Printf("Invalid parameter %s: %s", paramErr.Parameter, paramErr.Reason)
@@ -265,19 +337,12 @@ if err != nil {
         return
     }
 
-    // Check for specific error conditions
-    if errors.Is(err, frost.ErrInsufficientParticipants) {
-        log.Println("Need more participants to sign")
-        return
-    }
-
-    if errors.Is(err, frost.ErrInvalidSignature) {
-        log.Println("Signature verification failed")
-        return
-    }
-
-    // Generic error
     log.Printf("Error: %v", err)
+    return
+}
+
+if err := frostService.Verify(message, signature, groupPublicKey); errors.Is(err, frost.ErrInvalidSignature) {
+    log.Println("Signature verification failed")
 }
 ```
 
@@ -294,7 +359,7 @@ if err != nil {
 
 Now that you understand the basics:
 
-1. Read the [Protocol Documentation](../guides/integration.md) to understand how FROST works
+1. Read [Two-Round Signing](../two-round-signing/user.md) to use the protocol in your application
 2. Explore the [API Reference](../api/reference.md) for detailed API documentation
 3. Check out more [Examples](../examples/README.md) for advanced use cases
 4. Review [RFC Compliance](../rfc-compliance/README.md) for specification details
@@ -304,16 +369,14 @@ Now that you understand the basics:
 
 ### Security
 
-- **Never reuse nonces**: The service handles this automatically
+- **Protect nonces**: Use each nonce for one signature, keep it private, and discard it afterwards
 - **Protect key packages**: Store them encrypted and with proper access controls
 - **Verify group public key**: All participants should verify they have the same group public key
-- **Use trusted key generation**: This implementation uses a trusted dealer; consider DKG for production
+- **Choose how to generate keys**: A trusted dealer (`GenerateKeys`) sees the whole key. With distributed key generation (`Part1`, `Part2` and `Part3` in `pkg/frost/keygen/dkg`) no single party does
 
 ### Performance
 
-- **Batch operations**: Sign multiple messages with the same participants in parallel
-- **Session management**: Use sessions for asynchronous/distributed signing
-- **Benchmark your use case**: Run benchmarks to understand performance characteristics
+- **Benchmark your use case**: `make bench` in a clone of the repository runs the benchmarks under `pkg/`
 
 ### Integration
 

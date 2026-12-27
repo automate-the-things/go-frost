@@ -3,7 +3,7 @@
 // secp256k1 is based on the Bitcoin/blockchain curve, providing:
 // - 128-bit security level
 // - SEC 2 v2.0 compliant operations
-// - Compatible with Bitcoin and Ethereum signatures
+// - Schnorr signatures as RFC 9591 defines them, not ECDSA or BIP 340 signatures
 //
 // This implementation uses gitlab.com/yawning/secp256k1-voi for the underlying
 // cryptographic primitives, which provides constant-time implementations.

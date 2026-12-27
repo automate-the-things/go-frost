@@ -197,6 +197,10 @@ func (cs *Ed448SHAKE256) HashToCurve(data []byte) (group.Element, error) {
 			panic("sha3: SHAKE256 Read failed: " + err.Error())
 		}
 
+		// RFC 8032 Section 5.2.2: the last octet carries only the sign of x in
+		// its top bit. Clear the rest, or decoding rejects 127 of 128 candidates.
+		pointBytes[len(pointBytes)-1] &= 0x80
+
 		// Try to decode as a point
 		point, err := goldilocks.FromBytes(pointBytes)
 		if err == nil && curve.IsOnCurve(point) {

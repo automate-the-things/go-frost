@@ -1,157 +1,105 @@
 # RFC 9591 Compliance Tests
 
-This directory contains tests organized by RFC 9591 sections to verify complete compliance with the FROST threshold signature specification.
+> **Status: REFERENCE** · Last verified: 2026-12-23
+> The tests in `test/rfc`: which part of RFC 9591 each file covers and how to run it.
 
-## Purpose
+These tests follow the section structure of RFC 9591, so the tests for one part of the protocol can be found and run on their own. Except for `endianness_consistency_test.go`, they use the FROST(ristretto255, SHA-512) ciphersuite or no ciphersuite at all. The checks against the RFC test vectors for all five ciphersuites are in [test/testvectors](../testvectors/).
 
-These tests are organized to mirror the structure of RFC 9591, making it easy to:
+## Files
 
-1. Verify compliance with specific RFC sections
-2. Identify which RFC requirements are tested
-3. Run tests for specific protocol components
-4. Track coverage of RFC requirements
+### Protocol sections
 
-## Test Organization
+| File | RFC 9591 section | Covers |
+|---|---|---|
+| `section3_test.go` | 3.1, 3.2 | Prime-order group operations; hash functions H1 to H5 |
+| `section4_test.go` | 4.1 to 4.6 | Nonce generation, polynomials, list operations, binding factors, group commitment, signature challenge |
+| `section5_test.go` | 5.1 to 5.4 | Round one, round two, share aggregation, identifiable abort, complete signing flows |
+| `section6_test.go` | 6.2, 6.6 | Sizes, identifier, group and hash functions of FROST(ristretto255, SHA-512) |
 
-### Section-Based Tests
+### Security considerations
 
-- **section3_test.go** - Section 3: Cryptographic Dependencies
-  - Section 3.1: Prime-Order Group operations
-  - Section 3.2: Cryptographic Hash Functions (H1-H5)
+| File | Covers |
+|---|---|
+| `section7_1_sidechannel_test.go` | Statistical timing tests and benchmarks (Section 7.1) |
+| `section7_2_authentication_test.go` | Authenticated commitments and signature shares |
+| `section7_3_nonce_reuse_test.go` | The commitment tracker in `pkg/frost/security` (Section 7.3) |
+| `section7_4_abort_test.go` | Misbehavior records, exclusion and reinstatement of participants |
+| `section7_5_error_handling_test.go` | Error sanitization modes |
+| `section7_6_input_message_hashing_test.go` | Signing the full message; domain separation for a caller's pre-hash (Section 7.6) |
+| `section7_7_validation_test.go` | Message validators (Section 7.7) |
 
-- **section4_test.go** - Section 4: Helper Functions
-  - Section 4.1: Nonce Generation
-  - Section 4.2: Polynomials
-  - Section 4.3: List Operations
-  - Section 4.4: Binding Factors Computation
-  - Section 4.5: Group Commitment Computation
-  - Section 4.6: Signature Challenge Computation
+The numbers in three of these file names do not match the RFC: its Section 7.2 is "Optimizations", its Section 7.4 is "Protocol Failures" and its Section 7.5 is "Removing the Coordinator Role". Those three files test go-frost features, not requirements of the sections they are numbered after.
 
-- **section5_test.go** - Section 5: Two-Round FROST Signing Protocol
-  - Section 5.1: Round One - Commitment
-  - Section 5.2: Round Two - Signature Share Generation
-  - Section 5.3: Signature Share Aggregation
-  - Section 5.4: Identifiable Abort
+### Appendices
 
-- **section6_test.go** - Section 6: Ciphersuites
-  - Ciphersuite requirements
-  - FROST(ristretto255, SHA-512) validation
-  - Signature verification
+| File | RFC 9591 appendix | Covers |
+|---|---|---|
+| `appendixc_test.go` | C, C.1, C.2 | Trusted dealer key generation, Shamir secret sharing, verifiable secret sharing |
+| `appendixd_test.go` | D, D.1, D.2 | Random scalar generation, rejection sampling, wide reduction |
+| `appendixe_test.go` | E, E.3 | The ristretto255 test vector is present and complete; its values are checked in `test/testvectors` |
 
-### Appendix Tests
+### Other files
 
-- **appendixc_test.go** - Appendix C: Trusted Dealer Key Generation
-  - Appendix C.1: Shamir Secret Sharing
-  - Appendix C.2: Verifiable Secret Sharing
+| File | Covers |
+|---|---|
+| `endianness_consistency_test.go` | Participant identifiers are encoded the same way in key generation and signing; three of its tests run on all five ciphersuites |
+| `helper.go` | Helpers shared by the tests |
 
-- **appendixd_test.go** - Appendix D: Random Scalar Generation
-  - Appendix D.1: Rejection Sampling
-  - Appendix D.2: Wide Reduction
+## Running the tests
 
-- **appendixe_test.go** - Appendix E: Test Vectors
-  - Test vector structure validation
-  - Appendix E.3: FROST(ristretto255, SHA-512) test vectors
+Run these from the repository root.
 
-## Running Tests
+| Command | Runs |
+|---|---|
+| `make test-rfc` | The suite with `-short`, which skips five of the seven timing tests |
+| `make test-rfc-full` | The whole suite, timing tests included |
+| `make coverage-rfc` | The whole suite, with a coverage profile in `coverage/rfc.out` |
 
-### Run All RFC Tests
+The timing tests compare measurements of very short operations and can fail on a busy machine. Run them on an idle one. `make test` and the CI workflows do not run this directory.
 
-```bash
-go test ./test/rfc -v
-```
-
-### Run Specific Section Tests
+Select tests by name with `-run`:
 
 ```bash
-# Section 3: Cryptographic Dependencies
+# One section or appendix
 go test ./test/rfc -v -run Section3
-
-# Section 4: Helper Functions
 go test ./test/rfc -v -run Section4
-
-# Section 5: Two-Round Signing Protocol
 go test ./test/rfc -v -run Section5
-
-# Section 6: Ciphersuites
 go test ./test/rfc -v -run Section6
-
-# Appendix C: Key Generation
 go test ./test/rfc -v -run AppendixC
-
-# Appendix D: Random Scalar Generation
 go test ./test/rfc -v -run AppendixD
-
-# Appendix E: Test Vectors
 go test ./test/rfc -v -run AppendixE
-```
 
-### Run Specific Subsection Tests
-
-```bash
-# Section 3.1: Prime-Order Group
-go test ./test/rfc -v -run Section3_1
-
-# Section 3.2: Hash Functions
-go test ./test/rfc -v -run Section3_2
-
-# Section 4.1: Nonce Generation
-go test ./test/rfc -v -run Section4_1
-
-# Section 4.4: Binding Factors
+# One subsection
 go test ./test/rfc -v -run Section4_4
+go test ./test/rfc -v -run Section7_6
 
-# Section 5.1: Round One
-go test ./test/rfc -v -run Section5_1
+# The timing tests (Section 7.1)
+go test ./test/rfc -v -run Timing
 
-# Section 5.3: Aggregation
-go test ./test/rfc -v -run Section5_3
+# Identifier encoding
+go test ./test/rfc -v -run 'TestEndianness|TestIdentifier'
 ```
 
-## Test Coverage
+## Test names
 
-Each test file includes:
-
-1. **RFC Section References** - Comments indicating which RFC section is tested
-2. **RFC Quotes** - Direct quotes from the RFC describing requirements
-3. **Requirement Validation** - Tests that verify specific RFC requirements
-4. **Error Conditions** - Tests for required error handling
-
-See [docs/rfc-test-coverage.md](../../docs/rfc-test-coverage.md) for a detailed coverage matrix.
-
-## Test Naming Convention
-
-Tests follow this naming pattern:
+Most tests are named after the section they belong to:
 
 ```
 TestSection<X>_<Y>_<Description>
 TestAppendix<X>_<Y>_<Description>
 ```
 
-Where:
-- `<X>` is the section/appendix number
-- `<Y>` is the subsection number (optional)
-- `<Description>` is a brief description of what's tested
+`<X>` is the section number or appendix letter. `<Y>` is the subsection and is left out when a test covers the whole section. Examples: `TestSection3_1_PrimeOrderGroup`, `TestSection4_4_BindingFactors`, `TestSection5_1_RoundOneCommitment`, `TestAppendixC_TrustedDealerKeyGeneration`.
 
-Examples:
-- `TestSection3_1_PrimeOrderGroup`
-- `TestSection4_4_BindingFactors`
-- `TestSection5_1_RoundOne`
-- `TestAppendixC_TrustedDealerKeyGeneration`
+Two files do not follow the pattern. Tests in `section7_1_sidechannel_test.go` end in `Timing`, and tests in `endianness_consistency_test.go` start with `TestEndianness_` or `TestIdentifier`.
 
-## Relationship to Other Tests
+## Related tests
 
-These RFC compliance tests complement the existing test structure:
-
-- **Unit tests** (`pkg/frost/*/`) - Test individual components
-- **Integration tests** (`test/integration/`) - Test component interactions
-- **Test vectors** (`test/testvectors/`) - Validate against RFC test vectors
-- **RFC tests** (`test/rfc/`) - Verify RFC compliance by section
-
-The RFC tests focus on verifying that the implementation meets each specific requirement stated in RFC 9591, while the other tests focus on correctness, integration, and real-world usage.
+- Unit tests sit next to the code in `pkg/` and `cmd/`.
+- [test/testvectors](../testvectors/) checks the RFC 9591 Appendix E vectors for all five ciphersuites.
+- [test/transport](../transport/README.md) runs the signing protocol over HTTP.
 
 ## References
 
-- [RFC 9591: The FROST Protocol](../../docs/rfc9591.txt)
-- [FROST: Flexible Round-Optimized Schnorr Threshold Signatures](../../docs/2020-852.pdf)
-- [FROST Coverage Matrix](../../docs/rfc-test-coverage.md)
-- [Test Vectors](../testvectors/)
+- [RFC 9591: The Flexible Round-Optimized Schnorr Threshold (FROST) Protocol for Two-Round Schnorr Signatures](../../docs/reference/rfc9591.txt)
+- [FROST: Flexible Round-Optimized Schnorr Threshold Signatures](../../docs/reference/2020-852.pdf)
