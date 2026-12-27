@@ -1,6 +1,6 @@
 # Dockerfile for FROST distributed transport tests
-# This container runs integration tests that verify FROST works correctly
-# in a real distributed environment with actual HTTP network communication.
+# The container runs the integration tests that sign over HTTP. All nodes run in
+# the one test process, on loopback ports.
 
 FROM golang:1.27.5-alpine AS builder
 
@@ -19,7 +19,8 @@ RUN go mod download
 # Copy source code
 COPY . .
 
-# Build test binary (optional, for faster test execution)
+# Compile the tests, so that a compile error fails the image build. The final
+# stage does not use the binary.
 RUN CGO_ENABLED=1 go test -c -tags=integration -race -o /transport-test ./test/transport/
 
 # Final stage
