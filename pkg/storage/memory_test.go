@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"testing"
 	"time"
 )
@@ -763,6 +764,9 @@ func TestMemoryBackend_ReapsExpiredOnEveryPath(t *testing.T) {
 	tests := []struct {
 		name string
 		pass func(t *testing.T, backend Backend, memory *MemoryBackend)
+		// want is the data the key holds afterwards; nil means the key must be
+		// absent from the map.
+		want []byte
 	}{
 		{
 			name: "Get",
@@ -811,6 +815,7 @@ func TestMemoryBackend_ReapsExpiredOnEveryPath(t *testing.T) {
 					t.Fatalf("Put failed: %v", err)
 				}
 			},
+			want: []byte("replacement"),
 		},
 		{
 			name: "Delete",
@@ -844,17 +849,25 @@ func TestMemoryBackend_ReapsExpiredOnEveryPath(t *testing.T) {
 			// Expire it by hand rather than by waiting out a TTL, whose
 			// resolution is a whole second.
 			memory.mu.Lock()
-			expired := memory.data[key]
-			expired.expiration = time.Now().Add(-time.Second)
+			memory.data[key].expiration = time.Now().Add(-time.Second)
 			memory.mu.Unlock()
 
 			tt.pass(t, backend, memory)
 
 			memory.mu.Lock()
-			current := memory.data[key]
+			_, present := memory.data[key]
 			memory.mu.Unlock()
-			if current == expired {
-				t.Errorf("%s left the expired entry in the map", tt.name)
+			if wantPresent := tt.want != nil; present != wantPresent {
+				t.Errorf("after %s the key is in the map: %t, want %t", tt.name, present, wantPresent)
+			}
+			if tt.want != nil {
+				got, err := backend.Get(key)
+				if err != nil {
+					t.Errorf("Get after %s failed: %v", tt.name, err)
+				}
+				if !bytes.Equal(got, tt.want) {
+					t.Errorf("Get after %s returned %q, want %q", tt.name, got, tt.want)
+				}
 			}
 
 			assertZeroed(t, stored, tt.name+" on an expired entry")
