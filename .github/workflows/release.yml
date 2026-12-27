@@ -39,8 +39,8 @@ jobs:
         id: resolve
         run: |
           TAG="${{ inputs.release_tag || github.ref_name }}"
-          echo "tag=${TAG}" >> $GITHUB_OUTPUT
-          echo "version=${TAG#v}" >> $GITHUB_OUTPUT
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
           echo "releasing ${TAG}"
 
       - uses: actions/checkout@v6
@@ -142,19 +142,21 @@ jobs:
       - name: Build libraries
         run: |
           make build-lib
-          mv dist/libfrost.so dist/libfrost-${VERSION}-linux-amd64.so
-          mv dist/libfrost.a  dist/libfrost-${VERSION}-linux-amd64.a
-          mv dist/libfrost.h  dist/libfrost-${VERSION}.h
+          mv dist/libfrost.so "dist/libfrost-${VERSION}-linux-amd64.so"
+          mv dist/libfrost.a  "dist/libfrost-${VERSION}-linux-amd64.a"
+          mv dist/libfrost.h  "dist/libfrost-${VERSION}.h"
 
           make build-lib-fips
-          mv dist/fips/libfrost-fips.so dist/libfrost-fips-${VERSION}-linux-amd64.so
-          mv dist/fips/libfrost-fips.a  dist/libfrost-fips-${VERSION}-linux-amd64.a
-          mv dist/fips/libfrost-fips.h  dist/libfrost-fips-${VERSION}.h
+          mv dist/fips/libfrost-fips.so "dist/libfrost-fips-${VERSION}-linux-amd64.so"
+          mv dist/fips/libfrost-fips.a  "dist/libfrost-fips-${VERSION}-linux-amd64.a"
+          mv dist/fips/libfrost-fips.h  "dist/libfrost-fips-${VERSION}.h"
           rmdir dist/fips 2>/dev/null || true
 
       - name: Generate checksums
         run: |
           cd dist
+          # find leaves checksums.txt out.
+          # shellcheck disable=SC2094
           find . -maxdepth 1 -type f ! -name checksums.txt -printf '%f\n' | sort | xargs sha256sum > checksums.txt
           cat checksums.txt
 
@@ -202,9 +204,9 @@ jobs:
         id: registry
         run: |
           if [ "${{ github.server_url }}" = "https://github.com" ]; then
-            echo "host=ghcr.io" >> $GITHUB_OUTPUT
+            echo "host=ghcr.io" >> "$GITHUB_OUTPUT"
           else
-            echo "host=$(echo '${{ github.server_url }}' | sed -E 's#^https?://##')" >> $GITHUB_OUTPUT
+            echo "host=$(echo '${{ github.server_url }}' | sed -E 's#^https?://##')" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Extract metadata
