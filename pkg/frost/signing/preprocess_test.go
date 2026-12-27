@@ -1,10 +1,19 @@
 package signing
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ed25519_sha512"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ed448_shake256"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/p256_sha256"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/secp256k1_sha256"
+	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 )
 
 func TestPreprocess_GeneratesCorrectCount(t *testing.T) {
@@ -362,6 +371,173 @@ func TestPreprocessedNonces_Zeroize(t *testing.T) {
 		}
 		if !nonce.BindingNonce.IsZero() {
 			t.Errorf("Binding nonce %d should be zero after Zeroize()", i)
+		}
+	}
+}
+
+// TestPreprocessDeterministic_FixedSeed pins the derived nonces. The digest
+// covers every nonce and commitment; index 256 uses the second index byte.
+func TestPreprocessDeterministic_FixedSeed(t *testing.T) {
+	tests := []struct {
+		suite           ciphersuite.Ciphersuite
+		hiding, binding string // nonces of index 1
+		digest          string
+	}{
+		{
+			suite:   ed25519_sha512.New(),
+			hiding:  "f5c4e85c38988cee43cd649e70fbd21db8bbcca2a21bd399cb72f71826b78504",
+			binding: "cc6b2d5b71e1a434121b21f1c3d99f9543640aa0089b895454f4ec3ee04d6007",
+			digest:  "faf98e89b3351924106f40a3282856dd216b14d009194926cacd413cc060c8ac",
+		},
+		{
+			suite:   ed448_shake256.New(),
+			hiding:  "7e201b6838af306ba216104f629b43086f70e23cad2548adbe0cb7471b909f46a8b0677817a4a0b08e5115843c026d7c58ca11051188ae1700",
+			binding: "1cb1973f59cfc5fd0b9d2bc74a18fb87ad0dbd897f0e1eed18e7fb6382961f385681ed9f81d1e85d92f3b6dea6efcaab82392413ac961f1100",
+			digest:  "117f6ea883e108882a64882b3f663cd477bff98c546c180023be20a6e45a190a",
+		},
+		{
+			suite:   p256_sha256.New(),
+			hiding:  "e19573b45ee9a827921db51ff0fb5c7fedd3d06a28e0fa849ca0de103d0180b0",
+			binding: "74350ac1dc26184e09e0675b7da1cbdbe6e9b57dad6ad122a3f30c228603e02b",
+			digest:  "686e28aa3188e34b57b6625884d186fa6564bbbc0066b5555b4d88786b86202e",
+		},
+		{
+			suite:   ristretto255_sha512.New(),
+			hiding:  "a038dea904728b6ce51f9d0264e1b9840f3886a65a8da958ac56e108fcd27f0c",
+			binding: "b9b1ae5d486c5a6a8f3f4ba2ff5b414f7cd25d07b0493174018d511d7f7fad0f",
+			digest:  "7fe9befcd1551c79640567dee8f1636a392fdfd8a6adc5602b9acb8fac31551f",
+		},
+		{
+			suite:   secp256k1_sha256.New(),
+			hiding:  "fcfa5be9605dc81573cebdf0b2f6631480904e2e323653a60d232992285c88a4",
+			binding: "a16681c3902655a8463f4417ce0bbe31c36e4229da2f68e1e3fe998aad8b4f50",
+			digest:  "7639760ae0ad54b5b139738ee49ebca71c8bdd488c9d2113205967a379135f6e",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.suite.ID(), func(t *testing.T) {
+			got, err := PreprocessDeterministic(257, 7, []byte("fixed seed for the nonce derivation"), tt.suite)
+			if err != nil {
+				t.Fatalf("PreprocessDeterministic failed: %v", err)
+			}
+			if len(got.Nonces) != 257 || len(got.Commitments) != 257 {
+				t.Fatalf("got %d nonces and %d commitments, want 257", len(got.Nonces), len(got.Commitments))
+			}
+			digest := sha256.New()
+			for i, n := range got.Nonces {
+				c := got.Commitments[i]
+				if c.Identifier != 7 || n.Commitments != c {
+					t.Fatalf("index %d: commitments of the nonces are %v, want %v", i, n.Commitments, c)
+				}
+				digest.Write(n.HidingNonce.Bytes())
+				digest.Write(n.BindingNonce.Bytes())
+				digest.Write(c.HidingNonceCommitment.Bytes())
+				digest.Write(c.BindingNonceCommitment.Bytes())
+			}
+			for _, v := range []struct{ name, got, want string }{
+				{"hiding nonce", hex.EncodeToString(got.Nonces[1].HidingNonce.Bytes()), tt.hiding},
+				{"binding nonce", hex.EncodeToString(got.Nonces[1].BindingNonce.Bytes()), tt.binding},
+				{"digest", hex.EncodeToString(digest.Sum(nil)), tt.digest},
+			} {
+				if v.got != v.want {
+					t.Errorf("%s is %s, want %s", v.name, v.got, v.want)
+				}
+			}
+		})
+	}
+}
+
+// trackedScalar counts the calls of Sub, which SigningNonces.Zeroize uses.
+type trackedScalar struct {
+	group.Scalar
+	subs *int
+}
+
+func (s trackedScalar) Sub(group.Scalar) group.Scalar {
+	*s.subs++
+	return s
+}
+
+// nonceGroup hands out tracked scalars. It fails on one RandomScalar call or
+// returns the identity from the listed ScalarBaseMult calls.
+type nonceGroup struct {
+	group.Group
+	subs                    int
+	randomCalls, failRandom int
+	multCalls               int
+	identity                map[int]bool
+	err                     error
+}
+
+func (g *nonceGroup) RandomScalar() (group.Scalar, error) {
+	g.randomCalls++
+	if g.randomCalls == g.failRandom {
+		return nil, g.err
+	}
+	scalar, err := g.Group.RandomScalar()
+	return trackedScalar{scalar, &g.subs}, err
+}
+
+func (g *nonceGroup) ScalarBaseMult(scalar group.Scalar) group.Element {
+	g.multCalls++
+	if g.identity[g.multCalls] {
+		return g.Identity()
+	}
+	return g.Group.ScalarBaseMult(scalar.(trackedScalar).Scalar)
+}
+
+// TestPreprocess_FailureAtThirdPair lets the third of four nonce pairs fail and
+// checks the error and that the two earlier pairs, and only those, are zeroized.
+func TestPreprocess_FailureAtThirdPair(t *testing.T) {
+	errRandom := errors.New("no randomness")
+	identityText := " is invalid: commitment is identity: " + frost.ErrIdentityElement.Error()
+
+	tests := []struct {
+		name       string
+		failRandom int
+		identity   map[int]bool
+		text       string
+		target     error
+	}{
+		{"hiding nonce", 5, nil, "parameter hidingNonce is invalid: failed to generate: no randomness", errRandom},
+		{"binding nonce", 6, nil, "parameter bindingNonce is invalid: failed to generate: no randomness", errRandom},
+		{"hiding commitment", 0, map[int]bool{5: true}, "parameter hidingCommitment" + identityText, frost.ErrIdentityElement},
+		{"binding commitment", 0, map[int]bool{6: true}, "parameter bindingCommitment" + identityText, frost.ErrIdentityElement},
+		{"both commitments", 0, map[int]bool{5: true, 6: true}, "parameter hidingCommitment" + identityText, frost.ErrIdentityElement},
+	}
+	for _, tt := range tests {
+		for _, deterministic := range []bool{false, true} {
+			if deterministic && tt.failRandom != 0 {
+				continue // derived nonces use no randomness
+			}
+			name := tt.name + "/random"
+			if deterministic {
+				name = tt.name + "/deterministic"
+			}
+			t.Run(name, func(t *testing.T) {
+				base := ristretto255_sha512.New()
+				grp := &nonceGroup{Group: base.Group(), failRandom: tt.failRandom, identity: tt.identity, err: errRandom}
+				suite := &hookSuite{Ciphersuite: base, grp: grp, h3: func(m []byte) group.Scalar {
+					return trackedScalar{base.H3(m), &grp.subs}
+				}}
+
+				var got *PreprocessedNonces
+				var err error
+				if deterministic {
+					got, err = PreprocessDeterministic(4, 1, []byte("seed"), suite)
+				} else {
+					got, err = Preprocess(4, 1, base.Group().NewScalar(), suite)
+				}
+				if got != nil {
+					t.Error("nonces returned together with an error")
+				}
+				if err == nil || err.Error() != tt.text || !errors.Is(err, tt.target) {
+					t.Errorf("error %v, want %q", err, tt.text)
+				}
+				if grp.subs != 4 {
+					t.Errorf("%d nonces zeroized, want 4", grp.subs)
+				}
+			})
 		}
 	}
 }
