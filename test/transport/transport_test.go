@@ -92,6 +92,57 @@ func startNode(t *testing.T, node *Node) {
 	})
 }
 
+// handle makes a node that has not started answer requests for path with handler.
+func handle(node *Node, path string, handler http.HandlerFunc) {
+	mux := http.NewServeMux()
+	mux.Handle("/", node.server.Handler)
+	mux.HandleFunc(path, handler)
+	node.server.Handler = mux
+}
+
+// requireStopped fails the test unless the serving goroutine of a node has ended and its address refuses connections.
+func requireStopped(t *testing.T, node *Node) {
+	t.Helper()
+	select {
+	case <-node.served:
+	default:
+		t.Error("The serving goroutine still runs")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), waitTimeout)
+	defer cancel()
+	if err := node.checkHealth(ctx); !isConnRefused(err) {
+		t.Errorf("Expected a refused connection, got: %v", err)
+	}
+	if t.Failed() {
+		t.FailNow()
+	}
+}
+
+// startAndStop calls Start, Stop and Addr of a node concurrently and returns the errors of Start and Stop.
+// Stop is called once ready is closed, or at once if ready is nil.
+func startAndStop(t *testing.T, node *Node, ready <-chan struct{}) (startErr, stopErr error) {
+	t.Helper()
+	var wg sync.WaitGroup
+	wg.Go(func() { startErr = node.Start() })
+	wg.Go(func() { node.Addr() })
+	wg.Go(func() {
+		if ready != nil && !waitFor(ready) {
+			stopErr = errors.New("the node did not become ready for Stop")
+			return
+		}
+		stopErr = node.Stop()
+	})
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	if !waitFor(done) {
+		t.Fatalf("Start and Stop did not both return within %v", waitTimeout)
+	}
+	return startErr, stopErr
+}
+
 // coordinator returns a coordinator that knows the nodes at addrs. Its idle connections are closed when the test
 // ends. Cleanups run last in, first out, so this happens before the nodes stop and wait for their connections.
 func (c *cluster) coordinator(t *testing.T, addrs map[frost.Identifier]string) *NetworkCoordinator {
@@ -413,14 +464,95 @@ func TestNodeStop(t *testing.T) {
 	if err := node.Stop(); err != nil {
 		t.Fatalf("Stop failed: %v", err)
 	}
+	requireStopped(t, node)
+}
 
-	select {
-	case <-node.served:
-	default:
-		t.Error("The serving goroutine still runs after Stop")
+// TestNodeStopDuringStart tests that a node is stopped once concurrent calls of Start and Stop have both returned.
+// The repetitions cover a Stop that comes before the server serves and one that comes after.
+func TestNodeStopDuringStart(t *testing.T) {
+	c := startCluster(t, 2, 3, 1)
+	for range 200 {
+		node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+		startErr, stopErr := startAndStop(t, node, nil)
+		if stopErr != nil {
+			t.Fatalf("Stop failed: %v", stopErr)
+		}
+		if startErr != nil && !strings.Contains(startErr.Error(), "node 2: health check on ") {
+			t.Fatalf("Expected no error or a failed health check, got: %v", startErr)
+		}
+		requireStopped(t, node)
 	}
-	if err := node.checkHealth(t.Context()); !isConnRefused(err) {
-		t.Errorf("Expected a refused connection after Stop, got: %v", err)
+}
+
+// TestNodeStopDuringHealthCheck tests that Stop ends a node whose health check is still running, without waiting for
+// the startup limit.
+func TestNodeStopDuringHealthCheck(t *testing.T) {
+	c := startCluster(t, 2, 3, 1)
+	node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+	node.startupTimeout = 4 * waitTimeout
+	node.shutdownTimeout = 50 * time.Millisecond
+	checking := make(chan struct{})
+	handle(node, "/health", func(_ http.ResponseWriter, r *http.Request) {
+		close(checking)
+		<-r.Context().Done()
+	})
+
+	startErr, stopErr := startAndStop(t, node, checking)
+	if !errors.Is(stopErr, context.DeadlineExceeded) {
+		t.Errorf("Expected an exceeded shutdown deadline from Stop, got: %v", stopErr)
+	}
+	if startErr == nil || !strings.Contains(startErr.Error(), "node 2: health check on ") {
+		t.Errorf("Expected a failed health check from Start, got: %v", startErr)
+	}
+	requireStopped(t, node)
+}
+
+// TestNodeStartHealthCheckFails tests that Start reports a failed health check and leaves nothing running.
+func TestNodeStartHealthCheckFails(t *testing.T) {
+	c := startCluster(t, 2, 3, 1)
+	for _, tc := range []struct {
+		name           string
+		startupTimeout time.Duration
+		health         http.HandlerFunc
+		want           func(error) bool
+	}{
+		{
+			"status 503", lifecycleTimeout,
+			func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) },
+			func(err error) bool { return strings.HasSuffix(err.Error(), ": status 503") },
+		},
+		{
+			"stalled", 100 * time.Millisecond,
+			func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() },
+			func(err error) bool { return errors.Is(err, context.DeadlineExceeded) },
+		},
+		{
+			"truncated body", lifecycleTimeout,
+			func(w http.ResponseWriter, _ *http.Request) { w.Header().Set("Content-Length", "1") },
+			func(err error) bool { return errors.Is(err, io.ErrUnexpectedEOF) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+			node.startupTimeout = tc.startupTimeout
+			handle(node, "/health", tc.health)
+
+			err := node.Start()
+			if err == nil {
+				t.Cleanup(func() {
+					if err := node.Stop(); err != nil {
+						t.Errorf("Failed to stop node: %v", err)
+					}
+				})
+				t.Fatal("Expected Start to fail")
+			}
+			// An exceeded deadline of the shutdown must not pass for one of the health check.
+			if !tc.want(err) || !strings.HasPrefix(err.Error(), "node 2: health check on ") ||
+				strings.Contains(err.Error(), "shutdown") {
+				t.Errorf("Unexpected error: %v", err)
+			}
+			requireStopped(t, node)
+		})
 	}
 }
 
@@ -452,13 +584,10 @@ func TestNodeStopClosesOpenConnections(t *testing.T) {
 
 	handling := make(chan struct{})
 	release := make(chan struct{})
-	mux := http.NewServeMux()
-	mux.Handle("/", node.server.Handler)
-	mux.HandleFunc("/hold", func(http.ResponseWriter, *http.Request) {
+	handle(node, "/hold", func(http.ResponseWriter, *http.Request) {
 		close(handling)
 		<-release
 	})
-	node.server.Handler = mux
 	startNode(t, node)
 	defer close(release)
 
@@ -494,6 +623,22 @@ func TestNodeStopClosesOpenConnections(t *testing.T) {
 	}
 }
 
+// TestCoordinatorTransport tests that a coordinator closes idle connections after a time and does not share the
+// default transport.
+func TestCoordinatorTransport(t *testing.T) {
+	c := &cluster{suite: ristretto255_sha512.New(), minSigners: 2}
+	transport, ok := c.coordinator(t, nil).client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("The coordinator has no HTTP transport of its own")
+	}
+	if transport == http.DefaultTransport {
+		t.Error("The coordinator uses the shared default transport")
+	}
+	if transport.IdleConnTimeout <= 0 {
+		t.Errorf("Expected a finite idle timeout, got: %v", transport.IdleConnTimeout)
+	}
+}
+
 // TestResponseSizeLimit tests that a response of the maximum size is read, and that a longer one is an error even
 // if the part within the limit can be decoded.
 func TestResponseSizeLimit(t *testing.T) {
@@ -525,6 +670,70 @@ func TestResponseSizeLimit(t *testing.T) {
 				t.Errorf("Unexpected decoded response: %+v", resp)
 			}
 		})
+	}
+}
+
+// TestPostBadResponse tests that an incomplete response and one that is not JSON are errors, although the status is 200.
+func TestPostBadResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentLength, answer, want string
+	}{
+		{"truncated", "100", `{"valid":true}`, "read response with status 200: unexpected EOF"},
+		{"not JSON", "2", "OK", "decode response: "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", tc.contentLength)
+				if _, err := io.WriteString(w, tc.answer); err != nil {
+					t.Errorf("write answer: %v", err)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			c := &cluster{suite: ristretto255_sha512.New(), minSigners: 2}
+			coordinator := c.coordinator(t, map[frost.Identifier]string{1: server.Listener.Addr().String()})
+			resp, err := post[VerifyResponse](t.Context(), coordinator, 1, "verify", VerifyRequest{})
+			if resp.Valid || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Expected %q, got: %+v, error %v", tc.want, resp, err)
+			}
+		})
+	}
+}
+
+// TestReadPostRejects tests the answers to a request that is not a POST and to one whose body is not JSON.
+func TestReadPostRejects(t *testing.T) {
+	for _, tc := range []struct {
+		method, body string
+		want         int
+	}{
+		{http.MethodGet, "{}", http.StatusMethodNotAllowed},
+		{http.MethodPost, "{", http.StatusBadRequest},
+	} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(t.Context(), tc.method, "/round1", strings.NewReader(tc.body))
+		if readPost(w, r, &RoundOneRequest{}) || w.Code != tc.want {
+			t.Errorf("%s with body %q: expected a rejection with status %d, got status %d", tc.method, tc.body, tc.want, w.Code)
+		}
+	}
+}
+
+// TestDeserializeCommitmentsUndecodable tests that the error names the commitment and the participant.
+func TestDeserializeCommitmentsUndecodable(t *testing.T) {
+	suite := ristretto255_sha512.New()
+	valid, undecodable := suite.Group().Generator().Bytes(), []byte{1}
+	for _, tc := range []struct {
+		hiding, binding []byte
+		want            string
+	}{
+		{undecodable, valid, "hiding commitment of participant 3"},
+		{valid, undecodable, "binding commitment of participant 3"},
+	} {
+		_, err := deserializeCommitments(suite, []SerializableCommitments{
+			{Identifier: 3, HidingNonceCommitment: tc.hiding, BindingNonceCommitment: tc.binding},
+		})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("Expected an error for the %s, got: %v", tc.want, err)
+		}
 	}
 }
 

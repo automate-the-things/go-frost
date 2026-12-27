@@ -21,30 +21,35 @@ import (
 	"github.com/jeremyhahn/go-frost/pkg/frost/signing"
 )
 
-// lifecycleTimeout bounds the readiness check in Start and, by default, the graceful shutdown in Stop.
+// lifecycleTimeout is the default bound of the startup in Start and of the graceful shutdown in Stop.
 const lifecycleTimeout = 5 * time.Second
 
 // Node represents a FROST participant node that exposes HTTP endpoints
 // for participating in distributed signing protocols.
 type Node struct {
 	id          frost.Identifier
-	addr        string
+	addr        string // replaced by Start with the bound address
 	suite       ciphersuite.Ciphersuite
 	keyPackage  frost.KeyPackage
 	participant signing.Participant
 	server      *http.Server
 	listener    net.Listener // set by Start
 
+	// startupTimeout bounds the bind and the readiness check in Start.
+	startupTimeout time.Duration
+
 	// shutdownTimeout bounds the graceful shutdown in Stop.
 	shutdownTimeout time.Duration
 
-	// served is closed when the serving goroutine ends; serveErr is set before that.
+	// served is set by Start and closed when the serving goroutine ends; serveErr is set before that.
 	served   chan struct{}
 	serveErr error
 
 	// Session management
 	sessions map[string]*NodeSession
-	mu       sync.RWMutex
+
+	// mu guards sessions, addr, listener and served.
+	mu sync.RWMutex
 }
 
 // NodeSession represents a signing session on a node.
@@ -65,6 +70,7 @@ func NewNode(id frost.Identifier, addr string, suite ciphersuite.Ciphersuite, ke
 		participant: signing.NewParticipant(keyPackage, suite),
 		sessions:    make(map[string]*NodeSession),
 
+		startupTimeout:  lifecycleTimeout,
 		shutdownTimeout: lifecycleTimeout,
 	}
 
@@ -88,6 +94,8 @@ func NewNode(id frost.Identifier, addr string, suite ciphersuite.Ciphersuite, ke
 // meaningful after a successful Start: when the node is constructed with port
 // 0 the real port is not known until the listener is bound.
 func (n *Node) Addr() string {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	return n.addr
 }
 
@@ -97,8 +105,11 @@ func (n *Node) Addr() string {
 // The bind is synchronous, so a port conflict fails here with the address in
 // the error. A readiness check alone could not tell this node's server from
 // another process that already holds the port.
+//
+// Stop may be called at the same time. The node then ends stopped, and Start
+// returns an error if its readiness check did not come through before that.
 func (n *Node) Start() error {
-	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), n.startupTimeout)
 	defer cancel()
 
 	var lc net.ListenConfig
@@ -109,12 +120,15 @@ func (n *Node) Start() error {
 
 	// Record the bound address: with port 0 the kernel picks the port, and
 	// that resolved value is what peers must be told to dial.
+	served := make(chan struct{})
+	n.mu.Lock()
 	n.addr = ln.Addr().String()
 	n.listener = ln
+	n.served = served
+	n.mu.Unlock()
 
-	n.served = make(chan struct{})
 	go func() {
-		defer close(n.served)
+		defer close(served)
 		if err := n.server.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 			n.serveErr = fmt.Errorf("node %d: serve: %w", n.id, err)
 		}
@@ -123,14 +137,14 @@ func (n *Node) Start() error {
 	// The bound listener queues connections until Serve accepts them, so one
 	// request is enough: it waits for the server and needs no retry.
 	if err := n.checkHealth(ctx); err != nil {
-		return errors.Join(fmt.Errorf("node %d: health check on %s: %w", n.id, n.addr, err), n.Stop())
+		return errors.Join(fmt.Errorf("node %d: health check on %s: %w", n.id, n.Addr(), err), n.Stop())
 	}
 	return nil
 }
 
 // checkHealth requests /health once, on a connection that is not kept open.
 func (n *Node) checkHealth(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s/health", n.addr), http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s/health", n.Addr()), http.NoBody)
 	if err != nil {
 		return err
 	}
@@ -159,8 +173,14 @@ func (n *Node) Stop() error {
 	if err := n.server.Shutdown(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("node %d: shutdown: %w", n.id, err), n.server.Close())
 	}
-	if n.served != nil {
-		<-n.served
+
+	// Read served only after the shutdown. If Start has not set it yet, its server can no longer serve: Serve closes
+	// the listener and returns, the readiness check fails, and Start itself waits for the serving goroutine.
+	n.mu.RLock()
+	served := n.served
+	n.mu.RUnlock()
+	if served != nil {
+		<-served
 		errs = append(errs, n.serveErr)
 	}
 	return errors.Join(errs...)
