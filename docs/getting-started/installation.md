@@ -1,6 +1,6 @@
 # Getting Started with go-frost
 
-> **Status: REFERENCE** · Last verified: 2026-12-23
+> **Status: REFERENCE** · Last verified: 2026-12-27
 > Installation and first-signature walkthrough for go-frost. The contract lives in [API Reference](../api/reference.md).
 
 This guide will help you get started with go-frost, a FROST threshold signature implementation in Go.
@@ -19,7 +19,7 @@ This guide will help you get started with go-frost, a FROST threshold signature 
 ### Prerequisites
 
 - Go 1.27.2 or later
-- Git
+- Git and `make`, only if you clone the repository
 
 ### Install the Package
 
@@ -54,6 +54,12 @@ Add the packages it imports to `go.mod` and `go.sum`, then run it:
 ```bash
 go mod tidy
 go run main.go
+```
+
+Output:
+
+```text
+Ciphersuite: FROST(ristretto255, SHA-512)
 ```
 
 ## Basic Concepts
@@ -150,6 +156,16 @@ func main() {
     }
     fmt.Println("Different participants created valid signature!")
 }
+```
+
+Put it in `main.go` and run it as before. Output:
+
+```text
+Using ciphersuite: FROST(ristretto255, SHA-512)
+Generated keys for 3 participants
+Signature created successfully
+Signature verified successfully!
+Different participants created valid signature!
 ```
 
 ## Common Patterns
@@ -341,8 +357,13 @@ if err != nil {
     return
 }
 
-if err := frostService.Verify(message, signature, groupPublicKey); errors.Is(err, frost.ErrInvalidSignature) {
-    log.Println("Signature verification failed")
+if err := frostService.Verify(message, signature, groupPublicKey); err != nil {
+    if errors.Is(err, frost.ErrInvalidSignature) {
+        log.Println("Signature verification failed")
+        return
+    }
+    log.Printf("Error: %v", err)
+    return
 }
 ```
 
@@ -363,7 +384,7 @@ Now that you understand the basics:
 2. Explore the [API Reference](../api/reference.md) for detailed API documentation
 3. Check out more [Examples](../examples/README.md) for advanced use cases
 4. Review [RFC Compliance](../rfc-compliance/README.md) for specification details
-5. Learn about [Testing](../guides/testing.md) your FROST implementation
+5. Read the [Testing guide](../guides/testing.md) to see how go-frost is tested
 
 ## Tips and Best Practices
 
