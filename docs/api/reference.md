@@ -1180,7 +1180,16 @@ func SignSignatureShare(participantID frost.Identifier, share frost.SignatureSha
 `crypto.Signer` instead of a private key. `Ed25519Authenticator` also has
 `AddPublicKey`, `RemovePublicKey`, `GetPublicKey` and `ParticipantCount`.
 `SerializeCommitment` and `SerializeSignatureShare` return the bytes of a value,
-and `AuthenticationProof` holds `ParticipantID`, `Signature` and `Timestamp`.
+and `AuthenticationProof` holds `ParticipantID`, `Signature` and `Timestamp`. No
+function in the package takes or returns an `AuthenticationProof`.
+
+`NewEd25519Authenticator` keeps the map that you pass and does not copy it.
+`AddPublicKey` writes to that map and panics if it is nil. `GetPublicKey` returns
+nil for an identifier that has no key.
+
+`SignCommitment` and `SignSignatureShare` return an error if the private key is not
+`ed25519.PrivateKeySize` bytes long. The `WithSigner` functions call `Sign` with a
+nil random source and `crypto.Hash(0)`, and wrap the error of the signer.
 
 A proof covers the participant identifier and the commitment or share. The caller
 must bind it to a session. See
@@ -1213,7 +1222,8 @@ Counts misbehavior and excludes a participant at a threshold.
 | `MisbehaviorNonceReuse` | `MaxNonceReuses` | 1 |
 | `MisbehaviorInvalidCommitment` | `MaxInvalidCommitments` | 3 |
 
-`RecordRetention` is 30 days by default. See
+`RecordRetention` is 30 days by default. `InMemoryReputationTracker` does not read
+it: pass the period to `CleanupOldRecords`. See
 [Misbehavior tracking](../misbehavior-tracking/user.md).
 
 ```go
@@ -1331,6 +1341,28 @@ Fields: `IdentifiableAbortEnabled`, `NonceReuseProtection`, `NonceTracker`,
 `RequireCommitmentsSorted`, `MessageValidator`, `MaxMessageSize`,
 `ParticipantAuthenticator`, `ReputationTracker` and `ReputationConfig`.
 `DefaultProductionConfig` sets no authenticator; supply one.
+
+| Field | `DefaultProductionConfig` | `DefaultDevelopmentConfig` | `InsecureConfig` |
+|---|---|---|---|
+| `IdentifiableAbortEnabled` | true | true | false |
+| `NonceReuseProtection` | true | true | false |
+| `NonceTracker` | nil | nil | nil |
+| `SessionTimeout` | 1 hour | 5 minutes | 0 |
+| `CommitmentExpiration` | 24 hours | 1 hour | 0 |
+| `MaxSignersPerSession` | 1000 | 1000 | 0 |
+| `RequireCommitmentsSorted` | true | true | true |
+| `MessageValidator` | `SizeValidator`, 1 MiB | `SizeValidator`, 1 MiB | `NoOpValidator` |
+| `MaxMessageSize` | 1 MiB | 1 MiB | 0 |
+| `ParticipantAuthenticator` | nil | nil | nil |
+| `ReputationTracker` | `InMemoryReputationTracker` | `InMemoryReputationTracker` | nil |
+| `ReputationConfig` | `DefaultReputationConfig()` | `DefaultReputationConfig()` | Zero value |
+
+`Validate` checks three fields. It returns `ErrInvalidSession` for a negative
+`SessionTimeout`. It returns `ErrInvalidCommitmentData` for a negative
+`CommitmentExpiration` or a `MaxSignersPerSession` above 10000.
+
+`GetOrCreateNonceTracker` wraps `NonceTracker`. If the field is nil, it first stores
+a new `InMemoryCommitmentTracker` there, so later calls share one tracker.
 
 ### Security Errors
 
@@ -1491,6 +1523,11 @@ For the command-line tool, see [frost CLI](../frost-cli/cli.md).
 `SessionManager` and each `SigningSession` guard their state with a
 `sync.RWMutex`. `MultiSigner` and `Ed25519Authenticator` have no lock: guard them
 yourself. Run one session at a time on a `Coordinator`.
+
+`InMemoryReputationTracker` and `InMemoryCommitmentTracker` are safe for concurrent
+use. `CompositeValidator.Add`, `SetGlobalSanitizer` and
+`SecurityConfig.GetOrCreateNonceTracker` take no lock: call them before other
+goroutines use the value.
 
 ## Constant Time
 
