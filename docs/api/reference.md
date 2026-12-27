@@ -203,8 +203,8 @@ type CulpritError interface {
 func GetCulprits(err error) []Identifier
 ```
 
-`GetCulprits` returns the participants an error names, also when the error is
-wrapped, and nil when it names none. `ParticipantError`, `SignatureShareError`,
+`GetCulprits` returns the participants that the first `CulpritError` in the chain
+names, and nil when the chain has none. `ParticipantError`, `SignatureShareError`,
 `ProofOfKnowledgeError` and `SecretShareError` implement `CulpritError`;
 `ParameterError` and `VerificationError` do not. See
 [Identifiable abort](../identifiable-abort/engineering.md).
@@ -380,6 +380,12 @@ type Ciphersuite interface {
 | `Hash` | The hash function without domain separation | Bytes |
 | `HashToCurve` | Mapping bytes to a group element | Element |
 
+`H4`, `H5` and `Hash` return 64 bytes for Ed25519 and ristretto255, 114 bytes for
+Ed448, and 32 bytes for P-256 and secp256k1.
+
+`VerifySignature` takes the signature as `R` followed by `z`, each in the fixed
+length of the group. It returns nil when the signature is valid.
+
 ### Suite Packages
 
 Each package below `pkg/frost/ciphersuite` has a `New()` constructor.
@@ -401,11 +407,11 @@ Package `pkg/frost/ciphersuite/suites`.
 
 | Function | Description |
 |---|---|
-| `Parse(name string) (ciphersuite.CiphersuiteID, error)` | Accepts the identifier, the short name or `<group>-<hash>`, in any case. An empty name gives `Default()` |
-| `Get(id ciphersuite.CiphersuiteID) (ciphersuite.Ciphersuite, error)` | Returns the suite |
+| `Parse(name string) (ciphersuite.CiphersuiteID, error)` | Accepts the identifier, the short name or `<group>-<hash>`, in any case. Ignores spaces around the name. An empty name gives `Default()` |
+| `Get(id ciphersuite.CiphersuiteID) (ciphersuite.Ciphersuite, error)` | Returns a new instance of the suite. Takes the exact identifier; for other names use `ByName` |
 | `ByName(name string) (ciphersuite.Ciphersuite, error)` | `Parse`, then `Get` |
 | `List() []ciphersuite.CiphersuiteID` | All suites |
-| `ShortName(id ciphersuite.CiphersuiteID) string` | For example `ristretto255` |
+| `ShortName(id ciphersuite.CiphersuiteID) string` | For example `ristretto255`. Returns an unknown identifier unchanged |
 | `Default() ciphersuite.CiphersuiteID` | ristretto255, or P-256 when the Go FIPS 140-3 module is active |
 | `FIPSSelectable(id ciphersuite.CiphersuiteID) bool` | True for P-256 only |
 
@@ -512,6 +518,15 @@ type Element interface {
 Scalar multiplication is `Group.ScalarMult`. Compare secret scalars with `Equal`,
 not with `Compare`.
 
+Operations return a new value and leave their operands unchanged. Only `Zeroize`
+changes its scalar. Every argument must be non-nil and come from the same group;
+other values cause a panic.
+
+`NewScalar` returns zero and `NewElement` returns the identity. `Inv` of zero
+returns `frost.ErrZeroScalar`. `Order` and `Scalar.Bytes` use the byte order that
+`ByteOrder` returns. `Cofactor` is 8 for Ed25519, 4 for Ed448 and 1 for the other
+groups.
+
 Each implementation package has a `NewGroup()` constructor and the constants
 `ScalarSize` and `ElementSize`, in bytes.
 
@@ -549,6 +564,10 @@ func NewScalarFromNat(nat *bigmod.Nat) *Scalar
 func NewElement(point *secp.Point) *Element
 func NewScalar(value *secp.Scalar) *Scalar
 ```
+
+The pointer you pass is kept, not copied, so do not change the value afterwards.
+`NewScalar` and `NewScalarFromBytes` of `ed448` and `NewScalarFromBigInt` of `p256`
+do copy it.
 
 Pass a valid point of the group to `NewElement`. For bytes from another party,
 use `Group.DeserializeElement` and `Group.DeserializeScalar` instead.
@@ -626,6 +645,9 @@ func NewVSS(grp group.Group) VSS
 ```
 
 Feldman verifiable secret sharing, for code that builds its own key generation.
+`CreateCommitments` returns one commitment per coefficient, and its `Identifier` is
+the position of the coefficient, starting at 0. `CombineShares` returns the sum of
+the shares; to rebuild a secret, use [`Reconstruct`](#reconstruction).
 
 ### Distributed Key Generation
 
@@ -671,13 +693,16 @@ The caller must:
 | Error | Cause |
 |---|---|
 | `ErrInvalidThreshold`, `ErrInvalidParticipant` | Bad input to `Part1` |
-| `ErrInsufficientParticipants` | `Part2` did not get one package from each other participant |
+| `ErrInvalidParameters` | The secret package is nil, or the two maps passed to `Part3` have different keys |
+| `ErrInsufficientParticipants` | A map passed to `Part2` or `Part3` does not have `MaxSigners - 1` packages |
 | `ErrInvalidCommitment` | A commitment has the wrong length |
 | `*frost.ProofOfKnowledgeError` | A proof of knowledge failed; names the sender |
 | `*frost.SecretShareError` | A round 2 share failed; names the sender |
 
 `VerifyProofOfKnowledge(identifier, pkg, suite)` and
 `VerifyShare(identifier, share, commitment, suite)` run the two checks separately.
+`VerifyShare` takes the identifier of the recipient, and its error names the
+recipient, not the sender.
 
 ### Refreshing Shares
 
@@ -766,6 +791,10 @@ One signer. Before `RoundTwo`, the signer must check that its own entry in the
 commitment list equals the commitments it sent, and that it agrees to sign the
 message.
 
+`VerifySignatureShare` needs a key package from `FrostService.GenerateKeys` or
+`Dealer.GenerateShares`. With packages from `TrustedDealerKeygen` or distributed
+key generation, use [`AggregateWithVerification`](#aggregator).
+
 ### Aggregator
 
 ```go
@@ -810,7 +839,8 @@ func AggregateWithStrategy(
 `FirstCheater` or `AllCheaters`, and `Unknown` for any other value.
 
 An invalid share gives a `*frost.SignatureShareError`. The verification keys are
-the same as for `AggregateWithVerification`. See
+the same as for `AggregateWithVerification`; `CheaterDetectionDisabled` does not use
+them. An unknown strategy gives `ErrInvalidParameters`. See
 [Identifiable abort](../identifiable-abort/engineering.md).
 
 ### Coordinator
@@ -978,11 +1008,16 @@ func RerandomizedAggregate(
 | Function | Counterpart |
 |---|---|
 | `NewRerandomizedParticipant(keyPackage, params, suite)` | `NewParticipant`; returns a `*RerandomizedParticipant` with `RoundOne` and `RoundTwo` |
-| `NewRerandomizedAggregator(suite, minSigners, params)` | `NewAggregator`; returns a `*RerandomizedAggregator` with `Aggregate`, `Verify` and `GetRandomizedPublicKey` |
+| `NewRerandomizedAggregator(suite, minSigners, params)` | `NewAggregator`; returns a `*RerandomizedAggregator` with `Aggregate`, `Verify` and `GetRandomizedPublicKey`. Its `Aggregate(commitmentList, msg, signatureShares, verificationShares)` works like `AggregateWithVerification` |
 | `RerandomizedSign` | `Sign` |
 | `RerandomizedAggregate` | `Aggregate` |
 | `RerandomizedVerify(msg, signature, params, suite)` | `VerifySignature` |
-| `RandomizeKeyPackage(keyPackage, params, suite)` | Returns the randomized key package |
+| `RandomizeKeyPackage(keyPackage, params, suite)` | None; returns a randomized copy of the key package |
+
+`NewRandomizedParams` uses the scalar you pass as the randomizer.
+`ComputeRandomizer` derives the randomizer from `randomness`, the commitment list
+and the message. The same inputs, with the list in the same order, give the same
+parameters. `randomness` and `params` must not be nil.
 
 All signers need the same `RandomizedParams`. Pass the original key packages and
 verification keys to the functions that take `params`; they apply the randomizer.
@@ -1038,6 +1073,17 @@ type CommitmentListEncoder interface {
 
 `RandomBytesSize` is 32, the number of random bytes that go into a nonce.
 
+`PolynomialHelper.Generate` returns `degree + 1` coefficients, so a threshold of `t`
+needs degree `t - 1`. `Evaluate` returns zero for a polynomial without
+coefficients. In `DeriveInterpolatingValue`, `xi` must be one of `xCoords`, and
+`xCoords` must not contain duplicates; otherwise it returns
+`ErrInvalidParameters`.
+
+Pass commitment lists sorted by identifier, with both commitments set in each
+entry. `Encode` returns an empty slice for an empty list; the two `Compute` methods
+that take a list return `ErrEmptyCommitmentList`. `GetBindingFactor` returns the
+scalar in the list, not a copy.
+
 ## Serialization
 
 Package `pkg/frost/serialization`. A versioned byte format for values that travel
@@ -1090,7 +1136,8 @@ the header alone. The `DataType` constants are `DataTypeUnknown`,
 `DataTypeSignatureShare`.
 
 Errors: `ErrInvalidHeader`, `ErrVersionMismatch`, `ErrCiphersuiteMismatch`,
-`ErrDataTypeMismatch` and `ErrInvalidData`.
+`ErrDataTypeMismatch` and `ErrInvalidData`. An error from the group's own encoding
+or decoding is returned unchanged and matches none of these.
 
 ## Keystore
 
@@ -1129,7 +1176,7 @@ The file backend does not encrypt. Put its directory on an encrypted volume. Aft
 | `MemoryStorage` | The in-memory `StorageBackend` that `NewMemoryStorage` returns; its data is lost when the process ends |
 | `Config` | `Group`, `Storage` and `Tags` for `NewKeychainStore` |
 | `StorageBackend` | `Put`, `Get`, `Delete`, `Exists`, `List`, `Close`, and `PutSecret` and `GetSecret` for `*secmem.SecretBytes` |
-| `PutOptions` | `Permissions`, `Metadata`, `TTL`; `DefaultPutOptions()` uses mode `0600` |
+| `PutOptions` | `Permissions`, `Metadata`, and `TTL` in seconds; `DefaultPutOptions()` uses mode `0600` and no expiry. The file backend ignores `Metadata` and `TTL` |
 | `KeyMetadata` | `KeyID`, `GroupID`, `MinSigners`, `MaxSigners`, `CreatedAt`, `UpdatedAt`, `Tags` |
 | `GroupPublicKeyEntry` | `GroupID`, `PublicKey`, `MinSigners`, `MaxSigners`, `CreatedAt` |
 | `StoredKeyPackage` | The stored form of a key package, from `FromKeyPackage`; `Seal`, `OpenStoredKeyPackage` and `ToKeyPackage` convert it |
@@ -1153,7 +1200,9 @@ sentinels are `ErrNotFound`, `ErrAlreadyExists`, `ErrInvalidIdentifier`,
 `ErrDeserializeScalar`, `ErrSerializeElement`, `ErrDeserializeElement`,
 `ErrMarshalJSON`, `ErrUnmarshalJSON`, `ErrStorageBackend`, `ErrInvalidKeyPackage`,
 `ErrInvalidMetadata`, `ErrMissingSecretShare`, `ErrProtectedMemory` and
-`ErrPlaintextSerialization`.
+`ErrPlaintextSerialization`. When the keystore adds a cause, it returns a new
+`*KeystoreError`, and `errors.Is` does not match the sentinel. Extract the error with
+`errors.As` and compare its `Op` with the sentinel's.
 
 ## Security
 
@@ -1180,7 +1229,16 @@ func SignSignatureShare(participantID frost.Identifier, share frost.SignatureSha
 `crypto.Signer` instead of a private key. `Ed25519Authenticator` also has
 `AddPublicKey`, `RemovePublicKey`, `GetPublicKey` and `ParticipantCount`.
 `SerializeCommitment` and `SerializeSignatureShare` return the bytes of a value,
-and `AuthenticationProof` holds `ParticipantID`, `Signature` and `Timestamp`.
+and `AuthenticationProof` holds `ParticipantID`, `Signature` and `Timestamp`. No
+function in the package takes or returns an `AuthenticationProof`.
+
+`NewEd25519Authenticator` keeps the map that you pass and does not copy it.
+`AddPublicKey` writes to that map and panics if it is nil. `GetPublicKey` returns
+nil for an identifier that has no key.
+
+`SignCommitment` and `SignSignatureShare` return an error if the private key is not
+`ed25519.PrivateKeySize` bytes long. The `WithSigner` functions call `Sign` with a
+nil random source and `crypto.Hash(0)`, and wrap the error of the signer.
 
 A proof covers the participant identifier and the commitment or share. The caller
 must bind it to a session. See
@@ -1213,7 +1271,8 @@ Counts misbehavior and excludes a participant at a threshold.
 | `MisbehaviorNonceReuse` | `MaxNonceReuses` | 1 |
 | `MisbehaviorInvalidCommitment` | `MaxInvalidCommitments` | 3 |
 
-`RecordRetention` is 30 days by default. See
+`RecordRetention` is 30 days by default. `InMemoryReputationTracker` does not read
+it: pass the period to `CleanupOldRecords`. See
 [Misbehavior tracking](../misbehavior-tracking/user.md).
 
 ```go
@@ -1326,11 +1385,29 @@ func (c *SecurityConfig) GetOrCreateNonceTracker() *FrostNonceTracker
 A struct for the application's settings. Setting a field changes nothing by
 itself: the application reads the values and applies them.
 
-Fields: `IdentifiableAbortEnabled`, `NonceReuseProtection`, `NonceTracker`,
-`SessionTimeout`, `CommitmentExpiration`, `MaxSignersPerSession`,
-`RequireCommitmentsSorted`, `MessageValidator`, `MaxMessageSize`,
-`ParticipantAuthenticator`, `ReputationTracker` and `ReputationConfig`.
 `DefaultProductionConfig` sets no authenticator; supply one.
+
+| Field | `DefaultProductionConfig` | `DefaultDevelopmentConfig` | `InsecureConfig` |
+|---|---|---|---|
+| `IdentifiableAbortEnabled` | true | true | false |
+| `NonceReuseProtection` | true | true | false |
+| `NonceTracker` | nil | nil | nil |
+| `SessionTimeout` | 1 hour | 5 minutes | 0 |
+| `CommitmentExpiration` | 24 hours | 1 hour | 0 |
+| `MaxSignersPerSession` | 1000 | 1000 | 0 |
+| `RequireCommitmentsSorted` | true | true | true |
+| `MessageValidator` | `SizeValidator`, 1 MiB | `SizeValidator`, 1 MiB | `NoOpValidator` |
+| `MaxMessageSize` | 1 MiB | 1 MiB | 0 |
+| `ParticipantAuthenticator` | nil | nil | nil |
+| `ReputationTracker` | `InMemoryReputationTracker` | `InMemoryReputationTracker` | nil |
+| `ReputationConfig` | `DefaultReputationConfig()` | `DefaultReputationConfig()` | Zero value |
+
+`Validate` checks three fields. It returns `ErrInvalidSession` for a negative
+`SessionTimeout`. It returns `ErrInvalidCommitmentData` for a negative
+`CommitmentExpiration` or a `MaxSignersPerSession` above 10000.
+
+`GetOrCreateNonceTracker` wraps `NonceTracker`. If the field is nil, it first stores
+a new `InMemoryCommitmentTracker` there, so later calls share one tracker.
 
 ### Security Errors
 
@@ -1349,7 +1426,7 @@ use. It holds byte slices; it cannot hold a `group.Scalar`. See
 |---|---|
 | `Init()`, `Purge()` | Call at the start and the end of the process |
 | `NewSecretBytes(data []byte) *SecretBytes` | Seals `data` and overwrites the slice; nil for empty input |
-| `NewSecret(size int, fill func(dst []byte) (int, error)) (*SecretBytes, error)` | Lets `fill` write the secret directly into protected memory |
+| `NewSecret(size int, fill func(dst []byte) (int, error)) (*SecretBytes, error)` | Lets `fill` write the secret directly into protected memory. `fill` returns the number of bytes it wrote, which becomes the size of the secret |
 | `WithSecret(secret *SecretBytes, fn func([]byte) error) error` | Opens the secret for the duration of `fn` |
 | `Clone(s *SecretBytes) (*SecretBytes, error)` | Copies a secret |
 | `ZeroBytes(b []byte)` | Overwrites a slice with zeros |
@@ -1378,10 +1455,12 @@ func NewMultiSigner() *MultiSigner
 
 `FromCryptoSigner` wraps a key held elsewhere, for example in an HSM.
 `Ed25519Signer` is the type behind the first two constructors; call its `Destroy`
-method when you are finished. Its `PrivateKey` method is deprecated.
+method when you are finished. Its `PrivateKey` method is deprecated. Neither method
+is part of `Signer`, so both need a type assertion to `*signer.Ed25519Signer`.
 
 `MultiSigner` maps participant numbers to signers: `AddSigner`, `GetSigner`,
-`HasSigner`, `RemoveSigner`, `PublicKeys` and `Ed25519PublicKeys`.
+`HasSigner`, `RemoveSigner`, `PublicKeys` and `Ed25519PublicKeys`. `GetSigner`
+returns nil for a number that has no signer.
 
 ## Storage
 
@@ -1403,9 +1482,14 @@ func NewMemoryBackend() Backend
 func DefaultOptions() *Options
 ```
 
-`Options` has `Permissions`, `Metadata` and `TTL` in seconds. Errors:
+`Options` has `Permissions`, `Metadata` and `TTL` in seconds. The file backend uses
+only `Permissions`, and the memory backend uses only `TTL` and `Metadata`. Errors:
 `ErrNotFound`, `ErrAlreadyExists`, `ErrInvalidKey`, `ErrPermissionDenied` and
 `ErrStorageClosed`.
+
+`Put` replaces an existing value. `Get` returns a copy. `List` returns the keys that
+start with `prefix`, or every key when it is empty; do not rely on the order. Both
+backends are safe for concurrent use.
 
 `NewFileBackend` returns a `*FileBackend` and `NewMemoryBackend` a
 `*MemoryBackend`, both as a `Backend`. `MemoryBackend` has one more method, which
@@ -1491,6 +1575,11 @@ For the command-line tool, see [frost CLI](../frost-cli/cli.md).
 `SessionManager` and each `SigningSession` guard their state with a
 `sync.RWMutex`. `MultiSigner` and `Ed25519Authenticator` have no lock: guard them
 yourself. Run one session at a time on a `Coordinator`.
+
+`InMemoryReputationTracker` and `InMemoryCommitmentTracker` are safe for concurrent
+use. `CompositeValidator.Add`, `SetGlobalSanitizer` and
+`SecurityConfig.GetOrCreateNonceTracker` take no lock: call them before other
+goroutines use the value.
 
 ## Constant Time
 
