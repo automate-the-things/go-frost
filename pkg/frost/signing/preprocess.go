@@ -1,6 +1,8 @@
 package signing
 
 import (
+	"encoding/binary"
+
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group"
@@ -85,66 +87,17 @@ func Preprocess(
 	}
 
 	grp := suite.Group()
-
-	nonces := make([]frost.SigningNonces, count)
-	commitments := make([]frost.SigningCommitments, count)
-
-	for i := 0; i < count; i++ {
-		// Generate random hiding nonce
-		hidingNonce, err := grp.RandomScalar()
+	return newPreprocessedNonces(count, identifier, grp, func(int) (hiding, binding group.Scalar, err error) {
+		hiding, err = grp.RandomScalar()
 		if err != nil {
-			// Zeroize any already-generated nonces on error
-			for j := 0; j < i; j++ {
-				nonces[j].Zeroize()
-			}
-			return nil, frost.NewParameterError("hidingNonce", "failed to generate", err)
+			return nil, nil, frost.NewParameterError("hidingNonce", "failed to generate", err)
 		}
-
-		// Generate random binding nonce
-		bindingNonce, err := grp.RandomScalar()
+		binding, err = grp.RandomScalar()
 		if err != nil {
-			// Zeroize any already-generated nonces on error
-			for j := 0; j < i; j++ {
-				nonces[j].Zeroize()
-			}
-			return nil, frost.NewParameterError("bindingNonce", "failed to generate", err)
+			return hiding, nil, frost.NewParameterError("bindingNonce", "failed to generate", err)
 		}
-
-		// Compute commitments
-		hidingCommitment := grp.ScalarBaseMult(hidingNonce)
-		bindingCommitment := grp.ScalarBaseMult(bindingNonce)
-
-		// Security check: commitments must not be identity
-		if hidingCommitment.IsIdentity() {
-			for j := 0; j < i; j++ {
-				nonces[j].Zeroize()
-			}
-			return nil, frost.NewParameterError("hidingCommitment", "commitment is identity", frost.ErrIdentityElement)
-		}
-		if bindingCommitment.IsIdentity() {
-			for j := 0; j < i; j++ {
-				nonces[j].Zeroize()
-			}
-			return nil, frost.NewParameterError("bindingCommitment", "commitment is identity", frost.ErrIdentityElement)
-		}
-
-		commitments[i] = frost.SigningCommitments{
-			Identifier:             identifier,
-			HidingNonceCommitment:  hidingCommitment,
-			BindingNonceCommitment: bindingCommitment,
-		}
-
-		nonces[i] = frost.SigningNonces{
-			HidingNonce:  hidingNonce,
-			BindingNonce: bindingNonce,
-			Commitments:  commitments[i],
-		}
-	}
-
-	return &PreprocessedNonces{
-		Nonces:      nonces,
-		Commitments: commitments,
-	}, nil
+		return hiding, binding, nil
+	})
 }
 
 // PreprocessDeterministic generates nonces deterministically from a seed.
@@ -181,61 +134,56 @@ func PreprocessDeterministic(
 		return nil, frost.NewParameterError("seed", "cannot be empty", frost.ErrInvalidParameters)
 	}
 
-	grp := suite.Group()
+	return newPreprocessedNonces(count, identifier, suite.Group(), func(i int) (hiding, binding group.Scalar, err error) {
+		return deriveNonce(suite, seed, i, "hiding"), deriveNonce(suite, seed, i, "binding"), nil
+	})
+}
 
+// deriveNonce computes H3(seed || i || label || 0000). The index i takes four
+// bytes in little-endian order; four zero bytes follow the label.
+func deriveNonce(suite ciphersuite.Ciphersuite, seed []byte, i int, label string) group.Scalar {
+	input := make([]byte, len(seed)+8+len(label))
+	copy(input, seed)
+	binary.LittleEndian.PutUint32(input[len(seed):], uint32(i))
+	copy(input[len(seed)+4:], label)
+	nonce := suite.H3(input)
+	secmem.ZeroBytes(input)
+	return nonce
+}
+
+// newPreprocessedNonces builds count nonce pairs from the scalars that
+// nextNonces returns for each index. If nextNonces fails, it returns the scalars
+// it already made together with the error, and nil for the others. On an error
+// newPreprocessedNonces calls Zeroize on every scalar it received.
+func newPreprocessedNonces(
+	count int,
+	identifier frost.Identifier,
+	grp group.Group,
+	nextNonces func(i int) (hiding, binding group.Scalar, err error),
+) (*PreprocessedNonces, error) {
 	nonces := make([]frost.SigningNonces, count)
 	commitments := make([]frost.SigningCommitments, count)
 
-	for i := 0; i < count; i++ {
-		// Generate hiding nonce: H3(seed || i || "hiding")
-		hidingInput := make([]byte, len(seed)+8+6)
-		copy(hidingInput, seed)
-		hidingInput[len(seed)] = byte(i)
-		hidingInput[len(seed)+1] = byte(i >> 8)
-		hidingInput[len(seed)+2] = byte(i >> 16)
-		hidingInput[len(seed)+3] = byte(i >> 24)
-		copy(hidingInput[len(seed)+4:], "hiding")
-		hidingNonce := suite.H3(hidingInput)
-		secmem.ZeroBytes(hidingInput)
-
-		// Generate binding nonce: H3(seed || i || "binding")
-		bindingInput := make([]byte, len(seed)+8+7)
-		copy(bindingInput, seed)
-		bindingInput[len(seed)] = byte(i)
-		bindingInput[len(seed)+1] = byte(i >> 8)
-		bindingInput[len(seed)+2] = byte(i >> 16)
-		bindingInput[len(seed)+3] = byte(i >> 24)
-		copy(bindingInput[len(seed)+4:], "binding")
-		bindingNonce := suite.H3(bindingInput)
-		secmem.ZeroBytes(bindingInput)
-
-		// Compute commitments
-		hidingCommitment := grp.ScalarBaseMult(hidingNonce)
-		bindingCommitment := grp.ScalarBaseMult(bindingNonce)
-
-		// Security check: commitments must not be identity
-		if hidingCommitment.IsIdentity() {
-			for j := 0; j < i; j++ {
-				nonces[j].Zeroize()
+	for i := range count {
+		hiding, binding, err := nextNonces(i)
+		if err == nil {
+			commitments[i] = frost.SigningCommitments{
+				Identifier:             identifier,
+				HidingNonceCommitment:  grp.ScalarBaseMult(hiding),
+				BindingNonceCommitment: grp.ScalarBaseMult(binding),
 			}
-			return nil, frost.NewParameterError("hidingCommitment", "commitment is identity", frost.ErrIdentityElement)
+			err = checkNonceCommitments(commitments[i])
 		}
-		if bindingCommitment.IsIdentity() {
-			for j := 0; j < i; j++ {
-				nonces[j].Zeroize()
+		if err != nil {
+			zeroizeScalars(hiding, binding)
+			for _, n := range nonces[:i] {
+				zeroizeScalars(n.HidingNonce, n.BindingNonce)
 			}
-			return nil, frost.NewParameterError("bindingCommitment", "commitment is identity", frost.ErrIdentityElement)
+			return nil, err
 		}
-
-		commitments[i] = frost.SigningCommitments{
-			Identifier:             identifier,
-			HidingNonceCommitment:  hidingCommitment,
-			BindingNonceCommitment: bindingCommitment,
-		}
-
 		nonces[i] = frost.SigningNonces{
-			HidingNonce:  hidingNonce,
-			BindingNonce: bindingNonce,
+			HidingNonce:  hiding,
+			BindingNonce: binding,
 			Commitments:  commitments[i],
 		}
 	}
@@ -244,4 +192,24 @@ func PreprocessDeterministic(
 		Nonces:      nonces,
 		Commitments: commitments,
 	}, nil
+}
+
+// zeroizeScalars calls Zeroize on each scalar that is not nil.
+func zeroizeScalars(scalars ...group.Scalar) {
+	for _, scalar := range scalars {
+		if scalar != nil {
+			scalar.Zeroize()
+		}
+	}
+}
+
+// checkNonceCommitments returns an error if a commitment is the identity element.
+func checkNonceCommitments(c frost.SigningCommitments) error {
+	if c.HidingNonceCommitment.IsIdentity() {
+		return frost.NewParameterError("hidingCommitment", "commitment is identity", frost.ErrIdentityElement)
+	}
+	if c.BindingNonceCommitment.IsIdentity() {
+		return frost.NewParameterError("bindingCommitment", "commitment is identity", frost.ErrIdentityElement)
+	}
+	return nil
 }

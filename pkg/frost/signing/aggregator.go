@@ -97,58 +97,19 @@ type aggregator struct {
 // 6. For each signature share: z = z + signature_share
 // 7. Return signature (R, z)
 func (a *aggregator) Aggregate(groupPublicKey group.Element, commitmentList frost.CommitmentList, msg []byte, signatureShares []frost.SignatureShare) (frost.Signature, error) {
-	// Create helper instances
-	encoder := helpers.NewCommitmentListEncoder(a.suite.Group())
-	bindingComputer := helpers.NewBindingFactorComputer(a.suite)
-	commitmentComputer := helpers.NewGroupCommitmentComputer(a.suite.Group())
-
-	// 1. Validate commitment list
-	if err := encoder.ValidateCommitmentList(commitmentList); err != nil {
+	// 1-2. Validate the inputs
+	if err := validateAggregateInputs(a.suite.Group(), groupPublicKey, commitmentList, signatureShares, a.minSigners); err != nil {
 		return frost.Signature{}, err
 	}
 
-	// Validate group public key
-	if groupPublicKey == nil {
-		return frost.Signature{}, frost.NewParameterError("groupPublicKey", "cannot be nil", frost.ErrInvalidParameters)
-	}
-
-	// 2. Check that len(signatureShares) >= minSigners
-	if uint(len(signatureShares)) < uint(a.minSigners) {
-		return frost.Signature{}, frost.ErrInsufficientParticipants
-	}
-
-	// 3. Compute binding factors for all participants
-	bindingFactors, err := bindingComputer.Compute(groupPublicKey, commitmentList, msg)
+	// 3-4. Compute binding factors and group commitment R
+	_, groupCommitment, err := computeGroupCommitment(a.suite, groupPublicKey, commitmentList, msg)
 	if err != nil {
 		return frost.Signature{}, err
 	}
 
-	// 4. Compute group commitment R
-	groupCommitment, err := commitmentComputer.Compute(commitmentList, bindingFactors)
-	if err != nil {
-		return frost.Signature{}, err
-	}
-
-	// Security check: Group commitment must not be identity
-	// This could happen if commitments cancel out, indicating a potential attack
-	if groupCommitment.IsIdentity() {
-		return frost.Signature{}, frost.NewVerificationError("groupCommitment",
-			"group commitment is identity element", frost.ErrIdentityElement)
-	}
-
-	// 5. Initialize z = 0
-	z := a.suite.Group().NewScalar()
-
-	// 6. For each signature share: z = z + signature_share
-	for _, share := range signatureShares {
-		z = z.Add(share.SignatureShare)
-	}
-
-	// 7. Return signature (R, z)
-	return frost.Signature{
-		R: groupCommitment,
-		Z: z,
-	}, nil
+	// 5-7. Sum the shares and return signature (R, z)
+	return sumSignatureShares(a.suite.Group(), groupCommitment, signatureShares), nil
 }
 
 // AggregateWithVerification implements Aggregator.AggregateWithVerification
@@ -165,74 +126,24 @@ func (a *aggregator) Aggregate(groupPublicKey group.Element, commitmentList fros
 //  6. Sum all signature shares into z (only if all shares verified)
 //  7. Return signature (R, z)
 func (a *aggregator) AggregateWithVerification(groupPublicKey group.Element, commitmentList frost.CommitmentList, msg []byte, signatureShares []frost.SignatureShare, verificationShares []frost.VerificationShare) (frost.Signature, error) {
-	// Create helper instances
-	encoder := helpers.NewCommitmentListEncoder(a.suite.Group())
-	bindingComputer := helpers.NewBindingFactorComputer(a.suite)
-	commitmentComputer := helpers.NewGroupCommitmentComputer(a.suite.Group())
-	polynomialHelper := helpers.NewPolynomialHelper(a.suite.Group())
-	challengeComputer := helpers.NewChallengeComputer(a.suite)
-	grp := a.suite.Group()
-
-	// 1. Validate commitment list
-	if err := encoder.ValidateCommitmentList(commitmentList); err != nil {
+	// 1-2. Validate the inputs
+	if err := validateAggregateInputs(a.suite.Group(), groupPublicKey, commitmentList, signatureShares, a.minSigners); err != nil {
 		return frost.Signature{}, err
 	}
 
-	// Validate group public key
-	if groupPublicKey == nil {
-		return frost.Signature{}, frost.NewParameterError("groupPublicKey", "cannot be nil", frost.ErrInvalidParameters)
-	}
-
-	// 2. Check that len(signatureShares) >= minSigners
-	if uint(len(signatureShares)) < uint(a.minSigners) {
-		return frost.Signature{}, frost.ErrInsufficientParticipants
-	}
-
-	// Validate verification shares provided
 	if len(verificationShares) == 0 {
 		return frost.Signature{}, frost.NewParameterError("verificationShares", "cannot be empty for verification", frost.ErrInvalidParameters)
 	}
 
-	// 3. Compute binding factors for all participants
-	bindingFactors, err := bindingComputer.Compute(groupPublicKey, commitmentList, msg)
+	// 3-4. Compute binding factors, group commitment R and challenge
+	verifier, err := newShareVerifier(a.suite, groupPublicKey, commitmentList, msg)
 	if err != nil {
 		return frost.Signature{}, err
-	}
-
-	// 4. Compute group commitment R
-	groupCommitment, err := commitmentComputer.Compute(commitmentList, bindingFactors)
-	if err != nil {
-		return frost.Signature{}, err
-	}
-
-	// Security check: Group commitment must not be identity
-	if groupCommitment.IsIdentity() {
-		return frost.Signature{}, frost.NewVerificationError("groupCommitment",
-			"group commitment is identity element", frost.ErrIdentityElement)
-	}
-
-	// Compute challenge (needed for share verification)
-	challenge, err := challengeComputer.Compute(groupCommitment, groupPublicKey, msg)
-	if err != nil {
-		return frost.Signature{}, frost.NewParameterError("challenge", "failed to compute", err)
-	}
-
-	// Get participant identifiers from commitment list for Lagrange interpolation
-	// Uses group-specific byte ordering (little-endian for Ed25519/Ed448/ristretto255,
-	// big-endian for P-256/secp256k1)
-	participants := encoder.GetParticipants(commitmentList)
-	participantScalars := make([]group.Scalar, len(participants))
-	for i, id := range participants {
-		scalar, err := helpers.IdentifierToScalar(grp, id)
-		if err != nil {
-			return frost.Signature{}, frost.NewParameterError("participantScalar", "failed to create", err)
-		}
-		participantScalars[i] = scalar
 	}
 
 	// 5. Verify each signature share before aggregating
 	for _, share := range signatureShares {
-		// Find verification key for this participant
+		// The first entry for an identifier counts
 		var verificationKey group.Element
 		for _, vs := range verificationShares {
 			if vs.Identifier == share.Identifier {
@@ -246,77 +157,139 @@ func (a *aggregator) AggregateWithVerification(groupPublicKey group.Element, com
 				"verification key not found", frost.ErrInvalidParameters)
 		}
 
-		// Get binding factor for this participant
-		bindingFactor, err := bindingComputer.GetBindingFactor(bindingFactors, share.Identifier)
-		if err != nil {
-			return frost.Signature{}, frost.NewParticipantError(share.Identifier,
-				"binding factor not found", err)
-		}
-
-		// Find participant's commitment from list
-		var participantCommitment frost.SigningCommitments
-		found := false
-		for _, commitment := range commitmentList {
-			if commitment.Identifier == share.Identifier {
-				participantCommitment = commitment
-				found = true
-				break
-			}
-		}
-
-		if !found {
-			return frost.Signature{}, frost.NewParticipantError(share.Identifier,
-				"commitment not found in commitment list", frost.ErrInvalidCommitment)
-		}
-
-		// Compute lambda_i (Lagrange coefficient) for this participant
-		shareIDScalar, err := helpers.IdentifierToScalar(grp, share.Identifier)
-		if err != nil {
-			return frost.Signature{}, frost.NewParameterError("shareIDScalar", "failed to create", err)
-		}
-
-		lambda, err := polynomialHelper.DeriveInterpolatingValue(participantScalars, shareIDScalar)
-		if err != nil {
-			return frost.Signature{}, frost.NewParticipantError(share.Identifier,
-				"failed to compute interpolating value", err)
-		}
-
-		// Check sig_share * G == hiding + binding_factor * binding + lambda_i * verification_key * challenge; left side first.
-		left := grp.ScalarBaseMult(share.SignatureShare)
-
-		// Right side components:
-		// 1. hiding_commitment
-		right := participantCommitment.HidingNonceCommitment.Copy()
-
-		// 2. + binding_factor * binding_commitment
-		bindingTerm := grp.ScalarMult(participantCommitment.BindingNonceCommitment, bindingFactor)
-		right = right.Add(bindingTerm)
-
-		// 3. + lambda_i * verification_key * challenge
-		challengeTerm := grp.ScalarMult(verificationKey, challenge)
-		lambdaChallengeTerm := grp.ScalarMult(challengeTerm, lambda)
-		right = right.Add(lambdaChallengeTerm)
-
-		// Verify equation
-		if !left.Equal(right) {
-			return frost.Signature{}, frost.NewSignatureShareError(
-				[]frost.Identifier{share.Identifier},
-				"signature share verification failed: sig_share*G != commitment + lambda*pk*challenge",
-				frost.ErrInvalidSignatureShare)
+		if err := verifier.verify(share, verificationKey); err != nil {
+			return frost.Signature{}, err
 		}
 	}
 
-	// 6. All shares verified! Now aggregate them
+	// 6-7. All shares verified: sum them and return signature (R, z)
+	return sumSignatureShares(a.suite.Group(), verifier.groupCommitment, signatureShares), nil
+}
+
+// validateAggregateInputs checks the commitment list, the group public key and
+// the number of signature shares, in this order.
+func validateAggregateInputs(grp group.Group, groupPublicKey group.Element, commitmentList frost.CommitmentList, signatureShares []frost.SignatureShare, minSigners uint32) error {
+	if err := helpers.NewCommitmentListEncoder(grp).ValidateCommitmentList(commitmentList); err != nil {
+		return err
+	}
+	if groupPublicKey == nil {
+		return frost.NewParameterError("groupPublicKey", "cannot be nil", frost.ErrInvalidParameters)
+	}
+	if uint(len(signatureShares)) < uint(minSigners) {
+		return frost.ErrInsufficientParticipants
+	}
+	return nil
+}
+
+// computeGroupCommitment returns the binding factors and the group commitment.
+// A group commitment that is the identity element is an error: the commitments
+// cancel out, which can indicate an attack.
+func computeGroupCommitment(suite ciphersuite.Ciphersuite, groupPublicKey group.Element, commitmentList frost.CommitmentList, msg []byte) (frost.BindingFactorList, group.Element, error) {
+	bindingFactors, err := helpers.NewBindingFactorComputer(suite).Compute(groupPublicKey, commitmentList, msg)
+	if err != nil {
+		return nil, nil, err
+	}
+	groupCommitment, err := helpers.NewGroupCommitmentComputer(suite.Group()).Compute(commitmentList, bindingFactors)
+	if err != nil {
+		return nil, nil, err
+	}
+	if groupCommitment.IsIdentity() {
+		return nil, nil, frost.NewVerificationError("groupCommitment",
+			"group commitment is identity element", frost.ErrIdentityElement)
+	}
+	return bindingFactors, groupCommitment, nil
+}
+
+// sumSignatureShares returns the signature (R, z) with z the sum of all shares.
+func sumSignatureShares(grp group.Group, groupCommitment group.Element, signatureShares []frost.SignatureShare) frost.Signature {
 	z := grp.NewScalar()
 	for _, share := range signatureShares {
 		z = z.Add(share.SignatureShare)
 	}
+	return frost.Signature{R: groupCommitment, Z: z}
+}
 
-	// 7. Return signature (R, z)
-	return frost.Signature{
-		R: groupCommitment,
-		Z: z,
+// shareVerifier holds the values that the checks of all signature shares of one
+// signature have in common.
+type shareVerifier struct {
+	suite              ciphersuite.Ciphersuite
+	commitmentList     frost.CommitmentList
+	bindingFactors     frost.BindingFactorList  // in the order of commitmentList
+	indexes            map[frost.Identifier]int // positions in both lists
+	groupCommitment    group.Element
+	challenge          group.Scalar
+	participantScalars []group.Scalar
+}
+
+// newShareVerifier computes the common values from validated inputs.
+func newShareVerifier(suite ciphersuite.Ciphersuite, groupPublicKey group.Element, commitmentList frost.CommitmentList, msg []byte) (*shareVerifier, error) {
+	bindingFactors, groupCommitment, err := computeGroupCommitment(suite, groupPublicKey, commitmentList, msg)
+	if err != nil {
+		return nil, err
+	}
+
+	challenge, err := helpers.NewChallengeComputer(suite).Compute(groupCommitment, groupPublicKey, msg)
+	if err != nil {
+		return nil, frost.NewParameterError("challenge", "failed to compute", err)
+	}
+
+	// Participant identifiers as scalars for the Lagrange interpolation
+	participantScalars := make([]group.Scalar, len(commitmentList))
+	indexes := make(map[frost.Identifier]int, len(commitmentList))
+	for i, commitment := range commitmentList {
+		indexes[commitment.Identifier] = i
+		participantScalars[i], err = helpers.IdentifierToScalar(suite.Group(), commitment.Identifier)
+		if err != nil {
+			return nil, frost.NewParameterError("participantScalar", "failed to create", err)
+		}
+	}
+
+	return &shareVerifier{
+		suite:              suite,
+		commitmentList:     commitmentList,
+		bindingFactors:     bindingFactors,
+		indexes:            indexes,
+		groupCommitment:    groupCommitment,
+		challenge:          challenge,
+		participantScalars: participantScalars,
 	}, nil
+}
+
+// verify checks one signature share against the participant's verification key:
+// sig_share * G == hiding + binding_factor * binding + lambda_i * verification_key * challenge
+func (v *shareVerifier) verify(share frost.SignatureShare, verificationKey group.Element) error {
+	grp := v.suite.Group()
+
+	index, ok := v.indexes[share.Identifier]
+	if !ok {
+		return frost.NewParticipantError(share.Identifier, "binding factor not found",
+			frost.NewParticipantError(share.Identifier, "binding factor not found", frost.ErrInvalidParticipant))
+	}
+	commitment := v.commitmentList[index]
+	bindingFactor := v.bindingFactors[index].BindingFactor
+
+	// Compute lambda_i (Lagrange coefficient) for this participant
+	shareIDScalar, err := helpers.IdentifierToScalar(grp, share.Identifier)
+	if err != nil {
+		return frost.NewParameterError("shareIDScalar", "failed to create", err)
+	}
+	lambda, err := helpers.NewPolynomialHelper(grp).DeriveInterpolatingValue(v.participantScalars, shareIDScalar)
+	if err != nil {
+		return frost.NewParticipantError(share.Identifier, "failed to compute interpolating value", err)
+	}
+
+	left := grp.ScalarBaseMult(share.SignatureShare)
+	right := commitment.HidingNonceCommitment.Copy().
+		Add(grp.ScalarMult(commitment.BindingNonceCommitment, bindingFactor)).
+		Add(grp.ScalarMult(grp.ScalarMult(verificationKey, v.challenge), lambda))
+
+	if !left.Equal(right) {
+		return frost.NewSignatureShareError(
+			[]frost.Identifier{share.Identifier},
+			"signature share verification failed: sig_share*G != commitment + lambda*pk*challenge",
+			frost.ErrInvalidSignatureShare)
+	}
+	return nil
 }
 
 // Verify implements Aggregator.Verify

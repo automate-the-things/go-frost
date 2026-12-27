@@ -1,6 +1,7 @@
 package signing
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -9,6 +10,51 @@ import (
 	"github.com/jeremyhahn/go-frost/pkg/frost/helpers"
 	"github.com/jeremyhahn/go-frost/pkg/frost/helpers/testutil"
 )
+
+// TestBindingFactors_CommitmentListOrder pins that the binding factors come in
+// the order of the commitment list, also when the identifiers have gaps.
+func TestBindingFactors_CommitmentListOrder(t *testing.T) {
+	in := newAggregateInput(t)
+	computer := helpers.NewBindingFactorComputer(in.suite)
+	for _, ids := range [][]frost.Identifier{{1, 2, 3}, {2, 5, 300}} {
+		list := make(frost.CommitmentList, len(ids))
+		for i, id := range ids {
+			list[i] = in.commitments[i%len(in.commitments)]
+			list[i].Identifier = id
+		}
+		factors, err := computer.Compute(in.publicKey, list, in.msg)
+		if err != nil {
+			t.Fatalf("Compute failed: %v", err)
+		}
+		if len(factors) != len(ids) {
+			t.Fatalf("%d binding factors, want %d", len(factors), len(ids))
+		}
+		for i, id := range ids {
+			if factors[i].Identifier != id {
+				t.Errorf("binding factor %d is for participant %d, want %d", i, factors[i].Identifier, id)
+			}
+		}
+	}
+}
+
+// TestAggregateWithVerification_UnknownIdentifier pins text and type of the
+// error for a share whose identifier is not in the commitment list.
+func TestAggregateWithVerification_UnknownIdentifier(t *testing.T) {
+	in := newAggregateInput(t)
+	in.shares[1].Identifier = 3
+
+	_, err := in.aggregate(CheaterDetectionFirstCheater)
+	for level := range 2 {
+		var got *frost.ParticipantError
+		if !errors.As(err, &got) || got.Identifier != 3 || got.Reason != "binding factor not found" {
+			t.Fatalf("level %d: error %#v, want a ParticipantError for participant 3", level, err)
+		}
+		err = got.Err
+	}
+	if err != frost.ErrInvalidParticipant {
+		t.Errorf("innermost error %v, want %v", err, frost.ErrInvalidParticipant)
+	}
+}
 
 func TestAggregator_Aggregate_Success(t *testing.T) {
 	suite := testutil.NewMockCiphersuite()
