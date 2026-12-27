@@ -82,10 +82,6 @@ func (v *vss) VerifyShare(identifier frost.Identifier, share group.Scalar, commi
 		return frost.NewParameterError("commitments", "cannot be empty", frost.ErrInvalidParameters)
 	}
 
-	if commitments == nil {
-		return frost.NewParameterError("commitments", "cannot be nil", frost.ErrInvalidParameters)
-	}
-
 	// Compute left side: ScalarBaseMult(share)
 	left := v.group.ScalarBaseMult(share)
 

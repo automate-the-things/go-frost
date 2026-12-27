@@ -1,4 +1,3 @@
-// Package keygen implements key generation for FROST.
 package keygen
 
 import (
