@@ -37,9 +37,8 @@ const (
 	// contextString is the domain separation string for this ciphersuite
 	contextString = "FROST-ED25519-SHA512-v1"
 
-	// Domain separation tags for hash functions
+	// Domain separation tags for hash functions (H2 has none)
 	domainH1 = "rho"   // Binding factor
-	domainH2 = "chal"  // Challenge (NOTE: not used for H2 in Ed25519!)
 	domainH3 = "nonce" // Nonce generation
 	domainH4 = "msg"   // Message hashing
 	domainH5 = "com"   // Commitment list hashing
@@ -91,7 +90,8 @@ func (cs *Ed25519SHA512) H1(data []byte) group.Scalar {
 
 // H2 is a hash-to-scalar function for challenge computation.
 // CRITICAL: For Ed25519, H2 does NOT use contextString prefix!
-// This ensures compatibility with standard Ed25519 signatures.
+// RFC 9591 Section 6.1 omits the domain separator here for compatibility with
+// RFC 8032 (standard Ed25519 signatures), so there is no domain tag for H2.
 // Implements: H(data) -> Scalar (no domain separation)
 func (cs *Ed25519SHA512) H2(data []byte) group.Scalar {
 	// No contextString prefix for Ed25519 compatibility.

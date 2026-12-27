@@ -21,9 +21,9 @@ type MockGroup struct {
 	name  string
 }
 
-// NewMockGroup creates a new mock group with a small prime order (for testing)
+// NewMockGroup creates a new mock group with the Ed25519 group order (for testing)
 func NewMockGroup() *MockGroup {
-	// Use a small prime for testing: 2^255 - 19 (Ed25519 order, simplified)
+	// Ed25519 group order: 2^252 + 27742317777372353535851937790883648493
 	order := new(big.Int)
 	order.SetString("7237005577332262213973186563042994240857116359379907606001950938285454250989", 10)
 	return &MockGroup{order: order, name: "MockGroup"}

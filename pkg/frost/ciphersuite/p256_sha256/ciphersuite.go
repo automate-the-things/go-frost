@@ -79,19 +79,22 @@ func (cs *P256SHA256) Hash(data []byte) []byte {
 }
 
 // H1 is a domain-separated hash-to-scalar function for binding factor computation.
-// Implements: H(contextString || "rho" || data) -> Scalar
+// Implements: hash_to_field(data, 1) with expand_message_xmd (SHA-256),
+// DST = contextString || "rho", L = 48, modulo the group order -> Scalar
 func (cs *P256SHA256) H1(data []byte) group.Scalar {
 	return cs.hashToScalar(domainH1, data)
 }
 
 // H2 is a domain-separated hash-to-scalar function for challenge computation.
-// Implements: H(contextString || "chal" || data) -> Scalar
+// Implements: hash_to_field(data, 1) with expand_message_xmd (SHA-256),
+// DST = contextString || "chal", L = 48, modulo the group order -> Scalar
 func (cs *P256SHA256) H2(data []byte) group.Scalar {
 	return cs.hashToScalar(domainH2, data)
 }
 
 // H3 is a domain-separated hash-to-scalar function for nonce generation.
-// Implements: H(contextString || "nonce" || data) -> Scalar
+// Implements: hash_to_field(data, 1) with expand_message_xmd (SHA-256),
+// DST = contextString || "nonce", L = 48, modulo the group order -> Scalar
 func (cs *P256SHA256) H3(data []byte) group.Scalar {
 	return cs.hashToScalar(domainH3, data)
 }
@@ -142,10 +145,10 @@ func (cs *P256SHA256) HashToCurve(data []byte) (group.Element, error) {
 		// Try to construct a point from the hash
 		// Use the hash as x-coordinate and solve for y
 		x := new(big.Int).SetBytes(hash)
-		// Get the field prime (P) from the curve parameters
+		// Reduce x modulo the group order
 		orderBytes := cs.group.Order()
-		fieldPrime := new(big.Int).SetBytes(orderBytes)
-		x.Mod(x, fieldPrime)
+		groupOrder := new(big.Int).SetBytes(orderBytes)
+		x.Mod(x, groupOrder)
 
 		// Try to find a valid y for this x
 		if point := cs.tryFindPoint(x); point != nil {

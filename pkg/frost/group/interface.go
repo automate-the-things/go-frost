@@ -103,8 +103,7 @@ type Group interface {
 	// Generator returns the fixed generator element of the group (i.e., B).
 	Generator() Element
 
-	// NewScalar creates a new scalar from a byte slice.
-	// Returns an error if the byte slice does not represent a valid scalar.
+	// NewScalar creates a new scalar initialized to zero.
 	NewScalar() Scalar
 
 	// NewElement creates a new element initialized to the identity.
