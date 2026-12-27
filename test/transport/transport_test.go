@@ -71,8 +71,9 @@ func startCluster(t *testing.T, minSigners, maxSigners uint32, running ...frost.
 		running = participantIDs
 	}
 	c := &cluster{suite: suite, minSigners: minSigners, groupPublicKey: groupPubKey.Bytes()}
+	addr := ownLoopback(t)
 	for _, id := range running {
-		node := NewNode(id, "127.0.0.1:0", suite, keyPackages[id-1])
+		node := NewNode(id, addr, suite, keyPackages[id-1])
 		startNode(t, node)
 		c.nodes = append(c.nodes, node)
 	}
@@ -98,6 +99,23 @@ func handle(node *Node, path string, handler http.HandlerFunc) {
 	mux.Handle("/", node.server.Handler)
 	mux.HandleFunc(path, handler)
 	node.server.Handler = mux
+}
+
+// ownLoopback returns an address with port 0 on a loopback IP that belongs to this process, so that no concurrent test
+// run takes over the port of a node that has stopped. Where only 127.0.0.1 can be bound, it returns that one.
+func ownLoopback(t *testing.T) string {
+	t.Helper()
+	pid := os.Getpid()
+	addr := fmt.Sprintf("127.%d.%d.%d:0", 1+pid>>16&0x7f, pid>>8&0xff, pid&0xff)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", addr)
+	if err != nil {
+		return "127.0.0.1:0"
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatalf("release loopback address: %v", err)
+	}
+	return addr
 }
 
 // requireStopped fails the test unless the serving goroutine of a node has ended and its address refuses connections.
@@ -468,14 +486,27 @@ func TestNodeStop(t *testing.T) {
 }
 
 // TestNodeStopDuringStart tests that a node is stopped once concurrent calls of Start and Stop have both returned.
-// The repetitions cover a Stop that comes before the server serves and one that comes after.
+// Stop runs in turn at once, which is mostly before the server serves, and when the server handles the health check.
+// That request is then still answered, so Start succeeds.
 func TestNodeStopDuringStart(t *testing.T) {
 	c := startCluster(t, 2, 3, 1)
-	for range 200 {
-		node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
-		startErr, stopErr := startAndStop(t, node, nil)
+	addr := ownLoopback(t)
+	for i := range 400 {
+		node := NewNode(2, addr, c.suite, c.nodes[0].keyPackage)
+		var serving chan struct{}
+		if i%2 == 1 {
+			serving = make(chan struct{})
+			handle(node, "/health", func(w http.ResponseWriter, r *http.Request) {
+				close(serving)
+				node.handleHealth(w, r)
+			})
+		}
+		startErr, stopErr := startAndStop(t, node, serving)
 		if stopErr != nil {
 			t.Fatalf("Stop failed: %v", stopErr)
+		}
+		if serving != nil && startErr != nil {
+			t.Fatalf("Start failed although its health check was being answered: %v", startErr)
 		}
 		if startErr != nil && !strings.Contains(startErr.Error(), "node 2: health check on ") {
 			t.Fatalf("Expected no error or a failed health check, got: %v", startErr)
@@ -488,7 +519,8 @@ func TestNodeStopDuringStart(t *testing.T) {
 // the startup limit.
 func TestNodeStopDuringHealthCheck(t *testing.T) {
 	c := startCluster(t, 2, 3, 1)
-	node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+	addr := ownLoopback(t)
+	node := NewNode(2, addr, c.suite, c.nodes[0].keyPackage)
 	node.startupTimeout = 4 * waitTimeout
 	node.shutdownTimeout = 50 * time.Millisecond
 	checking := make(chan struct{})
@@ -510,6 +542,7 @@ func TestNodeStopDuringHealthCheck(t *testing.T) {
 // TestNodeStartHealthCheckFails tests that Start reports a failed health check and leaves nothing running.
 func TestNodeStartHealthCheckFails(t *testing.T) {
 	c := startCluster(t, 2, 3, 1)
+	addr := ownLoopback(t)
 	for _, tc := range []struct {
 		name           string
 		startupTimeout time.Duration
@@ -533,7 +566,7 @@ func TestNodeStartHealthCheckFails(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+			node := NewNode(2, addr, c.suite, c.nodes[0].keyPackage)
 			node.startupTimeout = tc.startupTimeout
 			handle(node, "/health", tc.health)
 
