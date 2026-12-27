@@ -168,17 +168,28 @@ Send the commitment file to the coordinator. It holds `identifier`,
 
 `commit` creates both files and never replaces, changes or deletes one that exists.
 If either path exists, even as a symbolic link, it exits 1 and creates nothing.
-`--output` and `--nonces` must be different files. Before you run `commit` for
-another signature in the same directory, delete both files of the earlier one once
-it is finished or abandoned, or choose other paths.
+`--output` and `--nonces` must be different files, however the two paths are
+written. Before you run `commit` for another signature in the same directory, delete
+both files of the earlier one once it is finished or abandoned, or choose other
+paths.
 
 `--output` may also name a pipe, a terminal or a device such as `/dev/stdout`. When
 the shell redirects standard output to a file, `/dev/stdout` is an existing file and
 is refused.
 
-The nonces are written first. If a later step fails, `commit` exits 1 and names the
-files it created. Do not share the commitment: delete those files and run `commit`
-again.
+`commit` works in this order:
+
+1. It checks both paths, reads the keys file and creates the nonces in memory.
+2. It creates both files empty, the commitment file first. A pipe or a device is
+   opened here, so `commit` waits here for a reader of a named pipe.
+3. It writes the nonces file and waits until the system has stored it.
+4. It writes the commitment.
+
+If `commit` exits 1, do not share a commitment from that run, and run `commit`
+again. It removes the files it created, and the error names a file that it could not
+remove. A file that something else put at one of the paths during the run stays, and
+the error names it too. A run that is killed can leave either file, or both: delete
+them before the next run.
 
 **The nonces file is secret.** The participant must:
 

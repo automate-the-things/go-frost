@@ -143,65 +143,145 @@ func parseSigners(list string) ([]uint16, error) {
 	return ids, nil
 }
 
-// openOutput checks --output before any nonce exists. It returns nil when nothing is at
-// path, and refuses an existing file. Anything else, such as /dev/stdout or a pipe, is
-// opened for writing and returned.
-func openOutput(path string) (*os.File, error) {
-	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	} else if err != nil {
+// existsError says that the path given with flagName is taken.
+func existsError(path, flagName string) error {
+	return fmt.Errorf("%s already exists and commit never replaces a file; choose another %s path, or first delete the file of a finished or abandoned signing round", path, flagName)
+}
+
+// checkCommitPaths refuses paths that are taken before any nonce exists. It only looks at
+// them and opens nothing: the exclusive create in createFile decides.
+func checkCommitPaths(commitmentPath, noncesPath string) error {
+	if _, err := os.Lstat(commitmentPath); err == nil {
+		// Stat fails for a dangling symlink.
+		if info, err := os.Stat(commitmentPath); err != nil || info.Mode().IsRegular() || info.IsDir() {
+			return fmt.Errorf("commitment file: %w", existsError(commitmentPath, "--output"))
+		}
+	}
+	if _, err := os.Lstat(noncesPath); err == nil {
+		return fmt.Errorf("nonces file: %w", existsError(noncesPath, "--nonces"))
+	}
+	return nil
+}
+
+// destination is an output of commit, reserved while it is still empty.
+type destination struct {
+	path string
+	w    *os.File
+	// own is a second descriptor of a file this run created, and nil for a pipe or a device.
+	// It stays open to the end, so that no other file can get the identity in info.
+	own  *os.File
+	info fs.FileInfo
+}
+
+// createFile creates path with owner-only permissions. It never opens an existing file, a
+// dangling symlink included.
+func createFile(path, flagName string) (*destination, error) {
+	own, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600) //nolint:gosec // CLI intentionally writes user-specified files
+	if errors.Is(err, fs.ErrExist) {
+		return nil, existsError(path, flagName)
+	}
+	if err != nil {
 		return nil, err
 	}
-
-	exists := fmt.Errorf("%s already exists and commit never replaces a file; choose another --output path", path)
-	f, err := os.OpenFile(path, os.O_WRONLY, 0) //nolint:gosec // CLI intentionally writes user-specified files
-	if err != nil {
-		return nil, fmt.Errorf("%w (%w)", exists, err)
+	d := &destination{path: path, own: own}
+	if d.info, err = own.Stat(); err != nil {
+		return nil, errors.Join(fmt.Errorf("%s was created and is not removed: %w", path, err), own.Close())
 	}
-	info, err := f.Stat()
+	if d.w, err = os.OpenFile(path, os.O_WRONLY, 0); err != nil { //nolint:gosec // CLI intentionally writes user-specified files
+		return nil, errors.Join(err, d.discard())
+	}
+	if info, err := d.w.Stat(); err != nil || !os.SameFile(info, d.info) {
+		return nil, errors.Join(fmt.Errorf("%s changed while it was created", path), err, d.w.Close(), d.discard())
+	}
+	return d, nil
+}
+
+// openOutput reserves the commitment path: it opens a pipe, terminal or device that exists
+// there, and creates a new file otherwise.
+func openOutput(path string) (*destination, error) {
+	if info, err := os.Stat(path); err != nil || info.Mode().IsRegular() {
+		return createFile(path, "--output")
+	}
+	w, err := os.OpenFile(path, os.O_WRONLY, 0) //nolint:gosec // CLI intentionally writes user-specified files
+	if err != nil {
+		return nil, err
+	}
+	info, err := w.Stat()
 	if err == nil && info.Mode().IsRegular() {
-		err = exists
+		err = existsError(path, "--output")
 	}
 	if err != nil {
-		return nil, errors.Join(err, f.Close())
+		return nil, errors.Join(err, w.Close())
 	}
-	return f, nil
+	return &destination{path: path, w: w}, nil
 }
 
-// createFile creates path with owner-only permissions. It never opens an existing path,
-// a dangling symlink included.
-func createFile(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600) //nolint:gosec // CLI intentionally writes user-specified files
+// finish ends the use of d. After a failed run it removes the file that this run created.
+func (d *destination) finish(runErr error) error {
+	if runErr != nil {
+		_ = d.w.Close() // already closed, or the run failed before it mattered
+		return errors.Join(runErr, d.discard())
+	}
+	if d.own != nil {
+		_ = d.own.Close() // nothing was written through it
+	}
+	return nil
 }
 
-// writeCommitFiles writes the nonces to a new file and then the commitment to output, or
-// to a new file at commitmentPath when output is nil. It returns the files it created and
-// removes none of them, because the commitment may have been read already.
-func writeCommitFiles(noncesPath, commitmentPath string, output *os.File, nonces, commitment []byte) (created []string, err error) {
-	f, err := createFile(noncesPath)
-	if errors.Is(err, fs.ErrExist) {
-		return nil, fmt.Errorf("nonces file %s already exists; delete it once its signing round is finished or abandoned, or choose another --nonces path", noncesPath)
+// discard empties the file this run created, and removes it if path still names it. The
+// error names a file that stays. A pipe or a device is left alone.
+func (d *destination) discard() error {
+	if d.own == nil {
+		return nil
 	}
+	err := d.own.Truncate(0)
 	if err != nil {
-		return nil, fmt.Errorf("writing nonces file: %w", err)
+		err = fmt.Errorf("could not empty %s: %w", d.path, err)
 	}
-	created = append(created, noncesPath)
-	_, err = f.Write(nonces)
-	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
-		return created, fmt.Errorf("writing nonces file: %w", err)
+	info, statErr := os.Lstat(d.path)
+	_ = d.own.Close() // some systems do not remove an open file
+	switch {
+	case errors.Is(statErr, fs.ErrNotExist):
+		return err
+	case statErr == nil && !os.SameFile(info, d.info):
+		return errors.Join(err, fmt.Errorf("%s is left as it is, because it is no longer the file that this run created", d.path))
+	case statErr == nil:
+		// A replacement in the instant between the check above and this removal is not detected.
+		statErr = os.Remove(d.path)
 	}
+	if statErr != nil {
+		return errors.Join(err, fmt.Errorf("could not remove %s, delete it: %w", d.path, statErr))
+	}
+	return err
+}
 
-	if output == nil {
-		if output, err = createFile(commitmentPath); err != nil {
-			return created, fmt.Errorf("writing commitment file: %w", err)
+// writeCommitFiles reserves both destinations while they are empty, stores the nonces and
+// only then writes the commitment. After a failure it removes the files it created.
+func writeCommitFiles(noncesPath, commitmentPath string, nonces, commitment []byte) (err error) {
+	output, err := openOutput(commitmentPath)
+	if err != nil {
+		return fmt.Errorf("commitment file: %w", err)
+	}
+	defer func() { err = output.finish(err) }()
+
+	secret, err := createFile(noncesPath, "--nonces")
+	if err != nil {
+		if info, statErr := os.Lstat(noncesPath); statErr == nil && os.SameFile(info, output.info) {
+			return errors.New("--output and --nonces are the same file")
 		}
-		created = append(created, commitmentPath)
+		return fmt.Errorf("nonces file: %w", err)
 	}
-	_, err = output.Write(commitment)
-	if err = errors.Join(err, output.Close()); err != nil {
-		return created, fmt.Errorf("writing commitment file: %w", err)
+	defer func() { err = secret.finish(err) }()
+
+	_, err = secret.w.Write(nonces)
+	if err = errors.Join(err, secret.w.Sync(), secret.w.Close()); err != nil {
+		return fmt.Errorf("writing nonces file: %w", err)
 	}
-	return created, nil
+	_, err = output.w.Write(commitment)
+	if err = errors.Join(err, output.w.Close()); err != nil {
+		return fmt.Errorf("writing commitment file: %w", err)
+	}
+	return nil
 }
 
 func main() {
@@ -633,13 +713,8 @@ func commitCommand() {
 	if *outputNonces == "" {
 		*outputNonces = fmt.Sprintf("nonces-%d.json", participantID)
 	}
-	if filepath.Clean(*outputCommitment) == filepath.Clean(*outputNonces) {
-		fmt.Fprintf(os.Stderr, "Error: --output and --nonces are the same file\n")
-		os.Exit(1)
-	}
-	output, err := openOutput(*outputCommitment)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: commitment file: %v\n", err)
+	if err := checkCommitPaths(*outputCommitment, *outputNonces); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -733,8 +808,7 @@ func commitCommand() {
 		os.Exit(1)
 	}
 
-	// Save private nonces (keep secret!) before the commitment, so that a
-	// commitment is never published without the nonces that belong to it.
+	// Encode the private nonces (keep secret!)
 	hidingNonceBytes := nonces.HidingNonce.Bytes()
 	bindingNonceBytes := nonces.BindingNonce.Bytes()
 	noncesOutput := struct {
@@ -766,13 +840,10 @@ func commitCommand() {
 		os.Exit(1)
 	}
 
-	created, err := writeCommitFiles(*outputNonces, *outputCommitment, output, noncesData, commitmentData)
+	err = writeCommitFiles(*outputNonces, *outputCommitment, noncesData, commitmentData)
 	secmem.ZeroBytes(noncesData)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		if len(created) > 0 {
-			fmt.Fprintf(os.Stderr, "This run failed: do not share the commitment, delete the files it created (%s) and run commit again\n", strings.Join(created, ", "))
-		}
+		fmt.Fprintf(os.Stderr, "Error: %v\nThis run failed: do not share a commitment from it, and run commit again\n", err)
 		os.Exit(1)
 	}
 

@@ -251,17 +251,17 @@ cp commitments.json ../p1/
 cp commitments.json ../p2/
 cd ..
 
-# Round 2, participant 1: sign, send share-1.json, delete the used nonces.
+# Round 2, participant 1: sign, send share-1.json, delete the used nonces and commitment.
 cd p1
 frost sign-share --keys keys-1.json --id 1 --commitments commitments.json --message "Hello FROST"
-rm nonces-1.json
+rm nonces-1.json commitment-1.json
 cp share-1.json ../coordinator/
 cd ..
 
-# Round 2, participant 2: sign, send share-2.json, delete the used nonces.
+# Round 2, participant 2: sign, send share-2.json, delete the used nonces and commitment.
 cd p2
 frost sign-share --keys keys-2.json --id 2 --commitments commitments.json --message "Hello FROST"
-rm nonces-2.json
+rm nonces-2.json commitment-2.json
 cp share-2.json ../coordinator/
 cd ..
 
