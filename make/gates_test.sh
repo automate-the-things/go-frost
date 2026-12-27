@@ -250,6 +250,7 @@ unlisted_installs() {
       sed -e ':a' -e '/\\$/{N;s/\\\n/ /;ba' -e '}' "$file" | sed '/^[[:space:]]*#/d' || return 1
       echo
     done
+    # shellcheck disable=SC2016 # Makefile text.
     printf 'endef\n$(info $(MAKEFILE_TEXT))\n'
   } >"${probe:?}"
   text="$("$make_bin" -n --no-print-directory -C "$repo_root" -f "$1" -f "$probe" help)" || return 1
