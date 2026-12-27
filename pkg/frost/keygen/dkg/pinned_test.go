@@ -73,6 +73,33 @@ func othersRound1(packages map[frost.Identifier]*Round1Package, self frost.Ident
 	return others
 }
 
+// checkKeyPackage compares the public fields of a key package with the participant's inputs and the public key package.
+func checkKeyPackage(t *testing.T, id frost.Identifier, key *frost.KeyPackage, public *PublicKeyPackage) {
+	t.Helper()
+	if key.Identifier != id {
+		t.Errorf("key package identifier = %d, want %d", key.Identifier, id)
+	}
+	if key.MinSigners != pinnedMinSigners || key.MaxSigners != uint32(len(pinnedIDs)) {
+		t.Errorf("key package %d signers = %d of %d, want %d of %d", id, key.MinSigners, key.MaxSigners, pinnedMinSigners, len(pinnedIDs))
+	}
+	if key.GroupPublicKey == nil || !key.GroupPublicKey.Equal(public.VerifyingKey) {
+		t.Errorf("key package %d group key differs from the public key package", id)
+	}
+
+	if len(key.VerificationShares) != len(pinnedIDs) {
+		t.Errorf("key package %d has %d verification shares, want %d", id, len(key.VerificationShares), len(pinnedIDs))
+	}
+	shares := make(map[frost.Identifier]group.Element)
+	for _, share := range key.VerificationShares {
+		shares[share.Identifier] = share.VerificationKey
+	}
+	for _, peer := range pinnedIDs {
+		if got := shares[peer]; got == nil || !got.Equal(public.VerifyingShares[peer]) {
+			t.Errorf("key package %d verification share for %d differs from the public key package", id, peer)
+		}
+	}
+}
+
 // TestDKG_PinnedOutputs pins the outputs of every round, and the reads from the random source, for a fixed random source.
 func TestDKG_PinnedOutputs(t *testing.T) {
 	testCases := []struct {
@@ -181,6 +208,7 @@ func TestDKG_PinnedOutputs(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Part3(%d) error = %v", id, err)
 				}
+				checkKeyPackage(t, id, key, public)
 				addScalar(round3, "signing share", id, key.SecretShare)
 				addElement(round3, "group key", id, public.VerifyingKey)
 				for _, peer := range pinnedIDs {
@@ -213,7 +241,7 @@ func (g *failingGroup) RandomScalar() (group.Scalar, error) {
 
 type failingSuite struct {
 	ciphersuite.Ciphersuite
-	grp *failingGroup
+	grp group.Group
 }
 
 func (s *failingSuite) Group() group.Group { return s.grp }
@@ -271,6 +299,37 @@ func TestVerifyShare_PinnedErrors(t *testing.T) {
 				t.Errorf("VerifyShare error text = %q, want %q", err.Error(), tc.want)
 			}
 		})
+	}
+}
+
+var errDeserializeScalar = errors.New("deserialize scalar failed")
+
+// undecodableGroup returns errDeserializeScalar from every DeserializeScalar call.
+type undecodableGroup struct {
+	group.Group
+}
+
+func (undecodableGroup) DeserializeScalar([]byte) (group.Scalar, error) {
+	return nil, errDeserializeScalar
+}
+
+// TestVerifyShare_PinnedIdentifierError pins the error for an identifier the group cannot decode.
+func TestVerifyShare_PinnedIdentifierError(t *testing.T) {
+	base := p256_sha256.New()
+	_, pkg, err := Part1(1, 4, pinnedMinSigners, base)
+	if err != nil {
+		t.Fatalf("Part1 error = %v", err)
+	}
+
+	suite := &failingSuite{Ciphersuite: base, grp: undecodableGroup{Group: base.Group()}}
+	err = VerifyShare(1, base.Group().NewScalar(), pkg.Commitment, suite)
+	if !errors.Is(err, errDeserializeScalar) {
+		t.Errorf("VerifyShare error = %v, want one that wraps %v", err, errDeserializeScalar)
+	}
+	want := frost.ParameterError{Parameter: "identifier", Reason: "failed to convert to scalar", Err: errDeserializeScalar}
+	var got *frost.ParameterError
+	if !errors.As(err, &got) || *got != want {
+		t.Errorf("VerifyShare error = %#v, want %#v", err, want)
 	}
 }
 
