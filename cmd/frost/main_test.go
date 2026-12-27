@@ -2,9 +2,13 @@ package main
 
 import (
 	"crypto/fips140"
+	"encoding/json"
+	"errors"
 	"flag"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -223,5 +227,204 @@ func TestGetSupportedCiphersuites(t *testing.T) {
 	}
 	if !strings.Contains(got, "[default]") {
 		t.Error("help text does not mark the runtime default")
+	}
+}
+
+// commandArgsEnv carries the JSON-encoded command line to the re-executed child.
+const commandArgsEnv = "FROST_TEST_ARGS"
+
+// runFrost runs the command with args in a child process and returns its output and exit code.
+func runFrost(t *testing.T, args ...string) (string, int) {
+	t.Helper()
+
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("encoding arguments: %v", err)
+	}
+	return runSelfTest(t, "TestRun_Version", commandArgsEnv+"="+string(encoded))
+}
+
+// mustRunFrost runs the command and fails the test unless it exits 0.
+func mustRunFrost(t *testing.T, args ...string) string {
+	t.Helper()
+
+	out, code := runFrost(t, args...)
+	if code != 0 {
+		t.Fatalf("frost %s exited %d; output:\n%s", strings.Join(args, " "), code, out)
+	}
+	return out
+}
+
+// assertRefused checks that the command exited 1 with an error and without a panic.
+func assertRefused(t *testing.T, out string, code int) {
+	t.Helper()
+
+	if code != 1 {
+		t.Errorf("exit code = %d, want 1; output:\n%s", code, out)
+	}
+	if strings.Contains(out, "panic") {
+		t.Errorf("the command panicked; output:\n%s", out)
+	}
+	if !strings.Contains(out, "Error") {
+		t.Errorf("the output has no error; output:\n%s", out)
+	}
+}
+
+func assertNoFile(t *testing.T, path string) {
+	t.Helper()
+
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("%s was left behind (stat error: %v)", filepath.Base(path), err)
+	}
+}
+
+// generateKeys writes a threshold-of-threshold key file into dir and returns its path.
+func generateKeys(t *testing.T, dir, threshold string) string {
+	t.Helper()
+
+	keys := filepath.Join(dir, "keys.json")
+	mustRunFrost(t, "keygen", "--min", threshold, "--max", threshold, "--output", keys)
+	return keys
+}
+
+// TestRun_Version is also the child entry point of runFrost: with the
+// subprocess marker set it runs the command line it was given.
+func TestRun_Version(t *testing.T) {
+	if os.Getenv(subprocessEnv) == "1" {
+		var args []string
+		if err := json.Unmarshal([]byte(os.Getenv(commandArgsEnv)), &args); err != nil {
+			t.Fatalf("decoding arguments: %v", err)
+		}
+		os.Args = append([]string{"frost"}, args...)
+		if code := run(); code != 0 {
+			os.Exit(code)
+		}
+		return
+	}
+
+	if out := mustRunFrost(t, "version"); !strings.Contains(out, Version) {
+		t.Errorf("output does not name version %q; output:\n%s", Version, out)
+	}
+}
+
+func TestSign_UsesEverySigner(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	keys := generateKeys(t, dir, "3")
+
+	for _, signers := range []string{"1,2,3", "1, 2, 3"} {
+		t.Run(signers, func(t *testing.T) {
+			t.Parallel()
+
+			sig := filepath.Join(t.TempDir(), "sig.json")
+			mustRunFrost(t, "sign", "--keys", keys, "--message", "hello", "--signers", signers, "--output", sig)
+			if out := mustRunFrost(t, "verify", "--signature", sig); !strings.Contains(out, "SUCCEEDED") {
+				t.Errorf("the signature did not verify; output:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestSign_RefusesBadSigners(t *testing.T) {
+	t.Parallel()
+
+	keys := generateKeys(t, t.TempDir(), "2")
+
+	for _, signers := range []string{
+		"", ",", "1,,3", "1,2,", "1,x", "1,2x", "1,2,x", "1,1", "1,2,1", "0,1", "-1,2", "1,65536", "1,70000",
+		"1,99999999999999999999999",
+	} {
+		t.Run(signers, func(t *testing.T) {
+			t.Parallel()
+
+			sig := filepath.Join(t.TempDir(), "sig.json")
+			out, code := runFrost(t, "sign", "--keys", keys, "--message", "hello", "--signers", signers, "--output", sig)
+			assertRefused(t, out, code)
+			if !strings.Contains(out, "signers") {
+				t.Errorf("the error does not name the flag; output:\n%s", out)
+			}
+			assertNoFile(t, sig)
+		})
+	}
+}
+
+func TestParticipantID_RefusesOutOfRange(t *testing.T) {
+	t.Parallel()
+
+	keys := generateKeys(t, t.TempDir(), "2")
+
+	for _, id := range []string{"0", "65536", "70000"} {
+		t.Run("commit "+id, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			commitment := filepath.Join(dir, "commitment.json")
+			nonces := filepath.Join(dir, "nonces.json")
+			out, code := runFrost(t, "commit", "--keys", keys, "--id", id, "--output", commitment, "--nonces", nonces)
+			assertRefused(t, out, code)
+			assertNoFile(t, commitment)
+			assertNoFile(t, nonces)
+		})
+		t.Run("sign-share "+id, func(t *testing.T) {
+			t.Parallel()
+
+			share := filepath.Join(t.TempDir(), "share.json")
+			out, code := runFrost(t, "sign-share", "--keys", keys, "--id", id, "--message", "hello", "--output", share)
+			assertRefused(t, out, code)
+			assertNoFile(t, share)
+		})
+	}
+}
+
+func TestCommit_NoncesWriteFailureLeavesNoCommitment(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	keys := generateKeys(t, dir, "2")
+	commitment := filepath.Join(dir, "commitment-1.json")
+
+	out, code := runFrost(t, "commit", "--keys", keys, "--id", "1",
+		"--output", commitment, "--nonces", filepath.Join(dir, "missing", "nonces-1.json"))
+	assertRefused(t, out, code)
+	assertNoFile(t, commitment)
+}
+
+func TestCommit_CommitmentWriteFailureLeavesNoNonces(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	keys := generateKeys(t, dir, "2")
+	nonces := filepath.Join(dir, "nonces-1.json")
+
+	out, code := runFrost(t, "commit", "--keys", keys, "--id", "1",
+		"--output", filepath.Join(dir, "missing", "commitment-1.json"), "--nonces", nonces)
+	assertRefused(t, out, code)
+	if !strings.Contains(out, "commitment file") {
+		t.Errorf("the error does not name the commitment file; output:\n%s", out)
+	}
+	assertNoFile(t, nonces)
+}
+
+func TestCommit_WritesBothFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	keys := generateKeys(t, dir, "2")
+	commitment := filepath.Join(dir, "commitment-1.json")
+	nonces := filepath.Join(dir, "nonces-1.json")
+
+	// The second run replaces the files of the first.
+	for range 2 {
+		mustRunFrost(t, "commit", "--keys", keys, "--id", "1", "--output", commitment, "--nonces", nonces)
+		for _, path := range []string{commitment, nonces} {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("reading %s: %v", filepath.Base(path), err)
+			}
+			if !json.Valid(data) {
+				t.Errorf("%s is not valid JSON", filepath.Base(path))
+			}
+		}
 	}
 }
