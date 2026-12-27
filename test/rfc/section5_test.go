@@ -2,7 +2,6 @@ package rfc
 
 import (
 	"bytes"
-	"crypto/rand"
 	"errors"
 	"slices"
 	"testing"
@@ -111,9 +110,7 @@ func TestSection5_1_RoundOneCommitment(t *testing.T) {
 		hidingRandomness := bytes.Repeat([]byte{0xa5}, 32)
 		bindingRandomness := bytes.Repeat([]byte{0x5a}, 32)
 
-		original := rand.Reader
-		rand.Reader = bytes.NewReader(slices.Concat(hidingRandomness, bindingRandomness))
-		t.Cleanup(func() { rand.Reader = original })
+		replaceRandomness(t, hidingRandomness, bindingRandomness)
 
 		nonces, _ := g.roundOne(t, 1)
 		secret := grp.SerializeScalar(g.keyPackages[1].SecretShare)

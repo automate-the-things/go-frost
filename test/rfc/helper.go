@@ -1,6 +1,8 @@
 package rfc
 
 import (
+	"bytes"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"slices"
@@ -51,6 +53,23 @@ func randomScalar(t testing.TB, grp group.Group) group.Scalar {
 func randomElement(t testing.TB, grp group.Group) group.Element {
 	t.Helper()
 	return grp.ScalarBaseMult(randomScalar(t, grp))
+}
+
+// replaceRandomness makes crypto/rand.Reader return the given byte strings one
+// after the other. The end of the test restores the reader and checks that all
+// bytes were read. The reader is global: a test that calls this function must
+// not run in parallel with another one.
+func replaceRandomness(t testing.TB, randomness ...[]byte) {
+	t.Helper()
+	source := bytes.NewReader(slices.Concat(randomness...))
+	original := rand.Reader
+	rand.Reader = source
+	t.Cleanup(func() {
+		rand.Reader = original
+		if source.Len() != 0 {
+			t.Errorf("%d of %d random bytes were not read", source.Len(), source.Size())
+		}
+	})
 }
 
 // randomCommitments returns one pair of random nonce commitments for each

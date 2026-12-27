@@ -103,6 +103,19 @@ func (v appendixEVector) commitments(t testing.TB) frost.CommitmentList {
 	return list
 }
 
+// participant returns the signer with the key material of the vector.
+func (v appendixEVector) participant(t testing.TB, id uint64) signing.Participant {
+	t.Helper()
+	grp := v.suite.Group()
+	return signing.NewParticipant(frost.KeyPackage{
+		Identifier:     frost.Identifier(id),
+		SecretShare:    decodeScalar(t, grp, v.Participants[id].Share),
+		GroupPublicKey: decodeElement(t, grp, v.GroupPublicKey),
+		MinSigners:     uint32(v.MinParticipants),
+		MaxSigners:     uint32(v.MaxParticipants),
+	}, v.suite)
+}
+
 // signatureShares runs RoundTwo with the key shares and nonces of the vector.
 func (v appendixEVector) signatureShares(t testing.TB) []frost.SignatureShare {
 	t.Helper()
@@ -111,16 +124,9 @@ func (v appendixEVector) signatureShares(t testing.TB) []frost.SignatureShare {
 	shares := make([]frost.SignatureShare, len(commitments))
 	for i, c := range commitments {
 		p := v.Participants[uint64(c.Identifier)]
-		participant := signing.NewParticipant(frost.KeyPackage{
-			Identifier:     c.Identifier,
-			SecretShare:    decodeScalar(t, grp, p.Share),
-			GroupPublicKey: decodeElement(t, grp, v.GroupPublicKey),
-			MinSigners:     uint32(v.MinParticipants),
-			MaxSigners:     uint32(v.MaxParticipants),
-		}, v.suite)
 
 		var err error
-		shares[i], err = participant.RoundTwo(frost.SigningNonces{
+		shares[i], err = v.participant(t, uint64(c.Identifier)).RoundTwo(frost.SigningNonces{
 			HidingNonce:  decodeScalar(t, grp, p.HidingNonce),
 			BindingNonce: decodeScalar(t, grp, p.BindingNonce),
 			Commitments:  c,
@@ -249,22 +255,29 @@ func TestAppendixE_IntermediateValues(t *testing.T) {
 		})
 	})
 
-	// Section 4.1: nonce = H3(random_bytes || secret). Section 5.1: the
-	// commitment is ScalarBaseMult(nonce).
+	// Section 5.1: commit generates the hiding nonce and then the binding nonce,
+	// each from its own random bytes and the key share, and the commitments of
+	// both.
 	t.Run("Round1Values", func(t *testing.T) {
 		forEachVector(t, func(t *testing.T, v appendixEVector) {
 			grp := v.suite.Group()
 			for _, id := range v.ParticipantList {
-				p := v.Participants[id]
-				for _, nonce := range []struct{ name, randomness, value, commitment string }{
-					{"hiding_nonce", p.HidingNonceRandomness, p.HidingNonce, p.HidingNonceCommitment},
-					{"binding_nonce", p.BindingNonceRandomness, p.BindingNonce, p.BindingNonceCommitment},
-				} {
-					value := v.suite.H3(slices.Concat(decodeHex(t, nonce.randomness), decodeHex(t, p.Share)))
-					requireHex(t, nonce.name, grp.SerializeScalar(value), nonce.value)
-					requireHex(t, nonce.name+"_commitment",
-						serializeElement(t, grp, grp.ScalarBaseMult(value)), nonce.commitment)
-				}
+				t.Run(fmt.Sprintf("P%d", id), func(t *testing.T) {
+					p := v.Participants[id]
+					participant := v.participant(t, id)
+					replaceRandomness(t, decodeHex(t, p.HidingNonceRandomness), decodeHex(t, p.BindingNonceRandomness))
+
+					nonces, commitments, err := participant.RoundOne()
+					if err != nil {
+						t.Fatalf("RoundOne failed: %v", err)
+					}
+					requireHex(t, "hiding_nonce", grp.SerializeScalar(nonces.HidingNonce), p.HidingNonce)
+					requireHex(t, "binding_nonce", grp.SerializeScalar(nonces.BindingNonce), p.BindingNonce)
+					requireHex(t, "hiding_nonce_commitment",
+						serializeElement(t, grp, commitments.HidingNonceCommitment), p.HidingNonceCommitment)
+					requireHex(t, "binding_nonce_commitment",
+						serializeElement(t, grp, commitments.BindingNonceCommitment), p.BindingNonceCommitment)
+				})
 			}
 		})
 	})
