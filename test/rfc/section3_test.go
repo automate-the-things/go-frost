@@ -1,48 +1,54 @@
 package rfc
 
 import (
+	"bytes"
+	"encoding/hex"
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
+	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 )
 
 // TestSection3_1_PrimeOrderGroup tests RFC 9591 Section 3.1 requirements
 // for prime-order group operations
 func TestSection3_1_PrimeOrderGroup(t *testing.T) {
-	// RFC 9591 Section 3.1: Prime-Order Group
-	// Tests the fundamental group operations required by FROST
 	suite := ristretto255_sha512.New()
 	grp := suite.Group()
 
 	t.Run("Order", func(t *testing.T) {
-		// RFC 9591 Section 3.1: Order() outputs the order of G (i.e., p)
-		orderBytes := grp.Order()
-		if len(orderBytes) == 0 {
-			t.Fatal("Order() returned nil or empty")
+		// Section 3.1: Order() outputs the order of G (i.e., p), and for any
+		// element A, ScalarMult(A, p) = I. Section 6.2 gives p as
+		// 2^252 + 27742317777372353535851937790883648493, little-endian here.
+		want, err := hex.DecodeString("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+		if err != nil {
+			t.Fatal(err)
 		}
-		// Ristretto255 group order should be non-zero
-		// Check that it's not all zeros
-		allZero := true
-		for _, b := range orderBytes {
-			if b != 0 {
-				allZero = false
-				break
-			}
+		order := grp.Order()
+		if !bytes.Equal(order, want) {
+			t.Fatalf("Order() = %x, want %x", order, want)
 		}
-		if allZero {
-			t.Error("Group order should not be zero")
+
+		// p itself is not a Scalar, so p*A is computed as (p-1)*A + A.
+		order[0]--
+		orderMinusOne, err := grp.DeserializeScalar(order)
+		if err != nil {
+			t.Fatalf("p-1 should be a valid scalar: %v", err)
+		}
+		element := randomElement(t, grp)
+		if !grp.ScalarMult(element, orderMinusOne).Add(element).Equal(grp.Identity()) {
+			t.Error("ScalarMult(A, p) should equal identity")
 		}
 	})
 
 	t.Run("Identity", func(t *testing.T) {
-		// RFC 9591 Section 3.1: Identity() outputs the identity Element of the group (i.e., I)
+		// Section 3.1: Identity() outputs the identity Element of the group (i.e., I)
 		identity := grp.Identity()
 		if identity == nil {
 			t.Fatal("Identity() returned nil")
 		}
 
-		// RFC 9591 Section 3.1: For any A in G, A + (-A) = (-A) + A = I
-		randomScalar, _ := grp.RandomScalar()
+		// Section 3.1: For any A in G, A + (-A) = (-A) + A = I
+		randomScalar := randomScalar(t, grp)
 		element := grp.ScalarBaseMult(randomScalar)
 		negElement := element.Negate()
 
@@ -60,9 +66,9 @@ func TestSection3_1_PrimeOrderGroup(t *testing.T) {
 	})
 
 	t.Run("RandomScalar", func(t *testing.T) {
-		// RFC 9591 Section 3.1: RandomScalar() outputs a random Scalar element in GF(p)
-		scalar1, _ := grp.RandomScalar()
-		scalar2, _ := grp.RandomScalar()
+		// Section 3.1: RandomScalar() outputs a random Scalar element in GF(p)
+		scalar1 := randomScalar(t, grp)
+		scalar2 := randomScalar(t, grp)
 
 		if scalar1 == nil || scalar2 == nil {
 			t.Fatal("RandomScalar() returned nil")
@@ -75,52 +81,41 @@ func TestSection3_1_PrimeOrderGroup(t *testing.T) {
 	})
 
 	t.Run("ScalarBaseMult", func(t *testing.T) {
-		// RFC 9591 Section 3.1: ScalarBaseMult(k) outputs the Scalar multiplication
-		// between Scalar k and the group generator B
-		scalar, _ := grp.RandomScalar()
-		element := grp.ScalarBaseMult(scalar)
-
-		if element == nil {
-			t.Fatal("ScalarBaseMult() returned nil")
+		// Section 3.1: ScalarBaseMult(r) is the repeated application of the
+		// group operation on B with itself r-1 times
+		b := grp.Generator()
+		if !grp.ScalarBaseMult(scalarFromUint64(grp, 1)).Equal(b) {
+			t.Error("ScalarBaseMult(1) should equal the generator")
 		}
-
-		// RFC 9591 Section 3.1: For any element A, ScalarMult(A, p) = I
-		// Note: This test would be very slow, so we test a different property
-		// ScalarBaseMult(0) should equal Identity
-		zeroScalar := grp.NewScalar() // Creates zero scalar
-		zeroElement := grp.ScalarBaseMult(zeroScalar)
-		if !zeroElement.Equal(grp.Identity()) {
+		if !grp.ScalarBaseMult(scalarFromUint64(grp, 3)).Equal(b.Add(b).Add(b)) {
+			t.Error("ScalarBaseMult(3) should equal B + B + B")
+		}
+		if !grp.ScalarBaseMult(grp.NewScalar()).Equal(grp.Identity()) {
 			t.Error("ScalarBaseMult(0) should equal identity")
 		}
 	})
 
 	t.Run("ScalarMult", func(t *testing.T) {
-		// RFC 9591 Section 3.1: ScalarMult(A, k) outputs the Scalar multiplication
-		// between Element A and Scalar k
-		baseScalar, _ := grp.RandomScalar()
-		baseElement := grp.ScalarBaseMult(baseScalar)
-
-		multScalar, _ := grp.RandomScalar()
-		result := grp.ScalarMult(baseElement, multScalar)
-
-		if result == nil {
-			t.Fatal("ScalarMult() returned nil")
+		// Section 3.1: ScalarMult(A, r) is the repeated application of the
+		// group operation on A with itself r-1 times
+		baseScalar := randomScalar(t, grp)
+		element := grp.ScalarBaseMult(baseScalar)
+		if !grp.ScalarMult(element, scalarFromUint64(grp, 3)).Equal(element.Add(element).Add(element)) {
+			t.Error("ScalarMult(A, 3) should equal A + A + A")
 		}
 
-		// Verify distributive property: k1 * (k2 * G) = (k1 * k2) * G
-		productScalar := baseScalar.Mul(multScalar)
-		expected := grp.ScalarBaseMult(productScalar)
-
-		if !result.Equal(expected) {
-			t.Error("ScalarMult does not satisfy distributive property")
+		// k2 * (k1 * B) = (k1 * k2) * B
+		multScalar := randomScalar(t, grp)
+		if !grp.ScalarMult(element, multScalar).Equal(grp.ScalarBaseMult(baseScalar.Mul(multScalar))) {
+			t.Error("ScalarMult does not match the product of the scalars")
 		}
 	})
 
 	t.Run("GroupAddition", func(t *testing.T) {
-		// RFC 9591 Section 3.1: For any elements A and B of the group G, A + B = B + A
+		// Section 3.1: For any elements A and B of the group G, A + B = B + A
 		// is also a member of G (commutative property)
-		scalar1, _ := grp.RandomScalar()
-		scalar2, _ := grp.RandomScalar()
+		scalar1 := randomScalar(t, grp)
+		scalar2 := randomScalar(t, grp)
 
 		element1 := grp.ScalarBaseMult(scalar1)
 		element2 := grp.ScalarBaseMult(scalar2)
@@ -143,18 +138,18 @@ func TestSection3_1_PrimeOrderGroup(t *testing.T) {
 	})
 
 	t.Run("SerializeDeserializeElement", func(t *testing.T) {
-		// RFC 9591 Section 3.1: SerializeElement(A) maps an Element A to a canonical
+		// Section 3.1: SerializeElement(A) maps an Element A to a canonical
 		// byte array buf of fixed length Ne
-		scalar, _ := grp.RandomScalar()
+		scalar := randomScalar(t, grp)
 		element := grp.ScalarBaseMult(scalar)
 
 		// Serialize
-		serialized := element.Bytes()
+		serialized := serializeElement(t, grp, element)
 		if len(serialized) != grp.ElementLength() {
 			t.Errorf("Serialized element length %d != expected %d", len(serialized), grp.ElementLength())
 		}
 
-		// RFC 9591 Section 3.1: DeserializeElement(buf) attempts to map a byte array
+		// Section 3.1: DeserializeElement(buf) attempts to map a byte array
 		// buf to an Element A
 		deserialized, err := grp.DeserializeElement(serialized)
 		if err != nil {
@@ -167,17 +162,17 @@ func TestSection3_1_PrimeOrderGroup(t *testing.T) {
 	})
 
 	t.Run("SerializeDeserializeScalar", func(t *testing.T) {
-		// RFC 9591 Section 3.1: SerializeScalar(s) maps a Scalar s to a canonical
+		// Section 3.1: SerializeScalar(s) maps a Scalar s to a canonical
 		// byte array buf of fixed length Ns
-		scalar, _ := grp.RandomScalar()
+		scalar := randomScalar(t, grp)
 
 		// Serialize
-		serialized := scalar.Bytes()
+		serialized := grp.SerializeScalar(scalar)
 		if len(serialized) != grp.ScalarLength() {
 			t.Errorf("Serialized scalar length %d != expected %d", len(serialized), grp.ScalarLength())
 		}
 
-		// RFC 9591 Section 3.1: DeserializeScalar(buf) attempts to map a byte array
+		// Section 3.1: DeserializeScalar(buf) attempts to map a byte array
 		// buf to a Scalar s
 		deserialized, err := grp.DeserializeScalar(serialized)
 		if err != nil {
@@ -190,50 +185,41 @@ func TestSection3_1_PrimeOrderGroup(t *testing.T) {
 	})
 
 	t.Run("IdentityRejection", func(t *testing.T) {
-		// RFC 9591 Section 3.1: SerializeElement raises an error if A is the
-		// identity element of the group
+		// Section 3.1: SerializeElement and DeserializeElement each raise an
+		// error if A is the identity element of the group
 		identity := grp.Identity()
-
-		// Note: The implementation may or may not enforce this in SerializeElement
-		// but DeserializeElement MUST reject identity
-		serialized := identity.Bytes()
-
-		// RFC 9591 Section 3.1: DeserializeElement raises an error if A is the
-		// identity element of the group
-		_, err := grp.DeserializeElement(serialized)
-		if err == nil {
+		if _, err := grp.SerializeElement(identity); err == nil {
+			t.Error("SerializeElement should reject identity element")
+		}
+		if _, err := grp.DeserializeElement(identity.Bytes()); err == nil {
 			t.Error("DeserializeElement should reject identity element")
 		}
 	})
 
 	t.Run("ScalarArithmetic", func(t *testing.T) {
-		// RFC 9591 Section 3.1: Scalar arithmetic operations are implicitly
-		// performed modulo p
-		scalar1, _ := grp.RandomScalar()
-		scalar2, _ := grp.RandomScalar()
-
-		// Test addition
-		sum := scalar1.Add(scalar2)
-		if sum == nil {
-			t.Fatal("Scalar addition returned nil")
+		// Section 3.1: arithmetic operations on Scalars are implicitly
+		// performed modulo p, and Scalars form a finite field
+		one := scalarFromUint64(grp, 1)
+		minusOne := grp.NewScalar().Sub(one)
+		if !minusOne.Add(scalarFromUint64(grp, 2)).Equal(one) {
+			t.Error("(p-1) + 2 should equal 1")
+		}
+		if !minusOne.Mul(minusOne).Equal(one) {
+			t.Error("(p-1) * (p-1) should equal 1")
 		}
 
-		// Test subtraction
-		diff := scalar1.Sub(scalar2)
-		if diff == nil {
-			t.Fatal("Scalar subtraction returned nil")
-		}
-
-		// Test multiplication
-		product := scalar1.Mul(scalar2)
-		if product == nil {
-			t.Fatal("Scalar multiplication returned nil")
-		}
-
-		// Verify: (a - b) + b = a
-		reconstructed := diff.Add(scalar2)
-		if !reconstructed.Equal(scalar1) {
+		scalar1 := randomScalar(t, grp)
+		scalar2 := randomScalar(t, grp)
+		if !scalar1.Sub(scalar2).Add(scalar2).Equal(scalar1) {
 			t.Error("Scalar arithmetic does not satisfy (a - b) + b = a")
+		}
+
+		inverse, err := scalar1.Inv()
+		if err != nil {
+			t.Fatalf("Inv failed: %v", err)
+		}
+		if !scalar1.Mul(inverse).Equal(one) {
+			t.Error("Scalar arithmetic does not satisfy a * a^-1 = 1")
 		}
 	})
 }
@@ -241,13 +227,11 @@ func TestSection3_1_PrimeOrderGroup(t *testing.T) {
 // TestSection3_2_CryptographicHashFunction tests RFC 9591 Section 3.2
 // requirements for cryptographic hash functions
 func TestSection3_2_CryptographicHashFunction(t *testing.T) {
-	// RFC 9591 Section 3.2: Cryptographic Hash Function
-	// Tests that the ciphersuite provides domain-separated hash functions H1-H5
 	suite := ristretto255_sha512.New()
 	grp := suite.Group()
 
 	t.Run("H1_HashToScalar", func(t *testing.T) {
-		// RFC 9591 Section 3.2: H1 maps arbitrary byte strings to Scalar elements
+		// Section 3.2: H1 maps arbitrary byte strings to Scalar elements
 		input1 := []byte("test input 1")
 		input2 := []byte("test input 2")
 
@@ -271,7 +255,7 @@ func TestSection3_2_CryptographicHashFunction(t *testing.T) {
 	})
 
 	t.Run("H2_ChallengeHash", func(t *testing.T) {
-		// RFC 9591 Section 3.2: H2 maps arbitrary byte strings to Scalar elements
+		// Section 3.2: H2 maps arbitrary byte strings to Scalar elements
 		input1 := []byte("challenge input 1")
 		input2 := []byte("challenge input 2")
 
@@ -289,7 +273,7 @@ func TestSection3_2_CryptographicHashFunction(t *testing.T) {
 	})
 
 	t.Run("H3_NonceHash", func(t *testing.T) {
-		// RFC 9591 Section 3.2: H3 maps arbitrary byte strings to Scalar elements
+		// Section 3.2: H3 maps arbitrary byte strings to Scalar elements
 		input1 := []byte("nonce input 1")
 		input2 := []byte("nonce input 2")
 
@@ -307,7 +291,7 @@ func TestSection3_2_CryptographicHashFunction(t *testing.T) {
 	})
 
 	t.Run("H4_MessageHash", func(t *testing.T) {
-		// RFC 9591 Section 3.2: H4 is an alias for H with distinct domain separator
+		// Section 3.2: H4 is an alias for H with distinct domain separator
 		input1 := []byte("message 1")
 		input2 := []byte("message 2")
 
@@ -325,7 +309,7 @@ func TestSection3_2_CryptographicHashFunction(t *testing.T) {
 	})
 
 	t.Run("H5_CommitmentHash", func(t *testing.T) {
-		// RFC 9591 Section 3.2: H5 is an alias for H with distinct domain separator
+		// Section 3.2: H5 is an alias for H with distinct domain separator
 		input1 := []byte("commitment data 1")
 		input2 := []byte("commitment data 2")
 
@@ -343,7 +327,7 @@ func TestSection3_2_CryptographicHashFunction(t *testing.T) {
 	})
 
 	t.Run("DomainSeparation", func(t *testing.T) {
-		// RFC 9591 Section 3.2: H1, H2, H3, H4, and H5 are domain-separated
+		// Section 3.2: H1, H2, H3, H4, and H5 are domain-separated
 		// The same input to different hash functions should produce different outputs
 		input := []byte("same input")
 
@@ -363,21 +347,28 @@ func TestSection3_2_CryptographicHashFunction(t *testing.T) {
 		if string(hash4) == string(hash5) {
 			t.Error("H4 and H5 should produce different outputs for the same input")
 		}
+
+		// H4 and H5 are aliases for H with a domain separator, not H itself
+		plain := suite.Hash(input)
+		if bytes.Equal(hash4, plain) || bytes.Equal(hash5, plain) {
+			t.Error("H4 and H5 should differ from the undecorated hash H")
+		}
 	})
 
 	t.Run("ScalarFieldMembership", func(t *testing.T) {
-		// RFC 9591 Section 3.2: H1, H2, and H3 output Scalars in the valid range [0, p-1]
+		// Section 3.2: H1, H2, and H3 map to Scalars, so each output encodes
+		// to a value that DeserializeScalar accepts
 		input := []byte("test input")
-
-		scalar := suite.H1(input)
-		if scalar == nil {
-			t.Fatal("H1 returned nil")
-		}
-
-		// The scalar should be usable in group operations
-		element := grp.ScalarBaseMult(scalar)
-		if element == nil {
-			t.Error("Scalar from H1 should be valid for group operations")
+		for name, hash := range map[string]func([]byte) group.Scalar{"H1": suite.H1, "H2": suite.H2, "H3": suite.H3} {
+			output := hash(input)
+			decoded, err := grp.DeserializeScalar(grp.SerializeScalar(output))
+			if err != nil {
+				t.Errorf("%s output is not a valid scalar encoding: %v", name, err)
+				continue
+			}
+			if output.IsZero() || !decoded.Equal(output) {
+				t.Errorf("%s output should be a non-zero scalar that round-trips", name)
+			}
 		}
 	})
 }

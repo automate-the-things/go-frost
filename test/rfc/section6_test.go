@@ -1,166 +1,115 @@
 package rfc
 
 import (
+	"bytes"
+	"crypto/sha512"
+	"slices"
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
+	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 )
 
-// TestSection6_Ciphersuites tests RFC 9591 Section 6
-// ciphersuite requirements and specifications
+// TestSection6_Ciphersuites tests FROST(ristretto255, SHA-512) against
+// RFC 9591 Section 6.2 and the ciphersuite requirements of Section 6.6
 func TestSection6_Ciphersuites(t *testing.T) {
-	// RFC 9591 Section 6: Ciphersuites
+	const contextString = "FROST-RISTRETTO255-SHA512-v1"
+	suite := ristretto255_sha512.New()
+	grp := suite.Group()
 
 	t.Run("Ristretto255SHA512", func(t *testing.T) {
-		// RFC 9591 Section 6.2: FROST(ristretto255, SHA-512)
-		suite := ristretto255_sha512.New()
-		grp := suite.Group()
-
-		// RFC 9591 Section 6.2: Group order for ristretto255
-		order := grp.Order()
-		if len(order) == 0 {
-			t.Fatal("Group order should be non-zero")
-		}
-
-		// RFC 9591 Section 6.2: Element and Scalar lengths
-		// ristretto255: Ne = 32, Ns = 32
+		// Section 6.2: Ne = 32, Ns = 32 and SHA-512 with 64 bytes of output.
+		// Section3_1/Order checks the group order.
 		if grp.ElementLength() != 32 {
 			t.Errorf("Expected element length 32, got %d", grp.ElementLength())
 		}
 		if grp.ScalarLength() != 32 {
 			t.Errorf("Expected scalar length 32, got %d", grp.ScalarLength())
 		}
-
-		// Verify hash functions are available
-		testInput := []byte("test")
-
-		h1 := suite.H1(testInput)
-		if h1 == nil {
-			t.Error("H1 should not return nil")
-		}
-
-		h2 := suite.H2(testInput)
-		if h2 == nil {
-			t.Error("H2 should not return nil")
-		}
-
-		h3 := suite.H3(testInput)
-		if h3 == nil {
-			t.Error("H3 should not return nil")
-		}
-
-		h4 := suite.H4(testInput)
-		if h4 == nil {
-			t.Error("H4 should not return nil")
-		}
-
-		h5 := suite.H5(testInput)
-		if h5 == nil {
-			t.Error("H5 should not return nil")
+		input := []byte("test")
+		if want := sha512.Sum512(input); !bytes.Equal(suite.Hash(input), want[:]) {
+			t.Error("H should be SHA-512")
 		}
 	})
 
-	t.Run("CiphersuiteID", func(t *testing.T) {
-		// RFC 9591 Section 6: Each ciphersuite has a unique identifier
-		suite := ristretto255_sha512.New()
-
-		id := suite.ID()
-		if id == "" {
-			t.Error("Ciphersuite ID should not be empty")
+	t.Run("ContextString", func(t *testing.T) {
+		// Section 6.2: contextString is "FROST-RISTRETTO255-SHA512-v1", which
+		// the library also uses as the ciphersuite ID
+		if got := suite.ContextString(); got != contextString {
+			t.Errorf("Expected context string %s, got %s", contextString, got)
 		}
-
-		// RFC 9591 Section 6.2: Ciphersuite ID for ristretto255-SHA512
-		// Should be "FROST-RISTRETTO255-SHA512-v1"
-		expectedID := "FROST-RISTRETTO255-SHA512-v1"
-		if id != expectedID {
-			t.Errorf("Expected ciphersuite ID %s, got %s", expectedID, id)
+		if got := suite.ID(); got != contextString {
+			t.Errorf("Expected ciphersuite ID %s, got %s", contextString, got)
 		}
 	})
 
 	t.Run("GroupValidation", func(t *testing.T) {
-		// RFC 9591 Section 6.6: Each ciphersuite MUST adhere to requirements
-		suite := ristretto255_sha512.New()
-		grp := suite.Group()
-
-		// Test basic group operations
-		scalar1, _ := grp.RandomScalar()
-		scalar2, _ := grp.RandomScalar()
-
-		element1 := grp.ScalarBaseMult(scalar1)
-		element2 := grp.ScalarBaseMult(scalar2)
-
-		// Group operation should be well-defined
-		sum := element1.Add(element2)
-		if sum == nil {
-			t.Error("Group addition should produce valid result")
-		}
-
-		// Serialization should be canonical
-		serialized := element1.Bytes()
-		if len(serialized) != grp.ElementLength() {
-			t.Error("Serialization should produce fixed-length output")
-		}
-
-		// Deserialization should be inverse of serialization
-		deserialized, err := grp.DeserializeElement(serialized)
+		// Section 6.6: deserialization functions output elements of their
+		// respective sets, or else fail
+		element := randomElement(t, grp)
+		decoded, err := grp.DeserializeElement(serializeElement(t, grp, element))
 		if err != nil {
-			t.Errorf("Deserialization failed: %v", err)
+			t.Fatalf("DeserializeElement failed: %v", err)
 		}
-		if !deserialized.Equal(element1) {
+		if !decoded.Equal(element) {
 			t.Error("Deserialized element should equal original")
+		}
+
+		if _, err := grp.DeserializeScalar(grp.Order()); err == nil {
+			t.Error("DeserializeScalar should reject p, which is outside [0, p-1]")
+		}
+		if _, err := grp.DeserializeElement(bytes.Repeat([]byte{0xff}, grp.ElementLength())); err == nil {
+			t.Error("DeserializeElement should reject bytes that encode no element")
 		}
 	})
 
-	t.Run("HashFunctionRequirements", func(t *testing.T) {
-		// RFC 9591 Section 6.6: Hash function requirements
-		suite := ristretto255_sha512.New()
-
-		testInput := []byte("hash function test")
-
-		// H1, H2, H3 should map to Scalars
-		h1Result := suite.H1(testInput)
-		if h1Result == nil {
-			t.Error("H1 should produce Scalar")
+	t.Run("HashFunctions", func(t *testing.T) {
+		// Section 6.2: each function hashes contextString, its own tag and the
+		// input; H1, H2, and H3 then reduce the 64 bytes to a Scalar
+		input := []byte("hash function test")
+		digest := func(tag string) []byte {
+			sum := sha512.Sum512(slices.Concat([]byte(contextString+tag), input))
+			return sum[:]
 		}
 
-		h2Result := suite.H2(testInput)
-		if h2Result == nil {
-			t.Error("H2 should produce Scalar")
+		for tag, got := range map[string]group.Scalar{"rho": suite.H1(input), "chal": suite.H2(input), "nonce": suite.H3(input)} {
+			// Horner's rule over the little-endian digest
+			want := grp.NewScalar()
+			for _, b := range slices.Backward(digest(tag)) {
+				want = want.Mul(scalarFromUint64(grp, 256)).Add(scalarFromUint64(grp, uint64(b)))
+			}
+			if !got.Equal(want) {
+				t.Errorf("Hash with tag %q does not match Section 6.2", tag)
+			}
 		}
-
-		h3Result := suite.H3(testInput)
-		if h3Result == nil {
-			t.Error("H3 should produce Scalar")
+		if !bytes.Equal(suite.H4(input), digest("msg")) {
+			t.Error("H4 does not match Section 6.2")
 		}
-
-		// H4, H5 should produce byte strings
-		h4Result := suite.H4(testInput)
-		if len(h4Result) == 0 {
-			t.Error("H4 should produce non-empty byte string")
-		}
-
-		h5Result := suite.H5(testInput)
-		if len(h5Result) == 0 {
-			t.Error("H5 should produce non-empty byte string")
+		if !bytes.Equal(suite.H5(input), digest("com")) {
+			t.Error("H5 does not match Section 6.2")
 		}
 	})
 
 	t.Run("SignatureVerification", func(t *testing.T) {
-		// RFC 9591 Section 6: Signature verification as specified in ciphersuite
-		suite := ristretto255_sha512.New()
-		grp := suite.Group()
+		// Section 6.2: signatures are verified as in Appendix B and encoded as
+		// in Appendix A: SerializeElement(R) || SerializeScalar(z)
+		message := []byte("test message")
+		secret, nonce := randomScalar(t, grp), randomScalar(t, grp)
+		publicKey := grp.ScalarBaseMult(secret)
+		encodedR := serializeElement(t, grp, grp.ScalarBaseMult(nonce))
+		challenge := suite.H2(slices.Concat(encodedR, serializeElement(t, grp, publicKey), message))
+		z := nonce.Add(challenge.Mul(secret))
 
-		// Create a simple signature (for structure testing only)
-		rScalar, _ := grp.RandomScalar()
-		r := grp.ScalarBaseMult(rScalar)
-		z, _ := grp.RandomScalar()
-
-		signature := append(r.Bytes(), z.Bytes()...)
-
-		// Verify signature has correct length
-		expectedLen := grp.ElementLength() + grp.ScalarLength()
-		if len(signature) != expectedLen {
-			t.Errorf("Signature length should be %d, got %d", expectedLen, len(signature))
+		signature := slices.Concat(encodedR, grp.SerializeScalar(z))
+		if err := suite.VerifySignature(message, signature, publicKey); err != nil {
+			t.Errorf("Valid signature rejected: %v", err)
+		}
+		if err := suite.VerifySignature([]byte("other message"), signature, publicKey); err == nil {
+			t.Error("Signature accepted for another message")
+		}
+		wrongZ := slices.Concat(encodedR, grp.SerializeScalar(z.Add(scalarFromUint64(grp, 1))))
+		if err := suite.VerifySignature(message, wrongZ, publicKey); err == nil {
+			t.Error("Signature with a wrong z accepted")
 		}
 	})
 }
