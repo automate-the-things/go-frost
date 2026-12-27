@@ -37,12 +37,10 @@
 //
 //	import "github.com/jeremyhahn/go-frost/pkg/storage"
 //
-//	func putInMemory(data []byte) error {
-//	    // Create memory backend for testing
-//	    backend := storage.NewMemoryBackend()
-//	    defer backend.Close()
-//
-//	    // Store data
+//	// putInMemory stores data in a backend from storage.NewMemoryBackend. The
+//	// caller owns the backend: Close erases every entry, so call it only when the
+//	// data is no longer needed.
+//	func putInMemory(backend storage.Backend, data []byte) error {
 //	    opts := storage.DefaultOptions()
 //	    opts.TTL = 3600 // 1 hour expiration
 //	    return backend.Put("frost/keypackages/key1.json", data, opts)

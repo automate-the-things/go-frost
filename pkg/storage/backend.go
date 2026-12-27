@@ -3,21 +3,14 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-// Package storage provides storage backend implementations compatible with
-// go-xkms and go-objstore interfaces.
-//
-// This package allows go-frost to have its own storage implementations while
-// maintaining interface compatibility with external storage providers like
-// go-xkms and go-objstore.
 package storage
 
-// Backend defines the storage interface compatible with go-xkms and go-objstore.
+// Backend defines the key-value storage interface of go-frost.
 //
 // All implementations MUST be thread-safe.
 //
-// Interface compatibility:
-//   - go-xkms: github.com/jeremyhahn/go-xkms/pkg/storage.Backend
-//   - go-objstore: Compatible with Get/Put/Delete operations
+// A provider with different method signatures, such as go-xkms or go-objstore,
+// needs an adapter that implements Backend.
 //
 // This interface can be implemented by:
 //   - Memory-based storage (for testing)
@@ -86,8 +79,6 @@ type Backend interface {
 }
 
 // Options provides options for storage operations.
-//
-// Compatible with go-xkms's storage.Options.
 type Options struct {
 	// Permissions specifies the file permissions (for file-based storage).
 	// This field may be ignored by non-file-based storage backends.
@@ -105,8 +96,6 @@ type Options struct {
 }
 
 // DefaultOptions returns default storage options.
-//
-// Compatible with go-xkms's storage.DefaultOptions().
 func DefaultOptions() *Options {
 	return &Options{
 		Permissions: 0600, // Owner read/write only (secure default)

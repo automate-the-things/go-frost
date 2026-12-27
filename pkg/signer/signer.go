@@ -306,8 +306,9 @@ func (a *cryptoSignerAdapter) SignBytes(message []byte) ([]byte, error) {
 
 // MultiSigner manages multiple signers for different participants.
 //
-// This is useful for coordinator implementations that need to manage
-// authentication keys for multiple participants.
+// Use it when one process runs several participants, for example in a test. It
+// holds their private keys, so a deployed coordinator must not have one: the
+// coordinator needs only the participants' public keys.
 type MultiSigner struct {
 	signers map[uint32]Signer // Map participant ID to signer
 }

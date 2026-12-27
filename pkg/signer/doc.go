@@ -47,7 +47,8 @@
 //
 // MultiSigner:
 //   - Manages multiple signers for different participants
-//   - Useful for coordinator implementations
+//   - For one process that runs several participants, for example a test
+//   - Holds private keys, so a deployed coordinator must not have one
 //   - Not safe for concurrent use; see Thread Safety
 //
 // # Usage Examples
@@ -135,6 +136,7 @@
 //
 //	import (
 //	    "crypto/ed25519"
+//	    "fmt"
 //
 //	    "github.com/jeremyhahn/go-frost/pkg/frost"
 //	    "github.com/jeremyhahn/go-frost/pkg/frost/security"
@@ -147,17 +149,25 @@
 //	}
 //
 //	// checkCommitment runs on the receiver. publicKeys holds the participants'
-//	// public keys that the receiver already trusts.
+//	// public keys that the receiver already trusts. peer is the identifier that
+//	// belongs to the authenticated connection.
 //	func checkCommitment(
 //	    publicKeys map[frost.Identifier]ed25519.PublicKey,
+//	    peer frost.Identifier,
 //	    commitment frost.SigningCommitments,
 //	    proof []byte,
 //	) error {
+//	    if commitment.Identifier != peer {
+//	        return fmt.Errorf("commitment from participant %d names participant %d", peer, commitment.Identifier)
+//	    }
 //	    authenticator := security.NewEd25519Authenticator(publicKeys)
-//	    return authenticator.AuthenticateCommitment(commitment.Identifier, commitment, proof)
+//	    return authenticator.AuthenticateCommitment(peer, commitment, proof)
 //	}
 //
-// Using MultiSigner for coordinator:
+// Using MultiSigner as a test fixture, where one process plays every participant.
+// Do not use this in a deployment: whoever holds the MultiSigner can authenticate
+// as any participant. There, each participant keeps its own private key, and the
+// coordinator receives only the public keys, as checkCommitment does:
 //
 //	package example
 //
@@ -169,7 +179,8 @@
 //	    "github.com/jeremyhahn/go-frost/pkg/signer"
 //	)
 //
-//	func newSigners(n uint32) (*signer.MultiSigner, *security.Ed25519Authenticator, error) {
+//	// newTestSigners creates the private keys of all n participants. Tests only.
+//	func newTestSigners(n uint32) (*signer.MultiSigner, *security.Ed25519Authenticator, error) {
 //	    // Add a signer for each participant
 //	    multiSigner := signer.NewMultiSigner()
 //	    for i := uint32(1); i <= n; i++ {
