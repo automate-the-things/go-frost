@@ -21,18 +21,40 @@ func dealShares(t testing.TB, dealer keygen.Dealer, secret group.Scalar, minSign
 	return packages, publicKey
 }
 
-// recoverSecret combines the shares of the given key packages.
-func recoverSecret(t testing.TB, dealer keygen.Dealer, packages ...frost.KeyPackage) group.Scalar {
-	t.Helper()
-	shares := make(map[frost.Identifier]group.Scalar)
+// secretShares returns the shares of the given key packages by identifier.
+func secretShares(packages []frost.KeyPackage) map[frost.Identifier]group.Scalar {
+	shares := make(map[frost.Identifier]group.Scalar, len(packages))
 	for _, pkg := range packages {
 		shares[pkg.Identifier] = pkg.SecretShare
 	}
-	secret, err := dealer.RecoverSecret(shares)
+	return shares
+}
+
+// recoverSecret combines the shares of at least MIN_PARTICIPANTS key packages
+// and stops the test if that fails.
+func recoverSecret(t testing.TB, dealer keygen.Dealer, packages ...frost.KeyPackage) group.Scalar {
+	t.Helper()
+	secret, err := dealer.RecoverSecret(secretShares(packages))
 	if err != nil {
 		t.Fatalf("RecoverSecret failed: %v", err)
 	}
 	return secret
+}
+
+// requireNotRecovered checks that fewer than MIN_PARTICIPANTS key packages do
+// not give the secret. Appendix C.1: secret_share_combine fails for them.
+func requireNotRecovered(t testing.TB, grp group.Group, dealer keygen.Dealer, secret group.Scalar, packages ...frost.KeyPackage) {
+	t.Helper()
+	recovered, err := dealer.RecoverSecret(secretShares(packages))
+	if err != nil {
+		return
+	}
+	if recovered.Equal(secret) {
+		t.Errorf("%d shares give the secret", len(packages))
+	}
+	if keygen.VerifyReconstruction(recovered, packages[0].GroupPublicKey, grp) == nil {
+		t.Errorf("The scalar from %d shares matches the group public key", len(packages))
+	}
 }
 
 // commitmentAt is the right side of vss_verify in Appendix C.2: the sum of
@@ -113,9 +135,7 @@ func TestAppendixC_TrustedDealerKeyGeneration(t *testing.T) {
 		if packages[0].VerificationShares[minParticipants-1].VerificationKey.IsIdentity() {
 			t.Error("The leading coefficient is zero")
 		}
-		if recoverSecret(t, dealer, packages[:minParticipants-1]...).Equal(secret) {
-			t.Error("MIN_PARTICIPANTS-1 shares give the secret")
-		}
+		requireNotRecovered(t, grp, dealer, secret, packages[:minParticipants-1]...)
 	})
 
 	t.Run("FreshCoefficientsPerDeal", func(t *testing.T) {
@@ -168,7 +188,8 @@ func TestAppendixC_1_ShamirSecretSharing(t *testing.T) {
 		}
 	})
 
-	// Any subset of at least MIN_PARTICIPANTS participants can recover the secret.
+	// Any subset of at least MIN_PARTICIPANTS participants can recover the
+	// secret, and no smaller one can.
 	t.Run("SecretReconstruction", func(t *testing.T) {
 		const minParticipants = 2
 		const maxParticipants = 4
@@ -182,10 +203,10 @@ func TestAppendixC_1_ShamirSecretSharing(t *testing.T) {
 					subset = append(subset, pkg)
 				}
 			}
-			enough := len(subset) >= minParticipants
-			if recoverSecret(t, dealer, subset...).Equal(secret) != enough {
-				t.Errorf("Subset %04b with %d shares: secret recovered is %t, want %t",
-					mask, len(subset), !enough, enough)
+			if len(subset) < minParticipants {
+				requireNotRecovered(t, grp, dealer, secret, subset...)
+			} else if !recoverSecret(t, dealer, subset...).Equal(secret) {
+				t.Errorf("Subset %04b with %d shares does not give the secret", mask, len(subset))
 			}
 		}
 	})
