@@ -62,12 +62,13 @@ func invert(t testing.TB, s group.Scalar) group.Scalar {
 }
 
 // sharesWithOneChanged returns the shares of participants 1 and 2, with one
-// added to the share of participant 2.
-func (g *signingGroup) sharesWithOneChanged(t testing.TB, msg []byte) (frost.CommitmentList, []frost.SignatureShare) {
+// added to the share of the participant changed.
+func (g *signingGroup) sharesWithOneChanged(t testing.TB, msg []byte, changed frost.Identifier) (frost.CommitmentList, []frost.SignatureShare) {
 	t.Helper()
 	nonces, commitments := g.roundOne(t, 1, 2)
 	shares := g.roundTwo(t, nonces, msg, commitments)
-	shares[1].SignatureShare = shares[1].SignatureShare.Add(scalarFromUint64(g.suite.Group(), 1))
+	share := &shares[changed-1]
+	share.SignatureShare = share.SignatureShare.Add(scalarFromUint64(g.suite.Group(), 1))
 	return commitments, shares
 }
 
@@ -211,14 +212,20 @@ func TestSection5_2_RoundTwoSignatureShareGeneration(t *testing.T) {
 		// The factor is recovered from the share with the known nonces and key.
 		for _, msg := range [][]byte{[]byte("Message 1"), []byte("Message 2")} {
 			nonces, commitments := g.roundOne(t, 1, 2)
-			shares := g.roundTwo(t, nonces, msg, commitments)
 			values := g.deriveSignValues(t, msg, commitments)
 
-			for _, share := range shares {
-				id := share.Identifier
+			// The nonces are read before RoundTwo uses them
+			knownParts := make(map[frost.Identifier]group.Scalar)
+			inverseNonces := make(map[frost.Identifier]group.Scalar)
+			for id, nonce := range nonces {
 				keyPart := values.lambdas[id].Mul(g.keyPackages[id].SecretShare).Mul(values.challenge)
-				factor := share.SignatureShare.Sub(nonces[id].HidingNonce).Sub(keyPart).
-					Mul(invert(t, nonces[id].BindingNonce))
+				knownParts[id] = nonce.HidingNonce.Add(keyPart)
+				inverseNonces[id] = invert(t, nonce.BindingNonce)
+			}
+
+			for _, share := range g.roundTwo(t, nonces, msg, commitments) {
+				id := share.Identifier
+				factor := share.SignatureShare.Sub(knownParts[id]).Mul(inverseNonces[id])
 				if !factor.Equal(values.bindingFactors[id]) {
 					t.Errorf("Share of participant %d for %q does not use the binding factor of Section 4.4", id, msg)
 				}
@@ -245,13 +252,17 @@ func TestSection5_2_RoundTwoSignatureShareGeneration(t *testing.T) {
 		// the known nonces and key.
 		for _, msg := range [][]byte{[]byte("First message"), []byte("Second message")} {
 			nonces, commitments := g.roundOne(t, 1, 2)
-			shares := g.roundTwo(t, nonces, msg, commitments)
 			values := g.deriveSignValues(t, msg, commitments)
 
-			for _, share := range shares {
+			// The nonces are read before RoundTwo uses them
+			nonceParts := make(map[frost.Identifier]group.Scalar)
+			for id, nonce := range nonces {
+				nonceParts[id] = nonce.HidingNonce.Add(nonce.BindingNonce.Mul(values.bindingFactors[id]))
+			}
+
+			for _, share := range g.roundTwo(t, nonces, msg, commitments) {
 				id := share.Identifier
-				noncePart := nonces[id].HidingNonce.Add(nonces[id].BindingNonce.Mul(values.bindingFactors[id]))
-				challenge := share.SignatureShare.Sub(noncePart).
+				challenge := share.SignatureShare.Sub(nonceParts[id]).
 					Mul(invert(t, values.lambdas[id].Mul(g.keyPackages[id].SecretShare)))
 				if !challenge.Equal(values.challenge) {
 					t.Errorf("Share of participant %d for %q does not use the challenge of Section 4.6", id, msg)
@@ -266,12 +277,17 @@ func TestSection5_2_RoundTwoSignatureShareGeneration(t *testing.T) {
 		nonces, commitments := g.roundOne(t, 1, 3)
 		values := g.deriveSignValues(t, message, commitments)
 
+		// The nonces are read before RoundTwo uses them
+		expected := make(map[frost.Identifier]group.Scalar)
+		for id, nonce := range nonces {
+			expected[id] = nonce.HidingNonce.
+				Add(nonce.BindingNonce.Mul(values.bindingFactors[id])).
+				Add(values.lambdas[id].Mul(g.keyPackages[id].SecretShare).Mul(values.challenge))
+		}
+
 		for _, share := range g.roundTwo(t, nonces, message, commitments) {
 			id := share.Identifier
-			expected := nonces[id].HidingNonce.
-				Add(nonces[id].BindingNonce.Mul(values.bindingFactors[id])).
-				Add(values.lambdas[id].Mul(g.keyPackages[id].SecretShare).Mul(values.challenge))
-			if !share.SignatureShare.Equal(expected) {
+			if !share.SignatureShare.Equal(expected[id]) {
 				t.Errorf("Share of participant %d does not match the formula", id)
 			}
 			if n := len(grp.SerializeScalar(share.SignatureShare)); n != grp.ScalarLength() {
@@ -341,14 +357,19 @@ func TestSection5_3_SignatureShareAggregation(t *testing.T) {
 		// aggregate signature themselves
 		nonces, commitments := g.roundOne(t, 1, 2, 3)
 		shares := g.roundTwo(t, nonces, message, commitments)
-		g.requireNoValidSignature(t, message, commitments, shares[:2], frost.ErrInsufficientParticipants)
+		for i := range shares {
+			subset := slices.Delete(slices.Clone(shares), i, i+1)
+			g.requireNoValidSignature(t, message, commitments, subset, frost.ErrInsufficientParticipants)
+		}
 	})
 
 	t.Run("InvalidShareFailsVerification", func(t *testing.T) {
 		// Section 5.3: the verification of the aggregate signature fails if a
 		// signature share is not valid
-		commitments, shares := g.sharesWithOneChanged(t, message)
-		g.requireNoValidSignature(t, message, commitments, shares, frost.ErrInvalidSignatureShare)
+		for _, changed := range []frost.Identifier{1, 2} {
+			commitments, shares := g.sharesWithOneChanged(t, message, changed)
+			g.requireNoValidSignature(t, message, commitments, shares, frost.ErrInvalidSignatureShare)
+		}
 	})
 
 	t.Run("AggregationAlgorithm", func(t *testing.T) {
@@ -392,41 +413,44 @@ func TestSection5_4_IdentifiableAbort(t *testing.T) {
 		// Section 5.3: verify_signature_share is True if the signature share is
 		// valid, and False otherwise
 		nonces, commitments := g.roundOne(t, 1, 2)
-		valid := g.roundTwo(t, nonces, message, commitments)[0]
-
-		changed := valid
-		changed.SignatureShare = valid.SignatureShare.Add(scalarFromUint64(grp, 1))
-		otherSigner := valid
-		otherSigner.Identifier = 2
-
 		verifier := g.participants[1]
-		if err := verifier.VerifySignatureShare(valid, message, commitments); err != nil {
-			t.Errorf("Valid signature share should verify: %v", err)
-		}
-		if err := verifier.VerifySignatureShare(changed, message, commitments); err == nil {
-			t.Error("Changed signature share should not verify")
-		}
-		if err := verifier.VerifySignatureShare(otherSigner, message, commitments); err == nil {
-			t.Error("Signature share should not verify for another participant")
-		}
-		if err := verifier.VerifySignatureShare(valid, []byte("Another message"), commitments); err == nil {
-			t.Error("Signature share should not verify for another message")
+		for _, valid := range g.roundTwo(t, nonces, message, commitments) {
+			id := valid.Identifier
+			changed := valid
+			changed.SignatureShare = valid.SignatureShare.Add(scalarFromUint64(grp, 1))
+			otherSigner := valid
+			otherSigner.Identifier = 3 - id
+
+			if err := verifier.VerifySignatureShare(valid, message, commitments); err != nil {
+				t.Errorf("Valid signature share of participant %d should verify: %v", id, err)
+			}
+			if err := verifier.VerifySignatureShare(changed, message, commitments); err == nil {
+				t.Errorf("Changed signature share of participant %d should not verify", id)
+			}
+			if err := verifier.VerifySignatureShare(otherSigner, message, commitments); err == nil {
+				t.Errorf("Signature share of participant %d should not verify for another participant", id)
+			}
+			if err := verifier.VerifySignatureShare(valid, []byte("Another message"), commitments); err == nil {
+				t.Errorf("Signature share of participant %d should not verify for another message", id)
+			}
 		}
 	})
 
 	t.Run("IdentificationOfMisbehavingParticipants", func(t *testing.T) {
 		// Section 5.4: misbehaving participants that produce invalid shares are
 		// identified by checking the share of each participant
-		commitments, shares := g.sharesWithOneChanged(t, message)
+		for _, changed := range []frost.Identifier{1, 2} {
+			commitments, shares := g.sharesWithOneChanged(t, message, changed)
 
-		var misbehaving []frost.Identifier
-		for _, share := range shares {
-			if err := g.participants[1].VerifySignatureShare(share, message, commitments); err != nil {
-				misbehaving = append(misbehaving, share.Identifier)
+			var misbehaving []frost.Identifier
+			for _, share := range shares {
+				if err := g.participants[1].VerifySignatureShare(share, message, commitments); err != nil {
+					misbehaving = append(misbehaving, share.Identifier)
+				}
 			}
-		}
-		if !slices.Equal(misbehaving, []frost.Identifier{2}) {
-			t.Errorf("Identified participants %v, want [2]", misbehaving)
+			if !slices.Equal(misbehaving, []frost.Identifier{changed}) {
+				t.Errorf("Identified participants %v, want [%d]", misbehaving, changed)
+			}
 		}
 	})
 
