@@ -26,6 +26,9 @@ type expiringBackend interface {
 // guarantee rather than a runtime hope.
 var _ expiringBackend = (*storage.MemoryBackend)(nil)
 
+// cloneSecret is a variable so that tests can make a clone fail.
+var cloneSecret = secmem.Clone
+
 // MemoryStorage implements StorageBackend using in-memory storage.
 //
 // This adapter wraps the go-frost memory storage backend to provide
@@ -355,15 +358,15 @@ func (m *MemoryStorage) GetSecret(key string) (*secmem.SecretBytes, error) {
 		return nil, ErrProtectedMemory.Wrap(errEmptyPayload)
 	}
 
-	clone, err := secmem.Clone(stored)
+	// The key now lives in the protected keyspace, carrying whatever was left
+	// of the lifetime it was stored with. It is installed before the clone:
+	// the backend no longer holds it, so a failed clone must not lose it.
+	m.secrets[key] = &secretEntry{secret: stored, expiration: expiration}
+
+	clone, err := cloneSecret(stored)
 	if err != nil {
-		stored.Destroy()
 		return nil, ErrProtectedMemory.Wrap(err)
 	}
-
-	// The key now lives in the protected keyspace, carrying whatever was left
-	// of the lifetime it was stored with.
-	m.secrets[key] = &secretEntry{secret: stored, expiration: expiration}
 
 	return clone, nil
 }

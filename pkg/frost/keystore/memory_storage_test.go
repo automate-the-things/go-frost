@@ -436,6 +436,92 @@ func TestMemoryStorage_GetSecret_PromotionCarriesTTL(t *testing.T) {
 	}
 }
 
+// TestMemoryStorage_GetSecret_FailedCloneKeepsValue verifies that a plain
+// value survives a failed clone: it stays readable, in protected memory only,
+// with the expiration it was stored with.
+func TestMemoryStorage_GetSecret_FailedCloneKeepsValue(t *testing.T) {
+	tests := []struct {
+		name string
+		ttl  int64
+	}{
+		{name: "with a TTL", ttl: 600},
+		{name: "without a TTL", ttl: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			backend := NewMemoryStorage()
+			defer backend.Close()
+			memory := backend.(*MemoryStorage)
+
+			const key = "frost/keypackages/clone-failure.json"
+			const payload = "payload that must survive"
+
+			opts := DefaultPutOptions()
+			opts.TTL = tt.ttl
+
+			before := time.Now()
+			if err := memory.Put(key, []byte(payload), opts); err != nil {
+				t.Fatalf("Put failed: %v", err)
+			}
+			after := time.Now()
+
+			errClone := errors.New("clone failed")
+			original := cloneSecret
+			defer func() { cloneSecret = original }()
+			cloneSecret = func(*secmem.SecretBytes) (*secmem.SecretBytes, error) {
+				return nil, errClone
+			}
+
+			secret, err := memory.GetSecret(key)
+			cloneSecret = original
+			if secret != nil {
+				secret.Destroy()
+				t.Error("GetSecret returned a secret although the clone failed")
+			}
+			var kErr *KeystoreError
+			if !errors.As(err, &kErr) || kErr.Op != ErrProtectedMemory.Op || !errors.Is(err, errClone) {
+				t.Errorf("GetSecret = %v, want ErrProtectedMemory wrapping the clone error", err)
+			}
+
+			exists, err := memory.Exists(key)
+			if err != nil {
+				t.Fatalf("Exists failed: %v", err)
+			}
+			if !exists {
+				t.Fatal("the key is gone after a failed clone")
+			}
+			if plain, err := memory.backend.Exists(key); err != nil || plain {
+				t.Errorf("backend.Exists = %v, %v; want no plaintext in the backend", plain, err)
+			}
+
+			entry, ok := memory.secrets[key]
+			if !ok {
+				t.Fatal("the value is not in the protected keyspace")
+			}
+			if tt.ttl == 0 {
+				if !entry.expiration.IsZero() {
+					t.Errorf("expiration = %v, want none", entry.expiration)
+				}
+			} else {
+				ttl := time.Duration(tt.ttl) * time.Second
+				if entry.expiration.Before(before.Add(ttl)) || entry.expiration.After(after.Add(ttl)) {
+					t.Errorf("expiration %v is outside [%v, %v]", entry.expiration, before.Add(ttl), after.Add(ttl))
+				}
+			}
+
+			secret, err = memory.GetSecret(key)
+			if err != nil {
+				t.Fatalf("second GetSecret failed: %v", err)
+			}
+			defer secret.Destroy()
+			if got := secretValue(t, secret); got != payload {
+				t.Errorf("second GetSecret = %q, want %q", got, payload)
+			}
+		})
+	}
+}
+
 // TestMemoryStorage_GetSecret_LeavesEmptyPlainValueInPlace verifies a plain
 // entry that protected memory cannot represent - it holds no bytes, and a
 // zero-length secret cannot be sealed - is reported as an error and left where

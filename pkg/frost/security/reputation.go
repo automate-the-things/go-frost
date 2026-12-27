@@ -378,10 +378,12 @@ func (t *InMemoryReputationTracker) GetMisbehaviorHistory(participantID frost.Id
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	records, exists := t.history[participantID]
-	if !exists {
+	if _, exists := t.reputations[participantID]; !exists {
 		return nil, ErrParticipantNotFound
 	}
+
+	// A tracked participant may have no records: the result is then empty.
+	records := t.history[participantID]
 
 	// Return all records if limit is 0 or greater than available
 	if limit <= 0 || limit >= len(records) {
