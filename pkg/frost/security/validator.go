@@ -32,8 +32,11 @@ type MessageValidator interface {
 	// This might include content filtering, allowlists/denylists, etc.
 	ValidatePolicy(msg []byte) error
 
-	// Validate performs all validation checks.
-	// This is a convenience method that calls all other validation methods.
+	// Validate runs the checks the implementation chooses; it does not
+	// necessarily call the other methods. In this package, NoOpValidator calls
+	// none of them, SizeValidator calls only ValidateSize, and
+	// CompositeValidator calls Validate on each of its validators in order,
+	// stopping at the first error.
 	Validate(msg []byte) error
 }
 

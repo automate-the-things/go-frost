@@ -178,7 +178,6 @@ type SecretKeyShare struct {
 //
 // This method should be called when the secret share is no longer needed
 // to reduce the risk of memory disclosure attacks.
-// Zeroize securely erases the secret share from memory.
 //
 // Note: Go's GC may copy scalar internals before this is called.
 // For full protection of key material at rest, use hardware-backed
@@ -211,7 +210,7 @@ type KeyPackage struct {
 	// SecretShare is the participant's secret key share
 	SecretShare group.Scalar
 
-	// PublicKey is the group's public key
+	// GroupPublicKey is the group's public key
 	GroupPublicKey group.Element
 
 	// VerificationShares contains all participants' verification shares
@@ -230,7 +229,6 @@ type KeyPackage struct {
 // to reduce the risk of memory disclosure attacks. Note that this only
 // clears the secret share; the public key and verification shares are
 // not sensitive and are left intact.
-// Zeroize securely erases the secret share from the key package.
 //
 // Note: Go's GC may copy scalar internals before this is called.
 // For full protection of key material at rest, use hardware-backed
@@ -268,7 +266,6 @@ type Polynomial struct {
 // to prevent the secret polynomial coefficients from remaining in memory.
 // The constant term (coefficient[0]) is particularly sensitive as it
 // represents the secret being shared.
-// Zeroize securely erases all polynomial coefficients from memory.
 //
 // Note: Go's GC may copy scalar internals before this is called.
 // For full protection of key material at rest, use hardware-backed
