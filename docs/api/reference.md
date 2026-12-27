@@ -1336,10 +1336,6 @@ func (c *SecurityConfig) GetOrCreateNonceTracker() *FrostNonceTracker
 A struct for the application's settings. Setting a field changes nothing by
 itself: the application reads the values and applies them.
 
-Fields: `IdentifiableAbortEnabled`, `NonceReuseProtection`, `NonceTracker`,
-`SessionTimeout`, `CommitmentExpiration`, `MaxSignersPerSession`,
-`RequireCommitmentsSorted`, `MessageValidator`, `MaxMessageSize`,
-`ParticipantAuthenticator`, `ReputationTracker` and `ReputationConfig`.
 `DefaultProductionConfig` sets no authenticator; supply one.
 
 | Field | `DefaultProductionConfig` | `DefaultDevelopmentConfig` | `InsecureConfig` |
