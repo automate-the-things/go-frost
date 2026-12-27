@@ -90,11 +90,11 @@ func Preprocess(
 	return newPreprocessedNonces(count, identifier, grp, func(int) (hiding, binding group.Scalar, err error) {
 		hiding, err = grp.RandomScalar()
 		if err != nil {
-			return nil, nil, frost.NewParameterError("hidingNonce", "failed to generate", err)
+			return hiding, nil, frost.NewParameterError("hidingNonce", "failed to generate", err)
 		}
 		binding, err = grp.RandomScalar()
 		if err != nil {
-			return hiding, nil, frost.NewParameterError("bindingNonce", "failed to generate", err)
+			return hiding, binding, frost.NewParameterError("bindingNonce", "failed to generate", err)
 		}
 		return hiding, binding, nil
 	})
@@ -153,7 +153,8 @@ func deriveNonce(suite ciphersuite.Ciphersuite, seed []byte, i int, label string
 
 // newPreprocessedNonces builds count nonce pairs from the scalars that
 // nextNonces returns for each index. If nextNonces fails, it returns the scalars
-// it already made together with the error, and nil for the others. On an error
+// it already made together with the error, including one that came with the error,
+// and nil for the others. On an error
 // newPreprocessedNonces calls Zeroize on every scalar it received.
 func newPreprocessedNonces(
 	count int,

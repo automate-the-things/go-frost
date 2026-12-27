@@ -427,7 +427,9 @@ func TestPreprocessDeterministic_FixedSeed(t *testing.T) {
 			digest := sha256.New()
 			for i, n := range got.Nonces {
 				c := got.Commitments[i]
-				if c.Identifier != 7 || n.Commitments != c {
+				if c.Identifier != 7 || n.Commitments.Identifier != 7 ||
+					!n.Commitments.HidingNonceCommitment.Equal(c.HidingNonceCommitment) ||
+					!n.Commitments.BindingNonceCommitment.Equal(c.BindingNonceCommitment) {
 					t.Fatalf("index %d: commitments of the nonces are %v, want %v", i, n.Commitments, c)
 				}
 				digest.Write(n.HidingNonce.Bytes())
@@ -454,6 +456,7 @@ type nonceGroup struct {
 	group.Group
 	issued                  []group.Scalar
 	randomCalls, failRandom int
+	scalarWithError         bool // the failing RandomScalar call also returns a scalar
 	multCalls               int
 	identity                map[int]bool
 	err                     error
@@ -466,12 +469,16 @@ func (g *nonceGroup) issue(scalar group.Scalar) group.Scalar {
 
 func (g *nonceGroup) RandomScalar() (group.Scalar, error) {
 	g.randomCalls++
-	if g.randomCalls == g.failRandom {
+	failing := g.randomCalls == g.failRandom
+	if failing && !g.scalarWithError {
 		return nil, g.err
 	}
 	scalar, err := g.Group.RandomScalar()
 	if err != nil {
 		return nil, err
+	}
+	if failing {
+		return g.issue(scalar), g.err
 	}
 	return g.issue(scalar), nil
 }
@@ -485,25 +492,31 @@ func (g *nonceGroup) ScalarBaseMult(scalar group.Scalar) group.Element {
 }
 
 // TestPreprocess_FailedPair lets the first or the third of four nonce pairs fail
-// and checks the error and that every nonce issued before it is zero.
+// and checks the error and that every issued nonce is zero, also one that the group
+// returned together with the error.
 func TestPreprocess_FailedPair(t *testing.T) {
 	errRandom := errors.New("no randomness")
+	hidingText := "parameter hidingNonce is invalid: failed to generate: no randomness"
+	bindingText := "parameter bindingNonce is invalid: failed to generate: no randomness"
 	identityText := " is invalid: commitment is identity: " + frost.ErrIdentityElement.Error()
 
 	// The call numbers are relative to the failing pair.
 	tests := []struct {
-		name       string
-		failRandom int
-		identity   []int
-		issued     int // nonces of the failing pair issued before the error
-		text       string
-		target     error
+		name            string
+		failRandom      int
+		scalarWithError bool
+		identity        []int
+		issued          int // nonces of the failing pair issued, also with the error
+		text            string
+		target          error
 	}{
-		{"hiding nonce", 1, nil, 0, "parameter hidingNonce is invalid: failed to generate: no randomness", errRandom},
-		{"binding nonce", 2, nil, 1, "parameter bindingNonce is invalid: failed to generate: no randomness", errRandom},
-		{"hiding commitment", 0, []int{1}, 2, "parameter hidingCommitment" + identityText, frost.ErrIdentityElement},
-		{"binding commitment", 0, []int{2}, 2, "parameter bindingCommitment" + identityText, frost.ErrIdentityElement},
-		{"both commitments", 0, []int{1, 2}, 2, "parameter hidingCommitment" + identityText, frost.ErrIdentityElement},
+		{"hiding nonce", 1, false, nil, 0, hidingText, errRandom},
+		{"hiding nonce with scalar", 1, true, nil, 1, hidingText, errRandom},
+		{"binding nonce", 2, false, nil, 1, bindingText, errRandom},
+		{"binding nonce with scalar", 2, true, nil, 2, bindingText, errRandom},
+		{"hiding commitment", 0, false, []int{1}, 2, "parameter hidingCommitment" + identityText, frost.ErrIdentityElement},
+		{"binding commitment", 0, false, []int{2}, 2, "parameter bindingCommitment" + identityText, frost.ErrIdentityElement},
+		{"both commitments", 0, false, []int{1, 2}, 2, "parameter hidingCommitment" + identityText, frost.ErrIdentityElement},
 	}
 	for _, tt := range tests {
 		for _, earlier := range []int{0, 2} {
@@ -514,7 +527,7 @@ func TestPreprocess_FailedPair(t *testing.T) {
 				name := fmt.Sprintf("%s/pair %d/deterministic=%t", tt.name, earlier+1, deterministic)
 				t.Run(name, func(t *testing.T) {
 					base := ristretto255_sha512.New()
-					grp := &nonceGroup{Group: base.Group(), identity: map[int]bool{}, err: errRandom}
+					grp := &nonceGroup{Group: base.Group(), identity: map[int]bool{}, scalarWithError: tt.scalarWithError, err: errRandom}
 					if tt.failRandom != 0 {
 						grp.failRandom = 2*earlier + tt.failRandom
 					}

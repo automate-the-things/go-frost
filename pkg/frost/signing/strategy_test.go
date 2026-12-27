@@ -1065,8 +1065,20 @@ func TestAggregateWithStrategy_CheckOrder(t *testing.T) {
 		})
 	}
 
+	errScalar := errors.New("scalar rejected")
+	t.Run("challenge before participant scalar", func(t *testing.T) {
+		for _, strategy := range []CheaterDetectionStrategy{CheaterDetectionFirstCheater, CheaterDetectionAllCheaters} {
+			in := valid
+			in.suite = &hookSuite{
+				Ciphersuite: valid.suite,
+				grp:         &deserializeGroup{Group: grp, call: 2, err: errScalar},
+				h2:          suite.h2,
+			}
+			challenge.check(t, in, strategy)
+		}
+	})
+
 	t.Run("participant scalar", func(t *testing.T) {
-		errScalar := errors.New("scalar rejected")
 		want := wantAggregate{text: "parameter participantScalar is invalid: failed to create: scalar rejected", target: errScalar}
 		for _, strategy := range []CheaterDetectionStrategy{CheaterDetectionFirstCheater, CheaterDetectionAllCheaters} {
 			in := valid
