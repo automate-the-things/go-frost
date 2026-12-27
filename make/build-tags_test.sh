@@ -42,8 +42,7 @@ check() {
 # shellcheck disable=SC2016
 {
   check build 'go build' -tags '' '-ldflags="-X main.Version=$VERSION" -o frost ./cmd/frost'
-  check test 'go list' -tags '' "-f '{{if .TestGoFiles}}{{.ImportPath}}{{end}}' ./pkg/... | \\"
-  check test $'\txargs -r go test' -tags '' '-v -race -timeout 60s'
+  check test 'go test' -tags '' '-v -race -timeout 5m ./pkg/... ./cmd/...'
   check coverage 'go test' -tags '' '-race -coverprofile=./coverage/coverage.out -covermode=atomic ./pkg/...'
   check integration-test 'go test' -tags integration '-race -timeout 300s ./test/transport/'
   check vet 'go vet' -tags '' './pkg/...'
