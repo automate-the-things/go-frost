@@ -18,7 +18,6 @@
 package ed25519_sha512
 
 import (
-	"bytes"
 	"crypto/sha512"
 	"slices"
 
@@ -26,6 +25,7 @@ import (
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/internal/suiteutil"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group/ed25519"
 )
@@ -95,19 +95,7 @@ func (cs *Ed25519SHA512) H1(data []byte) group.Scalar {
 // Implements: H(data) -> Scalar (no domain separation)
 func (cs *Ed25519SHA512) H2(data []byte) group.Scalar {
 	// No contextString prefix for Ed25519 compatibility.
-	hash := cs.Hash(data)
-
-	// SetUniformBytes needs exactly 64 bytes, which SHA-512 always gives; an error is a library bug.
-	if len(hash) != 64 {
-		panic("FROST library bug: SHA-512 produced unexpected output length")
-	}
-	scalar, err := edwards25519.NewScalar().SetUniformBytes(hash)
-	if err != nil {
-		panic("FROST library bug: SetUniformBytes failed with valid 64-byte input: " + err.Error())
-	}
-
-	// Wrap in our Scalar type using the constructor
-	return ed25519.NewScalar(scalar)
+	return scalarFromHash(cs.Hash(data))
 }
 
 // H3 is a domain-separated hash-to-scalar function for nonce generation.
@@ -179,64 +167,10 @@ func (cs *Ed25519SHA512) HashToCurve(data []byte) (group.Element, error) {
 // Verification equation: z * G == R + c * PK
 // where c = H2(R || PK || msg)
 func (cs *Ed25519SHA512) VerifySignature(message []byte, signature []byte, publicKey group.Element) error {
-	// Validate inputs
-	if publicKey == nil {
-		return frost.NewParameterError("publicKey", "public key is nil", frost.ErrInvalidParameters)
-	}
-
-	if publicKey.IsIdentity() {
-		return frost.NewVerificationError("signature", "public key is identity element", frost.ErrIdentityElement)
-	}
-
-	// Signature format: R (32 bytes) || z (32 bytes)
-	if len(signature) != 64 {
-		return frost.NewParameterError("signature", "invalid signature length", frost.ErrInvalidSignature)
-	}
-
-	// Extract R and z from signature
-	rBytes := signature[:32]
-	zBytes := signature[32:64]
-
-	// Deserialize R (commitment)
-	R, err := cs.group.DeserializeElement(rBytes)
-	if err != nil {
-		return frost.NewVerificationError("signature", "failed to deserialize R", err)
-	}
-
-	// Deserialize z (response scalar)
-	z, err := cs.group.DeserializeScalar(zBytes)
-	if err != nil {
-		return frost.NewVerificationError("signature", "failed to deserialize z", err)
-	}
-
-	// Compute challenge: c = H2(R || PK || msg)
-	challengeInput := bytes.NewBuffer(nil)
-	challengeInput.Write(R.Bytes())
-	challengeInput.Write(publicKey.Bytes())
-	challengeInput.Write(message)
-
-	c := cs.H2(challengeInput.Bytes())
-
 	// Verify: [8][z]B == [8]R + [8][c]PK
 	// Per RFC 9591 Section 6.1, Ed25519 requires cofactor-multiplied verification
 	// to ensure compatibility with RFC 8032 and reject signatures on small-order points.
-	cofactor := cs.group.Cofactor()
-
-	// Compute left side: [8]([z] * B)
-	zG := cs.group.ScalarBaseMult(z)
-	left := cs.group.ScalarMult(zG, cofactor)
-
-	// Compute right side: [8](R + [c] * PK)
-	cPK := cs.group.ScalarMult(publicKey, c)
-	rPlusCPK := R.Add(cPK)
-	right := cs.group.ScalarMult(rPlusCPK, cofactor)
-
-	// Check if left == right
-	if !left.Equal(right) {
-		return frost.NewVerificationError("signature", "signature verification failed", frost.ErrInvalidSignature)
-	}
-
-	return nil
+	return suiteutil.VerifySignatureCofactored(cs, message, signature, publicKey)
 }
 
 // hashToScalar implements hash-to-scalar for Ed25519 using SHA-512.
@@ -247,8 +181,11 @@ func (cs *Ed25519SHA512) hashToScalar(domain string, data []byte) group.Scalar {
 	input := cs.domainSeparate(domain, data)
 
 	// Hash with SHA-512 (64 bytes output)
-	hash := cs.Hash(input)
+	return scalarFromHash(cs.Hash(input))
+}
 
+// scalarFromHash reduces a SHA-512 output modulo the group order.
+func scalarFromHash(hash []byte) group.Scalar {
 	// SetUniformBytes needs exactly 64 bytes, which SHA-512 always gives; an error is a library bug.
 	if len(hash) != 64 {
 		panic("FROST library bug: SHA-512 produced unexpected output length")
@@ -265,11 +202,5 @@ func (cs *Ed25519SHA512) hashToScalar(domain string, data []byte) group.Scalar {
 // domainSeparate prepends the context string and domain tag to the data.
 // Returns: contextString || domain || data
 func (cs *Ed25519SHA512) domainSeparate(domain string, data []byte) []byte {
-	result := bytes.NewBuffer(nil)
-	result.WriteString(contextString)
-	result.WriteString(domain)
-	if data != nil {
-		result.Write(data)
-	}
-	return result.Bytes()
+	return suiteutil.DomainSeparate(contextString, domain, data)
 }

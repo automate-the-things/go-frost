@@ -14,13 +14,13 @@
 package ristretto255_sha512
 
 import (
-	"bytes"
 	"crypto/sha512"
 
 	ristretto "github.com/gtank/ristretto255"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/internal/suiteutil"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group/ristretto255"
 )
@@ -151,58 +151,7 @@ func (cs *Ristretto255SHA512) HashToCurve(data []byte) (group.Element, error) {
 // Verification equation: z * G == R + c * PK
 // where c = H2(R || PK || msg)
 func (cs *Ristretto255SHA512) VerifySignature(message []byte, signature []byte, publicKey group.Element) error {
-	// Validate inputs
-	if publicKey == nil {
-		return frost.NewParameterError("publicKey", "public key is nil", frost.ErrInvalidParameters)
-	}
-
-	if publicKey.IsIdentity() {
-		return frost.NewVerificationError("signature", "public key is identity element", frost.ErrIdentityElement)
-	}
-
-	// Signature format: R (32 bytes) || z (32 bytes)
-	if len(signature) != 64 {
-		return frost.NewParameterError("signature", "invalid signature length", frost.ErrInvalidSignature)
-	}
-
-	// Extract R and z from signature
-	rBytes := signature[:32]
-	zBytes := signature[32:64]
-
-	// Deserialize R (commitment)
-	R, err := cs.group.DeserializeElement(rBytes)
-	if err != nil {
-		return frost.NewVerificationError("signature", "failed to deserialize R", err)
-	}
-
-	// Deserialize z (response scalar)
-	z, err := cs.group.DeserializeScalar(zBytes)
-	if err != nil {
-		return frost.NewVerificationError("signature", "failed to deserialize z", err)
-	}
-
-	// Compute challenge: c = H2(R || PK || msg)
-	challengeInput := bytes.NewBuffer(nil)
-	challengeInput.Write(R.Bytes())
-	challengeInput.Write(publicKey.Bytes())
-	challengeInput.Write(message)
-
-	c := cs.H2(challengeInput.Bytes())
-
-	// Verify: z * G == R + c * PK
-	// Compute left side: z * G
-	left := cs.group.ScalarBaseMult(z)
-
-	// Compute right side: R + c * PK
-	cPK := cs.group.ScalarMult(publicKey, c)
-	right := R.Add(cPK)
-
-	// Check if left == right
-	if !left.Equal(right) {
-		return frost.NewVerificationError("signature", "signature verification failed", frost.ErrInvalidSignature)
-	}
-
-	return nil
+	return suiteutil.VerifySignature(cs, message, signature, publicKey)
 }
 
 // hashToScalar implements hash-to-scalar for ristretto255 using SHA-512.
@@ -231,11 +180,5 @@ func (cs *Ristretto255SHA512) hashToScalar(domain string, data []byte) group.Sca
 // domainSeparate prepends the context string and domain tag to the data.
 // Returns: contextString || domain || data
 func (cs *Ristretto255SHA512) domainSeparate(domain string, data []byte) []byte {
-	result := bytes.NewBuffer(nil)
-	result.WriteString(contextString)
-	result.WriteString(domain)
-	if data != nil {
-		result.Write(data)
-	}
-	return result.Bytes()
+	return suiteutil.DomainSeparate(contextString, domain, data)
 }
