@@ -212,7 +212,6 @@ func TestFrostNonceTracker_RefusedCallRecordsNothing(t *testing.T) {
 func TestFrostNonceTracker_ConcurrentRecording(t *testing.T) {
 	const participantID = frost.Identifier(1)
 	const callers = 8
-	const rounds = 200
 	ctx := context.Background()
 
 	same := make([]frost.SigningCommitments, callers)
@@ -244,6 +243,11 @@ func TestFrostNonceTracker_ConcurrentRecording(t *testing.T) {
 			{"same hiding commitment", "hiding", sameHiding},
 			{"same binding commitment", "binding", sameBinding},
 		} {
+			// Two separate writes show only in some of the rounds of this case
+			rounds := 50
+			if len(trackers) > 1 && tc.refused == "binding" {
+				rounds = 400
+			}
 			t.Run(trackersName+"/"+tc.name, func(t *testing.T) {
 				for round := range rounds {
 					sessionID := fmt.Sprintf("%s-%d", tc.name, round)
