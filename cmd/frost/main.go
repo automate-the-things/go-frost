@@ -4,11 +4,14 @@ package main
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
@@ -71,15 +74,6 @@ func safeUintToUint32(v uint) uint32 {
 	return uint32(v)
 }
 
-// safeUintToUint16 converts uint to uint16 with bounds check.
-// Panics if the value exceeds uint16 max (should be validated before calling).
-func safeUintToUint16(v uint) uint16 {
-	if v > math.MaxUint16 {
-		panic("integer overflow: uint exceeds uint16 max")
-	}
-	return uint16(v)
-}
-
 // safeUint32ToUint16 converts uint32 to uint16 with bounds check.
 // Panics if the value exceeds uint16 max (should be validated before calling).
 func safeUint32ToUint16(v uint32) uint16 {
@@ -89,13 +83,60 @@ func safeUint32ToUint16(v uint32) uint16 {
 	return uint16(v)
 }
 
-// safeIntToUint16 converts int to uint16 with bounds check.
-// Panics if the value is negative or exceeds uint16 max.
-func safeIntToUint16(v int) uint16 {
-	if v < 0 || v > math.MaxUint16 {
-		panic("integer overflow: int out of uint16 range")
+// checkIdentifier converts a participant identifier read from a flag, refusing one outside 1-65535.
+func checkIdentifier(v uint64) (uint16, error) {
+	if v < 1 || v > math.MaxUint16 {
+		return 0, fmt.Errorf("identifier %d is out of range (1-%d)", v, math.MaxUint16)
 	}
-	return uint16(v)
+	return uint16(v), nil
+}
+
+// parseSigners parses a comma-separated list of signer identifiers, refusing a
+// malformed, empty, out-of-range or repeated one. Spaces around an identifier are ignored.
+func parseSigners(list string) ([]uint16, error) {
+	parts := strings.Split(list, ",")
+	ids := make([]uint16, 0, len(parts))
+	seen := make(map[uint16]struct{}, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, fmt.Errorf("empty identifier in %q, use comma-separated IDs (e.g., 1,2)", list)
+		}
+		v, err := strconv.ParseUint(part, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid identifier %q, use comma-separated IDs (e.g., 1,2)", part)
+		}
+		id, err := checkIdentifier(v)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[id]; dup {
+			return nil, fmt.Errorf("identifier %d is repeated", id)
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+// writeOutputFile writes data to path with owner-only permissions and reports
+// whether it created the file. A file it created is removed when the write fails.
+func writeOutputFile(path string, data []byte) (created bool, err error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	created = err == nil
+	if errors.Is(err, fs.ErrExist) {
+		f, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	}
+	if err != nil {
+		return false, err
+	}
+
+	_, err = f.Write(data)
+	err = errors.Join(err, f.Close())
+	if err != nil && created {
+		return false, errors.Join(err, os.Remove(path))
+	}
+	return created, err
 }
 
 func main() {
@@ -333,6 +374,12 @@ func signCommand() {
 		os.Exit(1)
 	}
 
+	signerIDs, err := parseSigners(*signers)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: invalid signers: %v\n", err)
+		os.Exit(1)
+	}
+
 	// Read key packages
 	keysData, err := os.ReadFile(*keysFile)
 	if err != nil {
@@ -354,20 +401,6 @@ func signCommand() {
 	}
 	secmem.ZeroBytes(keysData)
 
-	// Parse signers
-	var signerIDs []int
-	if _, err := fmt.Sscanf(*signers, "%d,%d", &signerIDs); err != nil {
-		// Try parsing as comma-separated list
-		var id1, id2 int
-		n, _ := fmt.Sscanf(*signers, "%d,%d", &id1, &id2)
-		if n >= 2 {
-			signerIDs = []int{id1, id2}
-		} else {
-			fmt.Fprintf(os.Stderr, "Error: invalid signers format, use comma-separated IDs (e.g., 1,2)\n")
-			os.Exit(1)
-		}
-	}
-
 	suite := getCiphersuite(*ciphersuiteFlag)
 	grp := suite.Group()
 
@@ -388,7 +421,7 @@ func signCommand() {
 	for _, signerID := range signerIDs {
 		found := false
 		for _, pkg := range keysInput.KeyPackages {
-			if pkg.Identifier == safeIntToUint16(signerID) {
+			if pkg.Identifier == signerID {
 				secretBytes, err := pkg.SecretShare.decode()
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error decoding secret share: %v\n", err)
@@ -531,6 +564,11 @@ func commitCommand() {
 		fs.Usage()
 		os.Exit(1)
 	}
+	identifier, err := checkIdentifier(uint64(*participantID))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: invalid participant id: %v\n", err)
+		os.Exit(1)
+	}
 
 	// Set default output filenames if not provided
 	if *outputCommitment == "" {
@@ -567,7 +605,7 @@ func commitCommand() {
 	// Find the participant's key package
 	var keyPackage *frost.KeyPackage
 	for _, pkg := range keysInput.KeyPackages {
-		if pkg.Identifier == safeUintToUint16(*participantID) {
+		if pkg.Identifier == identifier {
 			secretBytes, err := pkg.SecretShare.decode()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error decoding secret share: %v\n", err)
@@ -613,7 +651,7 @@ func commitCommand() {
 		os.Exit(1)
 	}
 
-	// Save commitment for sharing
+	// Encode the commitment for sharing
 	commitmentOutput := struct {
 		Identifier        uint16 `json:"identifier"`
 		HidingCommitment  string `json:"hiding_commitment"`
@@ -630,12 +668,8 @@ func commitCommand() {
 		os.Exit(1)
 	}
 
-	if err := os.WriteFile(*outputCommitment, commitmentData, 0600); err != nil {
-		fmt.Fprintf(os.Stderr, "Error writing commitment file: %v\n", err)
-		os.Exit(1)
-	}
-
-	// Save private nonces (keep secret!)
+	// Save private nonces (keep secret!) before the commitment, so that a
+	// commitment is never published without the nonces that belong to it.
 	hidingNonceBytes := nonces.HidingNonce.Bytes()
 	bindingNonceBytes := nonces.BindingNonce.Bytes()
 	noncesOutput := struct {
@@ -643,7 +677,7 @@ func commitCommand() {
 		HidingNonce  secretHex `json:"hiding_nonce"`
 		BindingNonce secretHex `json:"binding_nonce"`
 	}{
-		Identifier:   safeUintToUint16(*participantID),
+		Identifier:   identifier,
 		HidingNonce:  newSecretHex(hidingNonceBytes),
 		BindingNonce: newSecretHex(bindingNonceBytes),
 	}
@@ -651,17 +685,6 @@ func commitCommand() {
 	secmem.ZeroBytes(bindingNonceBytes)
 
 	noncesData, err := json.MarshalIndent(noncesOutput, "", "  ")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error marshaling nonces: %v\n", err)
-		os.Exit(1)
-	}
-
-	if err := os.WriteFile(*outputNonces, noncesData, 0600); err != nil {
-		secmem.ZeroBytes(noncesData)
-		fmt.Fprintf(os.Stderr, "Error writing nonces file: %v\n", err)
-		os.Exit(1)
-	}
-	secmem.ZeroBytes(noncesData)
 
 	// Scrub the hex-encoded nonces held by the output struct
 	noncesOutput.HidingNonce.zero()
@@ -670,6 +693,29 @@ func commitCommand() {
 	// Scrub the hex-encoded secret shares held by the parsed keys input
 	for i := range keysInput.KeyPackages {
 		keysInput.KeyPackages[i].SecretShare.zero()
+	}
+
+	if err != nil {
+		secmem.ZeroBytes(noncesData)
+		fmt.Fprintf(os.Stderr, "Error marshaling nonces: %v\n", err)
+		os.Exit(1)
+	}
+
+	noncesCreated, err := writeOutputFile(*outputNonces, noncesData)
+	secmem.ZeroBytes(noncesData)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error writing nonces file: %v\n", err)
+		os.Exit(1)
+	}
+
+	if _, err := writeOutputFile(*outputCommitment, commitmentData); err != nil {
+		fmt.Fprintf(os.Stderr, "Error writing commitment file: %v\n", err)
+		if noncesCreated {
+			if err := os.Remove(*outputNonces); err != nil {
+				fmt.Fprintf(os.Stderr, "Error removing nonces file: %v\n", err)
+			}
+		}
+		os.Exit(1)
 	}
 
 	fmt.Printf("Round 1 completed for participant %d\n", *participantID)
@@ -711,6 +757,11 @@ func signShareCommand() {
 	if *participantID == 0 {
 		fmt.Fprintf(os.Stderr, "Error: participant id is required\n")
 		fs.Usage()
+		os.Exit(1)
+	}
+	identifier, err := checkIdentifier(uint64(*participantID))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: invalid participant id: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -755,7 +806,7 @@ func signShareCommand() {
 	// Find participant's key package
 	var keyPackage *frost.KeyPackage
 	for _, pkg := range keysInput.KeyPackages {
-		if pkg.Identifier == safeUintToUint16(*participantID) {
+		if pkg.Identifier == identifier {
 			secretBytes, err := pkg.SecretShare.decode()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error decoding secret share: %v\n", err)
