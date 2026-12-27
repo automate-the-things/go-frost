@@ -1,396 +1,150 @@
-// RFC 9591 Section 7.6 tests: signing needs the full message; pre-hashing uses the suite hash with separate domain.
 package rfc
 
 import (
 	"bytes"
 	"crypto/sha512"
+	"slices"
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
-	"github.com/jeremyhahn/go-frost/pkg/frost/keygen"
-	"github.com/jeremyhahn/go-frost/pkg/frost/signing"
 )
 
-// TestSection7_6_MessageHashingFullMessageRequired verifies that FROST
-// requires the full message to be available during signing.
-// RFC 9591 Section 7.6: "the entire message must be known in advance"
-func TestSection7_6_MessageHashingFullMessageRequired(t *testing.T) {
+// Section 7.6: FROST does not pre-hash the message. The challenge is computed
+// over the message itself, so a signature of m is not a signature of H(m).
+func TestSection7_6_MessageIsNotPreHashed(t *testing.T) {
 	suite := ristretto255_sha512.New()
+	grp := suite.Group()
+	g := newSigningGroup(t, suite, 2, 3)
+	message := []byte("RFC 9591 Section 7.6 message")
 
-	// Generate keys for 2-of-3 threshold using Dealer
-	const threshold = 2
-	const numParticipants = 3
-	participantIDs := []frost.Identifier{1, 2, 3}
+	signature := g.sign(t, message, 1, 2)
+	g.requireVerifies(t, message, signature)
+	g.requireRejected(t, suite.Hash(message), signature)
 
-	dealer := keygen.NewDealer(suite)
-	keyPackages, groupPublicKey, err := dealer.GenerateShares(nil, threshold, numParticipants, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
+	// z*B == R + c*PK, with the challenge c over the full message.
+	challenge := suite.H2(slices.Concat(
+		serializeElement(t, grp, signature.R), serializeElement(t, grp, g.publicKey), message))
+	if !grp.ScalarBaseMult(signature.Z).Equal(signature.R.Add(grp.ScalarMult(g.publicKey, challenge))) {
+		t.Error("The signature does not match a challenge over the full message")
 	}
-
-	// Test signing with full message
-	message := []byte("RFC 9591 Section 7.6: Full message must be known during signing")
-
-	// Initialize signing participants (using participants 1 and 2)
-	participant1 := signing.NewParticipant(keyPackages[0], suite)
-	participant2 := signing.NewParticipant(keyPackages[1], suite)
-
-	// Round 1: Generate nonces and commitments
-	nonces1, commitment1, err := participant1.RoundOne()
-	if err != nil {
-		t.Fatalf("Participant 1 RoundOne failed: %v", err)
-	}
-
-	nonces2, commitment2, err := participant2.RoundOne()
-	if err != nil {
-		t.Fatalf("Participant 2 RoundOne failed: %v", err)
-	}
-
-	// Build commitment list
-	commitmentList := frost.CommitmentList{commitment1, commitment2}
-
-	// Round 2: Generate signature shares with FULL message
-	sigShare1, err := participant1.RoundTwo(nonces1, message, commitmentList)
-	if err != nil {
-		t.Fatalf("Participant 1 RoundTwo failed: %v", err)
-	}
-
-	sigShare2, err := participant2.RoundTwo(nonces2, message, commitmentList)
-	if err != nil {
-		t.Fatalf("Participant 2 RoundTwo failed: %v", err)
-	}
-
-	// Aggregate signature
-	aggregator := signing.NewAggregator(suite, threshold)
-	signature, err := aggregator.Aggregate(groupPublicKey, commitmentList, message, []frost.SignatureShare{sigShare1, sigShare2})
-	if err != nil {
-		t.Fatalf("Signature aggregation failed: %v", err)
-	}
-
-	// Verify signature
-	err = aggregator.Verify(message, signature, groupPublicKey)
-	if err != nil {
-		t.Fatalf("Signature verification failed - FROST requires full message during signing: %v", err)
-	}
-
-	t.Log("✓ FROST correctly requires full message availability during signing")
 }
 
-// TestSection7_6_MessageHashingDifferentMessages verifies that different
-// messages produce cryptographically distinct signatures.
-func TestSection7_6_MessageHashingDifferentMessages(t *testing.T) {
-	suite := ristretto255_sha512.New()
+// Section 7.6: the message must be known before the signing protocol is
+// invoked. Shares made for different messages do not give a signature of either.
+func TestSection7_6_FullMessageRequiredForSigning(t *testing.T) {
+	g := newSigningGroup(t, ristretto255_sha512.New(), 2, 3)
+	message := []byte("the entire message")
+	partial := message[:len(message)-1]
 
-	// Generate keys for 2-of-3 threshold using Dealer
-	const threshold = 2
-	const numParticipants = 3
-	participantIDs := []frost.Identifier{1, 2, 3}
-
-	dealer := keygen.NewDealer(suite)
-	keyPackages, groupPublicKey, err := dealer.GenerateShares(nil, threshold, numParticipants, participantIDs)
+	nonces, commitments := g.roundOne(t, 1, 2)
+	share1, err := g.participants[1].RoundTwo(nonces[1], message, commitments)
 	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
+		t.Fatalf("RoundTwo failed for participant 1: %v", err)
 	}
-
-	// Sign two different messages
-	message1 := []byte("Message 1")
-	message2 := []byte("Message 2")
-
-	// Sign message 1
-	participant1 := signing.NewParticipant(keyPackages[0], suite)
-	participant2 := signing.NewParticipant(keyPackages[1], suite)
-
-	nonces1, commitment1, err := participant1.RoundOne()
+	share2, err := g.participants[2].RoundTwo(nonces[2], partial, commitments)
 	if err != nil {
-		t.Fatalf("Participant 1 RoundOne failed: %v", err)
+		t.Fatalf("RoundTwo failed for participant 2: %v", err)
 	}
 
-	nonces2, commitment2, err := participant2.RoundOne()
-	if err != nil {
-		t.Fatalf("Participant 2 RoundOne failed: %v", err)
+	for _, m := range [][]byte{message, partial} {
+		g.requireRejected(t, m, g.aggregate(t, m, commitments, []frost.SignatureShare{share1, share2}))
 	}
-
-	commitmentList := frost.CommitmentList{commitment1, commitment2}
-
-	sigShare1, err := participant1.RoundTwo(nonces1, message1, commitmentList)
-	if err != nil {
-		t.Fatalf("Participant 1 RoundTwo failed: %v", err)
-	}
-
-	sigShare2, err := participant2.RoundTwo(nonces2, message1, commitmentList)
-	if err != nil {
-		t.Fatalf("Participant 2 RoundTwo failed: %v", err)
-	}
-
-	aggregator := signing.NewAggregator(suite, threshold)
-	signature1, err := aggregator.Aggregate(groupPublicKey, commitmentList, message1, []frost.SignatureShare{sigShare1, sigShare2})
-	if err != nil {
-		t.Fatalf("Signature 1 aggregation failed: %v", err)
-	}
-
-	// Sign message 2 with NEW nonces (required for different message)
-	participant1 = signing.NewParticipant(keyPackages[0], suite)
-	participant2 = signing.NewParticipant(keyPackages[1], suite)
-
-	nonces1, commitment1, err = participant1.RoundOne()
-	if err != nil {
-		t.Fatalf("Participant 1 RoundOne (msg2) failed: %v", err)
-	}
-
-	nonces2, commitment2, err = participant2.RoundOne()
-	if err != nil {
-		t.Fatalf("Participant 2 RoundOne (msg2) failed: %v", err)
-	}
-
-	commitmentList = frost.CommitmentList{commitment1, commitment2}
-
-	sigShare1, err = participant1.RoundTwo(nonces1, message2, commitmentList)
-	if err != nil {
-		t.Fatalf("Participant 1 RoundTwo (msg2) failed: %v", err)
-	}
-
-	sigShare2, err = participant2.RoundTwo(nonces2, message2, commitmentList)
-	if err != nil {
-		t.Fatalf("Participant 2 RoundTwo (msg2) failed: %v", err)
-	}
-
-	signature2, err := aggregator.Aggregate(groupPublicKey, commitmentList, message2, []frost.SignatureShare{sigShare1, sigShare2})
-	if err != nil {
-		t.Fatalf("Signature 2 aggregation failed: %v", err)
-	}
-
-	// Verify signatures are different by serializing them
-	sig1Bytes := append(signature1.R.Bytes(), signature1.Z.Bytes()...)
-	sig2Bytes := append(signature2.R.Bytes(), signature2.Z.Bytes()...)
-
-	if bytes.Equal(sig1Bytes, sig2Bytes) {
-		t.Fatal("Different messages produced identical signatures - SECURITY VIOLATION")
-	}
-
-	// Verify correct signature validates with correct message only
-	err = aggregator.Verify(message1, signature1, groupPublicKey)
-	if err != nil {
-		t.Fatalf("Signature 1 failed to verify with its own message: %v", err)
-	}
-
-	err = aggregator.Verify(message2, signature1, groupPublicKey)
-	if err == nil {
-		t.Fatal("Signature 1 incorrectly verified with different message - SECURITY VIOLATION")
-	}
-
-	t.Log("✓ Different messages produce cryptographically distinct signatures")
 }
 
-// TestSection7_6_PreHashDomainSeparation verifies that if pre-hashing is
-// used, it employs proper domain separation as recommended by RFC 9591.
-// RFC 9591 Section 7.6: "use a different prefix...to differentiate this
-// pre-hash from H4"
+func TestSection7_6_SignatureIsBoundToItsMessage(t *testing.T) {
+	g := newSigningGroup(t, ristretto255_sha512.New(), 2, 3)
+	message1, message2 := []byte("Message 1"), []byte("Message 2")
+
+	signature1 := g.sign(t, message1, 1, 2)
+	signature2 := g.sign(t, message2, 1, 2)
+
+	g.requireVerifies(t, message1, signature1)
+	g.requireVerifies(t, message2, signature2)
+	g.requireRejected(t, message2, signature1)
+	g.requireRejected(t, message1, signature2)
+}
+
+// Section 7.6: a pre-hash SHOULD use a prefix that differs from that of H4.
 func TestSection7_6_PreHashDomainSeparation(t *testing.T) {
-	// RFC 9591 recommends using the ciphersuite hash function (H) with
-	// domain separation for pre-hashing large messages
-
+	suite := ristretto255_sha512.New()
 	message := []byte("Large message that might require pre-hashing in constrained environments")
 
-	// Domain-separated pre-hash as recommended by RFC
-	// Using different prefix from H4 to avoid confusion
-	prehashDomain := []byte("FROST-PREHASH-V1")
+	preHash := suite.Hash(slices.Concat([]byte("FROST-PREHASH-V1"), message))
 
-	h := sha512.New()
-	h.Write(prehashDomain)
-	h.Write(message)
-	prehashedMessage := h.Sum(nil)
-
-	// Verify domain separation produces different output than direct hash
-	h2 := sha512.New()
-	h2.Write(message)
-	directHash := h2.Sum(nil)
-
-	if bytes.Equal(prehashedMessage, directHash) {
-		t.Fatal("Pre-hash domain separation not working - same output as direct hash")
-	}
-
-	// Verify different domain produces different hash
-	differentDomain := []byte("DIFFERENT-DOMAIN")
-	h3 := sha512.New()
-	h3.Write(differentDomain)
-	h3.Write(message)
-	differentDomainHash := h3.Sum(nil)
-
-	if bytes.Equal(prehashedMessage, differentDomainHash) {
-		t.Fatal("Domain separation not effective - different domains produce same hash")
-	}
-
-	t.Log("✓ Pre-hash domain separation working correctly (different from H4)")
-}
-
-// TestSection7_6_HashFunctionConsistency verifies that the hash function
-// used for any pre-hashing matches the ciphersuite's security level.
-// RFC 9591 Section 7.6: "security level commensurate with the security
-// inherent to the ciphersuite"
-func TestSection7_6_HashFunctionConsistency(t *testing.T) {
-	// ristretto255-sha512 provides 128-bit security
-	// SHA-512 provides >= 128-bit collision resistance (256-bit output)
-
-	message := []byte("Test message for hash function security level")
-
-	// Use the ciphersuite's hash function
-	h := sha512.New()
-	h.Write(message)
-	hash := h.Sum(nil)
-
-	// Verify hash output size matches expected security level
-	expectedHashSize := 64 // SHA-512 produces 512 bits = 64 bytes
-	if len(hash) != expectedHashSize {
-		t.Fatalf("Hash output size mismatch: got %d bytes, expected %d bytes",
-			len(hash), expectedHashSize)
-	}
-
-	// Verify hash is deterministic
-	h2 := sha512.New()
-	h2.Write(message)
-	hash2 := h2.Sum(nil)
-
-	if !bytes.Equal(hash, hash2) {
-		t.Fatal("Hash function not deterministic - same input produced different outputs")
-	}
-
-	// Verify small message changes produce different hashes (avalanche effect)
-	messageModified := []byte("Test message for hash function security level!")
-	h3 := sha512.New()
-	h3.Write(messageModified)
-	hash3 := h3.Sum(nil)
-
-	if bytes.Equal(hash, hash3) {
-		t.Fatal("Hash function collision detected - SECURITY VIOLATION")
-	}
-
-	t.Log("✓ Hash function provides security level consistent with ciphersuite (128-bit)")
-}
-
-// TestSection7_6_CollisionResistance verifies the hash function used
-// provides adequate collision resistance for the security level.
-// RFC 9591 Section 7.6: "collision-resistant hash function"
-func TestSection7_6_CollisionResistance(t *testing.T) {
-	// Test that different inputs always produce different hashes
-	// This is a basic collision resistance check
-
-	testCases := [][]byte{
-		[]byte("message1"),
-		[]byte("message2"),
-		[]byte("Message1"),  // Case sensitivity
-		[]byte("message1 "), // Trailing space
-		[]byte(" message1"), // Leading space
-		[]byte(""),          // Empty message
-		[]byte("a"),         // Single byte
-	}
-
-	hashes := make(map[string][]byte)
-
-	for _, msg := range testCases {
-		h := sha512.New()
-		h.Write(msg)
-		hash := h.Sum(nil)
-
-		hashStr := string(hash)
-		if existing, exists := hashes[hashStr]; exists {
-			t.Fatalf("Collision detected: messages %q and %q produced same hash",
-				existing, msg)
+	for name, other := range map[string][]byte{
+		"H4":                      suite.H4(message),
+		"the unprefixed hash":     suite.Hash(message),
+		"one with another prefix": suite.Hash(slices.Concat([]byte("DIFFERENT-DOMAIN"), message)),
+	} {
+		if bytes.Equal(preHash, other) {
+			t.Errorf("The pre-hash is equal to %s", name)
 		}
-		hashes[hashStr] = msg
 	}
 
-	// Verify hash output is full 512 bits for maximum collision resistance
-	h := sha512.New()
-	h.Write(testCases[0])
-	hash := h.Sum(nil)
-
-	if len(hash)*8 != 512 {
-		t.Fatalf("Hash function output size: got %d bits, expected 512 bits",
-			len(hash)*8)
-	}
-
-	t.Logf("✓ Hash function provides collision resistance (tested %d distinct inputs)",
-		len(testCases))
+	g := newSigningGroup(t, suite, 2, 3)
+	signature := g.sign(t, preHash, 1, 3)
+	g.requireVerifies(t, preHash, signature)
+	g.requireRejected(t, message, signature)
+	g.requireRejected(t, suite.H4(message), signature)
 }
 
-// TestSection7_6_MessageIntegrity verifies that any modification to the
-// message results in signature verification failure.
-func TestSection7_6_MessageIntegrity(t *testing.T) {
+// Section 7.6: it is RECOMMENDED to pre-hash with the hash function H of the
+// ciphersuite, in a manner similar to H4. Section 6.2 sets H to SHA-512 and H4 to
+// H(contextString || "msg" || m).
+func TestSection7_6_PreHashUsesCiphersuiteHash(t *testing.T) {
 	suite := ristretto255_sha512.New()
+	message := []byte("Test message")
 
-	// Generate keys for 2-of-3 threshold using Dealer
-	const threshold = 2
-	const numParticipants = 3
-	participantIDs := []frost.Identifier{1, 2, 3}
-
-	dealer := keygen.NewDealer(suite)
-	keyPackages, groupPublicKey, err := dealer.GenerateShares(nil, threshold, numParticipants, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
+	want := sha512.Sum512(message)
+	if !bytes.Equal(suite.Hash(message), want[:]) {
+		t.Error("Hash is not SHA-512")
 	}
 
-	// Create and sign original message
-	originalMessage := []byte("Original message for integrity testing")
-
-	participant1 := signing.NewParticipant(keyPackages[0], suite)
-	participant2 := signing.NewParticipant(keyPackages[1], suite)
-
-	nonces1, commitment1, err := participant1.RoundOne()
-	if err != nil {
-		t.Fatalf("Participant 1 RoundOne failed: %v", err)
+	want = sha512.Sum512(slices.Concat([]byte("FROST-RISTRETTO255-SHA512-v1msg"), message))
+	if !bytes.Equal(suite.H4(message), want[:]) {
+		t.Error("H4 is not H(contextString || \"msg\" || m)")
 	}
+}
 
-	nonces2, commitment2, err := participant2.RoundOne()
-	if err != nil {
-		t.Fatalf("Participant 2 RoundOne failed: %v", err)
+// Section 7.6: the pre-hash MUST be collision-resistant. A test cannot show
+// that; this one checks that Hash keeps its full output and that similar inputs
+// have different outputs.
+func TestSection7_6_HashOfSimilarMessagesDiffers(t *testing.T) {
+	suite := ristretto255_sha512.New()
+	messages := []string{"message1", "message2", "Message1", "message1 ", " message1", "", "a"}
+
+	seen := make(map[string]string)
+	for _, message := range messages {
+		hash := suite.Hash([]byte(message))
+		if len(hash) != sha512.Size {
+			t.Fatalf("Hash returned %d bytes, want %d", len(hash), sha512.Size)
+		}
+		if other, exists := seen[string(hash)]; exists {
+			t.Errorf("Messages %q and %q have the same hash", other, message)
+		}
+		seen[string(hash)] = message
 	}
+}
 
-	commitmentList := frost.CommitmentList{commitment1, commitment2}
+func TestSection7_6_ModifiedMessageIsRejected(t *testing.T) {
+	g := newSigningGroup(t, ristretto255_sha512.New(), 2, 3)
+	message := []byte("Original message for integrity testing")
+	signature := g.sign(t, message, 1, 2)
+	g.requireVerifies(t, message, signature)
 
-	sigShare1, err := participant1.RoundTwo(nonces1, originalMessage, commitmentList)
-	if err != nil {
-		t.Fatalf("Participant 1 RoundTwo failed: %v", err)
-	}
+	bitFlipped := bytes.Clone(message)
+	bitFlipped[0] ^= 1
 
-	sigShare2, err := participant2.RoundTwo(nonces2, originalMessage, commitmentList)
-	if err != nil {
-		t.Fatalf("Participant 2 RoundTwo failed: %v", err)
-	}
-
-	aggregator := signing.NewAggregator(suite, threshold)
-	signature, err := aggregator.Aggregate(groupPublicKey, commitmentList, originalMessage, []frost.SignatureShare{sigShare1, sigShare2})
-	if err != nil {
-		t.Fatalf("Signature aggregation failed: %v", err)
-	}
-
-	// Verify original message validates
-	err = aggregator.Verify(originalMessage, signature, groupPublicKey)
-	if err != nil {
-		t.Fatalf("Original message signature verification failed: %v", err)
-	}
-
-	// Test various message modifications
-	testCases := []struct {
-		name     string
-		modified []byte
-	}{
-		{"Single bit flip", []byte("Qriginal message for integrity testing")},
-		{"Truncated", []byte("Original message for integrity testin")},
-		{"Extended", []byte("Original message for integrity testing ")},
-		{"Empty", []byte("")},
-		{"Completely different", []byte("Completely different message")},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := aggregator.Verify(tc.modified, signature, groupPublicKey)
-			if err == nil {
-				t.Fatalf("Modified message '%s' incorrectly verified - MESSAGE INTEGRITY VIOLATED",
-					tc.name)
-			}
+	for name, modified := range map[string][]byte{
+		"BitFlipped":          bitFlipped,
+		"Truncated":           message[:len(message)-1],
+		"Extended":            slices.Concat(message, []byte(" ")),
+		"Empty":               {},
+		"CompletelyDifferent": []byte("Completely different message"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			g.requireRejected(t, modified, signature)
 		})
 	}
-
-	t.Log("✓ Message integrity protected - any modification causes verification failure")
 }
