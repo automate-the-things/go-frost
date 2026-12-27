@@ -1,6 +1,6 @@
 # Getting Started
 
-> **Status: REFERENCE** · Last verified: 2026-12-23
+> **Status: REFERENCE** · Last verified: 2026-12-27
 > Choose an entry point and a ciphersuite. The contract lives in [API Reference](../api/reference.md).
 
 Install the library and run a complete program with [Installation and first signature](installation.md).
