@@ -6,6 +6,7 @@
 package security
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -14,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
+	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 	"github.com/jeremyhahn/go-frost/pkg/frost/helpers/testutil"
 )
 
@@ -657,5 +659,202 @@ func TestSignSignatureShareWithSigner_Error(t *testing.T) {
 	_, err := SignSignatureShareWithSigner(frost.Identifier(1), share, signer)
 	if err == nil {
 		t.Error("Expected error for failing signer")
+	}
+}
+
+// fixedElement is a group element with a fixed encoding.
+type fixedElement struct {
+	group.Element
+	encoding []byte
+}
+
+func (e fixedElement) Bytes() []byte { return e.encoding }
+
+// fixedScalar is a scalar with a fixed encoding.
+type fixedScalar struct {
+	group.Scalar
+	encoding []byte
+}
+
+func (s fixedScalar) Bytes() []byte { return s.encoding }
+
+// recordingSigner keeps the arguments of the last Sign call.
+type recordingSigner struct {
+	rand    io.Reader
+	message []byte
+	opts    crypto.SignerOpts
+	err     error
+}
+
+func (r *recordingSigner) Public() crypto.PublicKey { return nil }
+
+func (r *recordingSigner) Sign(rand io.Reader, message []byte, opts crypto.SignerOpts) ([]byte, error) {
+	r.rand, r.message, r.opts = rand, message, opts
+	return []byte("signature"), r.err
+}
+
+// signedMessageCase is one signed message type with fixed inputs.
+type signedMessageCase struct {
+	name string
+	// message is the exact byte string that is signed for signedMessageID.
+	message        []byte
+	verifyFailure  string
+	signerFailure  string
+	sign           func(key ed25519.PrivateKey) ([]byte, error)
+	signWithSigner func(signer crypto.Signer) ([]byte, error)
+	authenticate   func(auth *Ed25519Authenticator, proof []byte) error
+	// signEmpty and authenticateEmpty pass a message without any value, which
+	// cannot be serialized.
+	signEmpty         func(key ed25519.PrivateKey) ([]byte, error)
+	authenticateEmpty func(auth *Ed25519Authenticator) error
+}
+
+// signedMessageID has a different value in each of its four bytes.
+const signedMessageID = frost.Identifier(0x04030201)
+
+func signedMessageCases() []signedMessageCase {
+	commitment := frost.SigningCommitments{
+		Identifier:             frost.Identifier(9),
+		HidingNonceCommitment:  fixedElement{encoding: []byte{0xa1, 0xa2, 0xa3}},
+		BindingNonceCommitment: fixedElement{encoding: []byte{0xb1, 0xb2}},
+	}
+	share := frost.SignatureShare{
+		Identifier:     frost.Identifier(9),
+		SignatureShare: fixedScalar{encoding: []byte{0xc1, 0xc2, 0xc3}},
+	}
+
+	return []signedMessageCase{
+		{
+			name:          "commitment",
+			message:       []byte{0x01, 0x02, 0x03, 0x04, 0xa1, 0xa2, 0xa3, 0xb1, 0xb2},
+			verifyFailure: "participant 67305985: commitment signature verification failed: participant authentication failed",
+			signerFailure: "failed to sign commitment: signer unavailable",
+			sign: func(key ed25519.PrivateKey) ([]byte, error) {
+				return SignCommitment(signedMessageID, commitment, key)
+			},
+			signWithSigner: func(signer crypto.Signer) ([]byte, error) {
+				return SignCommitmentWithSigner(signedMessageID, commitment, signer)
+			},
+			authenticate: func(auth *Ed25519Authenticator, proof []byte) error {
+				return auth.AuthenticateCommitment(signedMessageID, commitment, proof)
+			},
+			signEmpty: func(key ed25519.PrivateKey) ([]byte, error) {
+				return SignCommitment(signedMessageID, frost.SigningCommitments{}, key)
+			},
+			authenticateEmpty: func(auth *Ed25519Authenticator) error {
+				return auth.AuthenticateCommitment(signedMessageID, frost.SigningCommitments{}, nil)
+			},
+		},
+		{
+			name:          "signature share",
+			message:       []byte{0x01, 0x02, 0x03, 0x04, 0xc1, 0xc2, 0xc3},
+			verifyFailure: "participant 67305985: signature share signature verification failed: participant authentication failed",
+			signerFailure: "failed to sign signature share: signer unavailable",
+			sign: func(key ed25519.PrivateKey) ([]byte, error) {
+				return SignSignatureShare(signedMessageID, share, key)
+			},
+			signWithSigner: func(signer crypto.Signer) ([]byte, error) {
+				return SignSignatureShareWithSigner(signedMessageID, share, signer)
+			},
+			authenticate: func(auth *Ed25519Authenticator, proof []byte) error {
+				return auth.AuthenticateSignatureShare(signedMessageID, share, proof)
+			},
+			signEmpty: func(key ed25519.PrivateKey) ([]byte, error) {
+				return SignSignatureShare(signedMessageID, frost.SignatureShare{}, key)
+			},
+			authenticateEmpty: func(auth *Ed25519Authenticator) error {
+				return auth.AuthenticateSignatureShare(signedMessageID, frost.SignatureShare{}, nil)
+			},
+		},
+	}
+}
+
+// TestSignedMessageBytes pins the bytes that are signed and verified.
+func TestSignedMessageBytes(t *testing.T) {
+	key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	auth := NewEd25519Authenticator(map[frost.Identifier]ed25519.PublicKey{
+		signedMessageID: key.Public().(ed25519.PublicKey),
+	})
+
+	for _, tc := range signedMessageCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			want := ed25519.Sign(key, tc.message)
+
+			proof, err := tc.sign(key)
+			if err != nil {
+				t.Fatalf("sign: %v", err)
+			}
+			if !bytes.Equal(proof, want) {
+				t.Errorf("proof = %x, want %x", proof, want)
+			}
+			if err := tc.authenticate(auth, want); err != nil {
+				t.Errorf("authenticate: %v", err)
+			}
+
+			signer := &recordingSigner{}
+			proof, err = tc.signWithSigner(signer)
+			if err != nil {
+				t.Fatalf("sign with signer: %v", err)
+			}
+			if string(proof) != "signature" {
+				t.Errorf("proof = %q, want the signer's return value", proof)
+			}
+			if !bytes.Equal(signer.message, tc.message) {
+				t.Errorf("signer message = %x, want %x", signer.message, tc.message)
+			}
+			if signer.rand != nil || signer.opts != crypto.Hash(0) {
+				t.Errorf("signer rand, opts = %v, %v, want nil, crypto.Hash(0)", signer.rand, signer.opts)
+			}
+		})
+	}
+}
+
+// TestSignedMessageErrors pins the error values and texts, and that the key is
+// checked before the message is serialized.
+func TestSignedMessageErrors(t *testing.T) {
+	key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	auth := NewEd25519Authenticator(map[frost.Identifier]ed25519.PublicKey{
+		signedMessageID: key.Public().(ed25519.PublicKey),
+	})
+	noKeys := NewEd25519Authenticator(nil)
+	errSigner := errors.New("signer unavailable")
+
+	for _, tc := range signedMessageCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(step string, err, wantIs error, wantText string) {
+				t.Helper()
+				if err == nil {
+					t.Fatalf("%s: expected an error", step)
+				}
+				if wantIs != nil && !errors.Is(err, wantIs) {
+					t.Errorf("%s: error %v does not wrap %v", step, err, wantIs)
+				}
+				if err.Error() != wantText {
+					t.Errorf("%s: error = %q, want %q", step, err, wantText)
+				}
+			}
+
+			err := tc.authenticate(auth, make([]byte, ed25519.SignatureSize))
+			check("wrong proof", err, ErrAuthenticationFailed, tc.verifyFailure)
+			var participantErr *frost.ParticipantError
+			if !errors.As(err, &participantErr) || participantErr.Identifier != signedMessageID {
+				t.Errorf("wrong proof: error %v does not name participant %d", err, signedMessageID)
+			}
+
+			check("unknown participant", tc.authenticateEmpty(noKeys), ErrAuthenticationFailed,
+				"participant 67305985: public key not found: participant authentication failed")
+
+			proof, err := tc.signEmpty(make([]byte, 16))
+			check("short key", err, nil, "invalid private key size: expected 64, got 16")
+			if proof != nil {
+				t.Errorf("short key: proof = %x, want nil", proof)
+			}
+
+			proof, err = tc.signWithSigner(&recordingSigner{err: errSigner})
+			check("failing signer", err, errSigner, tc.signerFailure)
+			if proof != nil {
+				t.Errorf("failing signer: proof = %x, want nil", proof)
+			}
+		})
 	}
 }

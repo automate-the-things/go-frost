@@ -8,7 +8,9 @@ package security
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
@@ -404,5 +406,159 @@ func TestFrostNonceTracker_ClearParticipant(t *testing.T) {
 	err = tracker.ClearParticipant(ctx, sessionID, participantID)
 	if err != nil {
 		t.Errorf("ClearParticipant failed: %v", err)
+	}
+}
+
+// recordingCommitmentTracker keeps the identifiers it receives and fails the
+// call with the number failAt, counted from one.
+type recordingCommitmentTracker struct {
+	CommitmentTracker
+	recorded []CommitmentIdentifier
+	checked  []CommitmentIdentifier
+	failAt   int
+	err      error
+}
+
+func (r *recordingCommitmentTracker) RecordCommitment(_ context.Context, c CommitmentIdentifier) error {
+	r.recorded = append(r.recorded, c)
+	if len(r.recorded) == r.failAt {
+		return r.err
+	}
+	return nil
+}
+
+func (r *recordingCommitmentTracker) CheckCommitment(_ context.Context, c CommitmentIdentifier) error {
+	r.checked = append(r.checked, c)
+	if len(r.checked) == r.failAt {
+		return r.err
+	}
+	return nil
+}
+
+// fixedCommitments returns commitments with fixed encodings.
+func fixedCommitments() frost.SigningCommitments {
+	return frost.SigningCommitments{
+		HidingNonceCommitment:  fixedElement{encoding: []byte{0xa1, 0xa2}},
+		BindingNonceCommitment: fixedElement{encoding: []byte{0xb1, 0xb2}},
+	}
+}
+
+// takeTimestamps checks that every timestamp lies between before and now,
+// clears it for a comparison with literal values, and returns them.
+func takeTimestamps(t *testing.T, before time.Time, ids []CommitmentIdentifier) []time.Time {
+	t.Helper()
+	now := time.Now()
+	timestamps := make([]time.Time, len(ids))
+	for i := range ids {
+		timestamps[i] = ids[i].Timestamp
+		if timestamps[i].Before(before) || timestamps[i].After(now) {
+			t.Errorf("timestamp %d = %v, want between %v and %v", i, timestamps[i], before, now)
+		}
+		ids[i].Timestamp = time.Time{}
+	}
+	return timestamps
+}
+
+// TestFrostNonceTracker_RecordedIdentifiers pins the recorded identifiers.
+func TestFrostNonceTracker_RecordedIdentifiers(t *testing.T) {
+	fake := &recordingCommitmentTracker{}
+	before := time.Now()
+	if err := NewFrostNonceTracker(fake).RecordSigningCommitments(context.Background(), "s-1", 7, fixedCommitments()); err != nil {
+		t.Fatalf("RecordSigningCommitments failed: %v", err)
+	}
+
+	timestamps := takeTimestamps(t, before, fake.recorded)
+	want := []CommitmentIdentifier{
+		{
+			SessionID:      "s-1",
+			ParticipantID:  "7-hiding",
+			CommitmentData: []byte{0xa1, 0xa2},
+			Metadata: map[string]string{
+				"type":          "hiding",
+				"participant":   "7",
+				"session":       "s-1",
+				"commitment_id": "s-1-7-hiding",
+			},
+		},
+		{
+			SessionID:      "s-1",
+			ParticipantID:  "7-binding",
+			CommitmentData: []byte{0xb1, 0xb2},
+			Metadata: map[string]string{
+				"type":          "binding",
+				"participant":   "7",
+				"session":       "s-1",
+				"commitment_id": "s-1-7-binding",
+			},
+		},
+	}
+	if !reflect.DeepEqual(fake.recorded, want) {
+		t.Fatalf("recorded = %+v, want %+v", fake.recorded, want)
+	}
+	if !timestamps[0].Equal(timestamps[1]) {
+		t.Errorf("timestamps = %v, want the same value twice", timestamps)
+	}
+	if len(fake.checked) != 0 {
+		t.Errorf("checked = %+v, want none", fake.checked)
+	}
+}
+
+// TestFrostNonceTracker_CheckedIdentifiers pins the checked identifiers, which
+// carry no metadata.
+func TestFrostNonceTracker_CheckedIdentifiers(t *testing.T) {
+	fake := &recordingCommitmentTracker{}
+	before := time.Now()
+	if err := NewFrostNonceTracker(fake).CheckSigningCommitments(context.Background(), "s-1", 7, fixedCommitments()); err != nil {
+		t.Fatalf("CheckSigningCommitments failed: %v", err)
+	}
+
+	takeTimestamps(t, before, fake.checked)
+	want := []CommitmentIdentifier{
+		{SessionID: "s-1", ParticipantID: "7-hiding", CommitmentData: []byte{0xa1, 0xa2}},
+		{SessionID: "s-1", ParticipantID: "7-binding", CommitmentData: []byte{0xb1, 0xb2}},
+	}
+	if !reflect.DeepEqual(fake.checked, want) {
+		t.Errorf("checked = %+v, want %+v", fake.checked, want)
+	}
+	if len(fake.recorded) != 0 {
+		t.Errorf("recorded = %+v, want none", fake.recorded)
+	}
+}
+
+// TestFrostNonceTracker_ErrorTexts pins the error texts and that a failed
+// first call stops before the second.
+func TestFrostNonceTracker_ErrorTexts(t *testing.T) {
+	errTracker := errors.New("tracker unavailable")
+	tests := []struct {
+		name   string
+		failAt int
+		check  bool
+		want   string
+	}{
+		{"record hiding", 1, false, "hiding commitment recording failed for participant 7 in session s-1: tracker unavailable"},
+		{"record binding", 2, false, "binding commitment recording failed for participant 7 in session s-1: tracker unavailable"},
+		{"check hiding", 1, true, "hiding commitment check failed for participant 7 in session s-1: tracker unavailable"},
+		{"check binding", 2, true, "binding commitment check failed for participant 7 in session s-1: tracker unavailable"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &recordingCommitmentTracker{failAt: tc.failAt, err: errTracker}
+			call := NewFrostNonceTracker(fake).RecordSigningCommitments
+			if tc.check {
+				call = NewFrostNonceTracker(fake).CheckSigningCommitments
+			}
+
+			err := call(context.Background(), "s-1", 7, fixedCommitments())
+			if !errors.Is(err, errTracker) {
+				t.Fatalf("error = %v, want it to wrap %v", err, errTracker)
+			}
+			if err.Error() != tc.want {
+				t.Errorf("error = %q, want %q", err, tc.want)
+			}
+			if calls := len(fake.recorded) + len(fake.checked); calls != tc.failAt {
+				t.Errorf("tracker calls = %d, want %d", calls, tc.failAt)
+			}
+		})
 	}
 }

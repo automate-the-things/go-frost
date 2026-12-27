@@ -1749,3 +1749,60 @@ func TestKeychainStore_StoreKeyPackage_PutSecretError(t *testing.T) {
 		t.Errorf("Expected storage error, got %v", err)
 	}
 }
+
+// TestKeychainStore_StorageKeyNames pins the names under which entries are
+// stored, so that existing stores stay readable.
+func TestKeychainStore_StorageKeyNames(t *testing.T) {
+	g := ristretto255.NewGroup()
+	kp := &generateTestKeyPackages(t, g, 2, 3)[0]
+
+	tests := []struct {
+		id         string
+		keyPackage string
+		groupKey   string
+	}{
+		{"key-1", "frost/keypackages/key-1.json", "frost/groups/key-1.json"},
+		{"v1.2", "frost/keypackages/v1.2.json", "frost/groups/v1.2.json"},
+		{"a/b", "frost/keypackages/a_b.json", "frost/groups/a_b.json"},
+		{"/a/", "frost/keypackages/_a_.json", "frost/groups/_a_.json"},
+		{"a..b", "frost/keypackages/a_b.json", "frost/groups/a_b.json"},
+		{"a...b", "frost/keypackages/a_.b.json", "frost/groups/a_.b.json"},
+		{"./.", "frost/keypackages/._..json", "frost/groups/._..json"},
+		{"a/../b", "frost/keypackages/a___b.json", "frost/groups/a___b.json"},
+		{"../../etc/passwd", "frost/keypackages/____etc_passwd.json", "frost/groups/____etc_passwd.json"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.id, func(t *testing.T) {
+			backend := NewMemoryStorage()
+			t.Cleanup(func() { _ = backend.Close() })
+			store, err := NewKeychainStore(&Config{Group: g, Storage: backend})
+			if err != nil {
+				t.Fatalf("Failed to create keystore: %v", err)
+			}
+
+			if err := store.StoreKeyPackage(tc.id, "group", kp, 2, 3); err != nil {
+				t.Fatalf("StoreKeyPackage failed: %v", err)
+			}
+			if err := store.StoreGroupPublicKey(tc.id, kp.GroupPublicKey, 2, 3); err != nil {
+				t.Fatalf("StoreGroupPublicKey failed: %v", err)
+			}
+
+			for prefix, want := range map[string]string{
+				"frost/keypackages/": tc.keyPackage,
+				"frost/groups/":      tc.groupKey,
+			} {
+				names, err := backend.List(prefix)
+				if err != nil {
+					t.Fatalf("List failed: %v", err)
+				}
+				if len(names) != 1 || names[0] != want {
+					t.Errorf("stored names under %s = %q, want %q", prefix, names, want)
+				}
+			}
+			if names, err := backend.List(""); err != nil || len(names) != 2 {
+				t.Errorf("all stored names = %q, %v, want two names", names, err)
+			}
+		})
+	}
+}
