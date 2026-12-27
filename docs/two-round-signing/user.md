@@ -1,6 +1,6 @@
 # Two-Round Signing
 
-> **Status: NORMATIVE** · Scope: signing a message with go-frost · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: signing a message with go-frost · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 FROST lets any `t` of `n` key holders produce one Schnorr signature. No key
@@ -256,6 +256,10 @@ Encode group elements with `Group.SerializeElement` and scalars with
 `Group.DeserializeScalar`, and stop the session when either returns an error.
 `suite.Group()` returns the group.
 
+To encode whole commitments, signature shares and signatures in one call, use
+`serialization.NewSerializer(suite)`. See
+[versioned serialization](../versioned-serialization/user.md).
+
 ### Find a Bad Share
 
 `Aggregator.Aggregate` only adds up shares. `Aggregator.AggregateWithVerification`
@@ -322,7 +326,8 @@ Match these with `errors.Is`. All are in package `frost`.
 | `ErrInvalidSignatureShare` | A share failed its check | The error names the sender; exclude it and start a new session |
 | `ErrInvalidSignature` | The signature does not verify | Check that all signers got the same message and list; use `AggregateWithVerification` to find a bad share |
 
-`RoundTwo` also fails when the signer's own identifier is not in the list.
+`RoundTwo` also fails when the signer's own identifier is not in the list. That
+error matches `ErrInvalidParameters`.
 
 ## See Also
 

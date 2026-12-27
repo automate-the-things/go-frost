@@ -1,6 +1,6 @@
 # Two-Round Signing Architecture
 
-> **Status: NORMATIVE** · Scope: shape, cost and size limits of go-frost signing · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: shape, cost and size limits of go-frost signing · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 This page explains how signing is divided between signers and coordinator, what

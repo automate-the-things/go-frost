@@ -1,6 +1,6 @@
 # Nonce preprocessing
 
-> **Status: NORMATIVE** · Scope: generating signing nonces ahead of time with go-frost · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: generating signing nonces ahead of time with go-frost · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 [Two-round signing](../two-round-signing/user.md) normally needs two round trips between the coordinator and each signer. Round one does not need the message, so signers can run it early, for many signatures at once. Signing a message then takes one round trip: the coordinator sends the message and the commitment list, and each signer returns its signature share.
