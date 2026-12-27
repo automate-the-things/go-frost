@@ -1,6 +1,8 @@
 package helpers
 
 import (
+	"encoding/binary"
+
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 	"github.com/jeremyhahn/go-frost/pkg/secmem"
@@ -68,30 +70,10 @@ func (e *commitmentListEncoder) Encode(commitmentList frost.CommitmentList) ([]b
 
 	result := make([]byte, 0, totalLen)
 
-	// Determine byte order based on group
-	useBigEndian := e.group.ByteOrder() == group.BigEndian
-
 	// Encode each commitment
 	for _, commitment := range commitmentList {
 		// a. Serialize identifier as scalar
-		// Create a scalar from the identifier
-		identifierBytes := make([]byte, scalarLen)
-		id := uint32(commitment.Identifier)
-
-		if useBigEndian {
-			// Big-endian encoding
-			identifierBytes[scalarLen-1] = byte(id)
-			identifierBytes[scalarLen-2] = byte(id >> 8)
-			identifierBytes[scalarLen-3] = byte(id >> 16)
-			identifierBytes[scalarLen-4] = byte(id >> 24)
-		} else {
-			// Little-endian encoding (Ed25519, Ed448, ristretto255)
-			for j := 0; j < 4 && j < len(identifierBytes); j++ {
-				identifierBytes[j] = byte(id >> (8 * j))
-			}
-		}
-
-		result = append(result, identifierBytes...)
+		result = append(result, EncodeIdentifier(e.group, commitment.Identifier)...)
 
 		// b. Serialize hiding_nonce_commitment
 		hidingBytes := commitment.HidingNonceCommitment.Bytes()
@@ -146,6 +128,21 @@ func (e *commitmentListEncoder) ValidateCommitmentList(commitmentList frost.Comm
 	return nil
 }
 
+// EncodeIdentifier returns the identifier as ScalarLength bytes in the group's native byte order.
+func EncodeIdentifier(grp group.Group, id frost.Identifier) []byte {
+	idBytes := make([]byte, grp.ScalarLength())
+	idVal := uint32(id)
+
+	if grp.ByteOrder() == group.BigEndian {
+		binary.BigEndian.PutUint32(idBytes[len(idBytes)-4:], idVal)
+	} else {
+		for j := 0; j < 4 && j < len(idBytes); j++ {
+			idBytes[j] = byte(idVal >> (8 * j))
+		}
+	}
+	return idBytes
+}
+
 // IdentifierToScalar converts a participant identifier to a scalar using the
 // group's native byte ordering.
 //
@@ -156,24 +153,7 @@ func (e *commitmentListEncoder) ValidateCommitmentList(commitmentList frost.Comm
 //
 // This function ensures consistent encoding across all FROST operations.
 func IdentifierToScalar(grp group.Group, id frost.Identifier) (group.Scalar, error) {
-	idBytes := make([]byte, grp.ScalarLength())
-	idVal := uint32(id)
-
-	// Determine byte order based on group
-	if grp.ByteOrder() == group.BigEndian {
-		// Big-endian encoding
-		scalarLen := grp.ScalarLength()
-		idBytes[scalarLen-1] = byte(idVal)
-		idBytes[scalarLen-2] = byte(idVal >> 8)
-		idBytes[scalarLen-3] = byte(idVal >> 16)
-		idBytes[scalarLen-4] = byte(idVal >> 24)
-	} else {
-		// Little-endian encoding (Ed25519, Ed448, ristretto255)
-		for j := 0; j < 4 && j < len(idBytes); j++ {
-			idBytes[j] = byte(idVal >> (8 * j))
-		}
-	}
-
+	idBytes := EncodeIdentifier(grp, id)
 	scalar, err := grp.DeserializeScalar(idBytes)
 	secmem.ZeroBytes(idBytes)
 	return scalar, err

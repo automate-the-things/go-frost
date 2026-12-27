@@ -5,7 +5,6 @@ import (
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 	"github.com/jeremyhahn/go-frost/pkg/frost/helpers"
-	"github.com/jeremyhahn/go-frost/pkg/secmem"
 )
 
 // Part2 executes round 2 of the DKG protocol.
@@ -158,15 +157,7 @@ func evaluateCommitmentPolynomial(commitment []group.Element, x group.Scalar, gr
 	result := grp.Identity()
 
 	// x^k accumulator, starts at x^0 = 1
-	// Create scalar 1 using the group's byte order
-	xPowerBytes := make([]byte, grp.ScalarLength())
-	if grp.ByteOrder() == group.BigEndian {
-		xPowerBytes[len(xPowerBytes)-1] = 1
-	} else {
-		xPowerBytes[0] = 1
-	}
-	xPower, _ := grp.DeserializeScalar(xPowerBytes)
-	secmem.ZeroBytes(xPowerBytes)
+	xPower, _ := helpers.IdentifierToScalar(grp, 1)
 
 	for _, c := range commitment {
 		// Compute commitment[k]^(x^k)
