@@ -41,9 +41,10 @@ func recoverSecret(t testing.TB, dealer keygen.Dealer, packages ...frost.KeyPack
 	return secret
 }
 
-// requireNotRecovered checks that fewer than MIN_PARTICIPANTS key packages do
-// not give the secret. Appendix C.1: secret_share_combine fails for them.
-func requireNotRecovered(t testing.TB, grp group.Group, dealer keygen.Dealer, secret group.Scalar, packages ...frost.KeyPackage) {
+// requireNotInterpolated checks that the interpolation of fewer than
+// MIN_PARTICIPANTS shares does not give the group secret. Such a number of
+// shares does not determine the polynomial.
+func requireNotInterpolated(t testing.TB, grp group.Group, dealer keygen.Dealer, secret group.Scalar, packages ...frost.KeyPackage) {
 	t.Helper()
 	recovered, err := dealer.RecoverSecret(secretShares(packages))
 	if err != nil {
@@ -130,12 +131,13 @@ func TestAppendixC_TrustedDealerKeyGeneration(t *testing.T) {
 	})
 
 	// A polynomial of degree MIN_PARTICIPANTS-1 is not determined by
-	// MIN_PARTICIPANTS-1 shares.
+	// MIN_PARTICIPANTS-1 shares, so their interpolation does not give the group
+	// secret.
 	t.Run("PolynomialDegree", func(t *testing.T) {
 		if packages[0].VerificationShares[minParticipants-1].VerificationKey.IsIdentity() {
 			t.Error("The leading coefficient is zero")
 		}
-		requireNotRecovered(t, grp, dealer, secret, packages[:minParticipants-1]...)
+		requireNotInterpolated(t, grp, dealer, secret, packages[:minParticipants-1]...)
 	})
 
 	t.Run("FreshCoefficientsPerDeal", func(t *testing.T) {
@@ -189,7 +191,8 @@ func TestAppendixC_1_ShamirSecretSharing(t *testing.T) {
 	})
 
 	// Any subset of at least MIN_PARTICIPANTS participants can recover the
-	// secret, and no smaller one can.
+	// secret. A smaller number of shares does not determine the polynomial, so
+	// their interpolation does not give the group secret.
 	t.Run("SecretReconstruction", func(t *testing.T) {
 		const minParticipants = 2
 		const maxParticipants = 4
@@ -204,7 +207,7 @@ func TestAppendixC_1_ShamirSecretSharing(t *testing.T) {
 				}
 			}
 			if len(subset) < minParticipants {
-				requireNotRecovered(t, grp, dealer, secret, subset...)
+				requireNotInterpolated(t, grp, dealer, secret, subset...)
 			} else if !recoverSecret(t, dealer, subset...).Equal(secret) {
 				t.Errorf("Subset %04b with %d shares does not give the secret", mask, len(subset))
 			}
