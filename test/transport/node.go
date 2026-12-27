@@ -35,23 +35,27 @@ type Node struct {
 	server      *http.Server
 	listener    net.Listener // set by Start
 
+	// listen binds the listener in Start. Tests replace it to hold or fail the bind.
+	listen func(ctx context.Context, network, address string) (net.Listener, error)
+
 	// startupTimeout bounds the bind and the readiness check in Start.
 	startupTimeout time.Duration
 
 	// shutdownTimeout bounds the graceful shutdown in Stop.
 	shutdownTimeout time.Duration
 
-	// served is set by Start and closed when the serving goroutine ends; serveErr is set before that.
+	// served is set when Start begins. It is closed when the serving goroutine has ended, or when the bind has failed;
+	// serveErr is set before that. A failed bind also resets served, so that Start may be called again.
 	served   chan struct{}
 	serveErr error
 
-	// started is set by the first Start and reset if its bind fails.
-	started bool
+	// stopped is set by the first Stop. A node that has not started by then never binds.
+	stopped bool
 
 	// Session management
 	sessions map[string]*NodeSession
 
-	// mu guards sessions, addr, listener, served and started.
+	// mu guards sessions, addr, listener, served and stopped.
 	mu sync.RWMutex
 }
 
@@ -72,6 +76,7 @@ func NewNode(id frost.Identifier, addr string, suite ciphersuite.Ciphersuite, ke
 		keyPackage:  keyPackage,
 		participant: signing.NewParticipant(keyPackage, suite),
 		sessions:    make(map[string]*NodeSession),
+		listen:      new(net.ListenConfig).Listen,
 
 		startupTimeout:  lifecycleTimeout,
 		shutdownTimeout: lifecycleTimeout,
@@ -111,38 +116,46 @@ func (n *Node) Addr() string {
 //
 // A node starts once: a further call returns an error and leaves the node as it
 // is, also while the first call still runs. After a failed bind, Start may be
-// called again.
+// called again. A node that has been stopped does not start.
+//
+// Start returns once ctx ends. A node that fails to start is shut down first,
+// which takes up to shutdownTimeout longer.
 //
 // Stop may be called at the same time. The node then ends stopped, and Start
 // returns an error if its readiness check did not come through before that.
-func (n *Node) Start() error {
+func (n *Node) Start(ctx context.Context) error {
+	// Announce the startup before the bind, so that Stop waits for the listener from here on.
+	served := make(chan struct{})
 	n.mu.Lock()
-	started := n.started
-	n.started = true
+	started, stopped := n.served != nil, n.stopped
+	if !started && !stopped {
+		n.served = served
+	}
 	n.mu.Unlock()
 	if started {
 		return fmt.Errorf("node %d: already started", n.id)
 	}
+	if stopped {
+		return fmt.Errorf("node %d: already stopped", n.id)
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), n.startupTimeout)
+	startCtx, cancel := context.WithTimeout(ctx, n.startupTimeout)
 	defer cancel()
 
-	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "tcp", n.server.Addr)
+	ln, err := n.listen(startCtx, "tcp", n.server.Addr)
 	if err != nil {
 		n.mu.Lock()
-		n.started = false
+		n.served = nil
 		n.mu.Unlock()
+		close(served)
 		return fmt.Errorf("node %d: listen on %s: %w", n.id, n.server.Addr, err)
 	}
 
 	// Record the bound address: with port 0 the kernel picks the port, and
 	// that resolved value is what peers must be told to dial.
-	served := make(chan struct{})
 	n.mu.Lock()
 	n.addr = ln.Addr().String()
 	n.listener = ln
-	n.served = served
 	n.mu.Unlock()
 
 	go func() {
@@ -154,8 +167,9 @@ func (n *Node) Start() error {
 
 	// The bound listener queues connections until Serve accepts them, so one
 	// request is enough: it waits for the server and needs no retry.
-	if err := n.checkHealth(ctx); err != nil {
-		return errors.Join(fmt.Errorf("node %d: health check on %s: %w", n.id, n.Addr(), err), n.Stop())
+	if err := n.checkHealth(startCtx); err != nil {
+		// The shutdown must also run when ctx has ended.
+		return errors.Join(fmt.Errorf("node %d: health check on %s: %w", n.id, n.Addr(), err), n.Stop(context.WithoutCancel(ctx)))
 	}
 	return nil
 }
@@ -189,25 +203,32 @@ func (n *Node) checkHealth(ctx context.Context) error {
 	return nil
 }
 
-// Stop shuts the HTTP server down and waits for the serving goroutine to end.
-// Connections still open after shutdownTimeout are closed and reported as an error.
-func (n *Node) Stop() error {
-	ctx, cancel := context.WithTimeout(context.Background(), n.shutdownTimeout)
+// Stop shuts the HTTP server down and waits for the serving goroutine to end. If Start is still binding the listener,
+// Stop waits for that too, so the port is free once Stop has returned without an error.
+// Connections still open after shutdownTimeout, or when ctx ends, are closed and reported as an error.
+// If ctx ends before the serving goroutine, Stop returns an error; a Start that is still running then ends the node.
+func (n *Node) Stop(ctx context.Context) error {
+	n.mu.Lock()
+	n.stopped = true
+	served := n.served
+	n.mu.Unlock()
+
+	shutdownCtx, cancel := context.WithTimeout(ctx, n.shutdownTimeout)
 	defer cancel()
 
 	var errs []error
-	if err := n.server.Shutdown(ctx); err != nil {
+	if err := n.server.Shutdown(shutdownCtx); err != nil {
 		errs = append(errs, fmt.Errorf("node %d: shutdown: %w", n.id, err), n.server.Close())
 	}
 
-	// Read served only after the shutdown. If Start has not set it yet, its server can no longer serve: Serve closes
-	// the listener and returns, the readiness check fails, and Start itself waits for the serving goroutine.
-	n.mu.RLock()
-	served := n.served
-	n.mu.RUnlock()
+	// A listener that Start binds only now cannot serve: Serve closes it and returns.
 	if served != nil {
-		<-served
-		errs = append(errs, n.serveErr)
+		select {
+		case <-served:
+			errs = append(errs, n.serveErr)
+		case <-ctx.Done():
+			errs = append(errs, fmt.Errorf("node %d: wait for the server to end: %w", n.id, ctx.Err()))
+		}
 	}
 	return errors.Join(errs...)
 }

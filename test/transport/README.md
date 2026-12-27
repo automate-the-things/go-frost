@@ -29,7 +29,10 @@ The Go files carry the `integration` build tag. Without `-tags=integration`, Go 
 | `TestSessionIsolation` | Two coordinators signing different messages in parallel |
 | `TestDifferentParticipantCombinations` | All six signer pairs of a 2-of-4 group |
 | `TestNodeFailureHandling` | Signing fails when a chosen signer is unreachable and succeeds with the available nodes |
-| `TestNetworkTimeout` | Signing works after an attempt with a one-nanosecond client timeout; the test logs, and does not fail, if that attempt succeeds |
+| `TestNetworkTimeout` | Signing with a node that never answers fails with the client's timeout; the test fails if that attempt succeeds. Signing works afterwards when every node answers |
+| `TestRoundTwoTakesSessionOnce`, `TestRoundTwoOverlapping` | Each node gives one signature share for a session, also when requests overlap |
+| `TestNode...` | Start and stop of a node, also at the same time, and their errors |
+| `TestCoordinator...`, `TestPost...`, `TestSignCancelsRequests` | The coordinator's HTTP transport, and how it handles failed requests and bad responses |
 
 ## Running the tests
 
@@ -60,10 +63,10 @@ The container compiles and runs the tests when it starts, and downloads the Go m
 ### Adding a test
 
 1. Write the test in `transport_test.go`. The file already has the `integration` build tag.
-2. Create the key packages with `GenerateKeys`, and one `NewNode` for each participant on `127.0.0.1:0`, so that the system picks a free port.
-3. Call `Start` on each node and defer its `Stop`.
-4. Create the coordinator with `NewNetworkCoordinator`. Take the addresses from `addrsOf`, after `Start`: only then is the port known. For a peer that must be unreachable, use `unusedAddr`.
-5. Call `Sign`, then `VerifySignature` on a node, and check both results.
+2. Call `startCluster`. It generates the keys, starts a node for each participant on a free port of `127.0.0.1`, and stops the nodes when the test ends. To leave participants offline, pass the identifiers of those that run.
+3. To start a node of your own, pass it to `startNode`, which also stops it. If its `Start` is meant to fail, call `stopAtEnd` first and then `start`.
+4. Create the coordinator with the cluster's `coordinator` method and the addresses from `addrsOf`. For a peer that must be unreachable, call `refuseDial` with its address. For a peer that never answers, use `stalledAddr`.
+5. Call `signAndVerify`, or `sign` if the signing is meant to fail. Both give the call a deadline.
 6. Add the test to the table above.
 
 ### Requirements
@@ -86,6 +89,6 @@ Bodies are JSON. `/round1`, `/round2` and `/verify` accept only `POST` and answe
 | `/verify` | Message, signature, group public key | `valid`, and `error` when verification fails |
 | `/health` | None | `OK` as plain text |
 
-The coordinator contacts all signers of a round concurrently, and one failed request fails the signing. Its HTTP client times out after 30 seconds. Any node can answer `/verify`, whether or not it signed.
+The coordinator contacts all signers of a round concurrently, and one failed request fails the signing and cancels the others. An error status counts as soon as it arrives, without its body. Its HTTP client times out after 30 seconds. Any node can answer `/verify`, whether or not it signed.
 
 The servers use plain HTTP with no authentication. They are test code: an application needs its own authenticated transport (see [participant authentication](../../docs/participant-authentication/user.md)). It must also use each nonce for one signature only, keep it private and discard it afterwards.

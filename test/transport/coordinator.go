@@ -34,6 +34,7 @@ type NetworkCoordinator struct {
 	groupPublicKey []byte
 	minSigners     uint32
 	client         *http.Client
+	ownTransport   *http.Transport // nil if the client uses the default transport of the process
 }
 
 // NewNetworkCoordinator creates a new network coordinator.
@@ -43,36 +44,41 @@ func NewNetworkCoordinator(
 	groupPublicKey []byte,
 	minSigners uint32,
 ) *NetworkCoordinator {
-	return &NetworkCoordinator{
+	nc := &NetworkCoordinator{
 		suite:          suite,
 		nodeAddrs:      nodeAddrs,
 		groupPublicKey: groupPublicKey,
 		minSigners:     minSigners,
 		client: &http.Client{
-			Transport:     newTransport(),
+			Transport:     http.DefaultTransport,
 			CheckRedirect: noRedirect,
 			Timeout:       30 * time.Second,
 		},
 	}
-}
-
-// newTransport returns a transport of its own for a coordinator, so that closing its idle connections affects no other
-// client. It is a clone of the default transport and keeps its limits, such as the idle timeout. If the process has
-// replaced the default transport by another type, it is a new transport with an idle timeout.
-func newTransport() *http.Transport {
+	// A clone keeps the limits of the default transport, such as the idle timeout, and has connections of its own.
+	// A default transport of another type stays in use: it can restrict or route the requests of the process.
 	if transport, ok := http.DefaultTransport.(*http.Transport); ok {
-		return transport.Clone()
+		nc.ownTransport = transport.Clone()
+		nc.client.Transport = nc.ownTransport
 	}
-	return &http.Transport{IdleConnTimeout: 90 * time.Second}
+	return nc
 }
 
-// Sign orchestrates a complete distributed signing session.
-func (nc *NetworkCoordinator) Sign(participantIDs []frost.Identifier, message []byte) (frost.Signature, error) {
+// CloseIdleConnections closes the idle connections of the coordinator's own transport. It leaves a transport that the
+// coordinator shares with the rest of the process alone.
+func (nc *NetworkCoordinator) CloseIdleConnections() {
+	if nc.ownTransport != nil {
+		nc.ownTransport.CloseIdleConnections()
+	}
+}
+
+// Sign orchestrates a complete distributed signing session. It fails when ctx ends.
+func (nc *NetworkCoordinator) Sign(ctx context.Context, participantIDs []frost.Identifier, message []byte) (frost.Signature, error) {
 	// Random, so that sessions started at the same instant do not share an ID
 	sessionID := rand.Text()
 
 	// Round 1: Collect commitments from all participants
-	commitments, err := nc.collectCommitments(sessionID, participantIDs)
+	commitments, err := nc.collectCommitments(ctx, sessionID, participantIDs)
 	if err != nil {
 		return frost.Signature{}, fmt.Errorf("failed to collect commitments: %w", err)
 	}
@@ -83,7 +89,7 @@ func (nc *NetworkCoordinator) Sign(participantIDs []frost.Identifier, message []
 	})
 
 	// Round 2: Collect signature shares from all participants
-	shares, err := nc.collectSignatureShares(sessionID, participantIDs, message, commitments)
+	shares, err := nc.collectSignatureShares(ctx, sessionID, participantIDs, message, commitments)
 	if err != nil {
 		return frost.Signature{}, fmt.Errorf("failed to collect signature shares: %w", err)
 	}
@@ -124,8 +130,12 @@ func (nc *NetworkCoordinator) Sign(participantIDs []frost.Identifier, message []
 }
 
 // collectCommitments collects commitments from all participants in round one.
-func (nc *NetworkCoordinator) collectCommitments(sessionID string, participantIDs []frost.Identifier) ([]SerializableCommitments, error) {
-	return collect(participantIDs, func(ctx context.Context, id frost.Identifier) (SerializableCommitments, error) {
+func (nc *NetworkCoordinator) collectCommitments(
+	ctx context.Context,
+	sessionID string,
+	participantIDs []frost.Identifier,
+) ([]SerializableCommitments, error) {
+	return collect(ctx, participantIDs, func(ctx context.Context, id frost.Identifier) (SerializableCommitments, error) {
 		resp, err := post[RoundOneResponse](ctx, nc, id, "round1", RoundOneRequest{SessionID: sessionID})
 		return resp.Commitments, err
 	})
@@ -133,6 +143,7 @@ func (nc *NetworkCoordinator) collectCommitments(sessionID string, participantID
 
 // collectSignatureShares collects signature shares from all participants in round two.
 func (nc *NetworkCoordinator) collectSignatureShares(
+	ctx context.Context,
 	sessionID string,
 	participantIDs []frost.Identifier,
 	message []byte,
@@ -143,7 +154,7 @@ func (nc *NetworkCoordinator) collectSignatureShares(
 		Message:        message,
 		CommitmentList: commitments,
 	}
-	return collect(participantIDs, func(ctx context.Context, id frost.Identifier) (RoundTwoResponse, error) {
+	return collect(ctx, participantIDs, func(ctx context.Context, id frost.Identifier) (RoundTwoResponse, error) {
 		return post[RoundTwoResponse](ctx, nc, id, "round2", req)
 	})
 }
@@ -192,10 +203,11 @@ func (nc *NetworkCoordinator) addrOf(participantID frost.Identifier) (string, er
 // collect calls request for all participants concurrently and returns the results in the order of participantIDs.
 // The first failure cancels the other requests. collect returns only when every request has ended.
 func collect[T any](
+	ctx context.Context,
 	participantIDs []frost.Identifier,
 	request func(context.Context, frost.Identifier) (T, error),
 ) ([]T, error) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	results := make([]T, len(participantIDs))
@@ -223,7 +235,9 @@ func collect[T any](
 }
 
 // post sends req as JSON to an endpoint of a participant node and decodes the JSON response.
-// The client's timeout bounds the whole exchange. A redirect is not followed and is an error. A response of more than maxResponseSize bytes is an error.
+// The client's timeout bounds the whole exchange. A redirect is not followed and is an error. A response of more than
+// maxResponseSize bytes is an error. Any status but 200 is an error at once: a peer that holds the body back must not
+// delay it, so the error does not quote the body.
 func post[T any](
 	ctx context.Context,
 	nc *NetworkCoordinator,
@@ -258,6 +272,10 @@ func post[T any](
 	if err != nil {
 		return fail("send request", err)
 	}
+	if resp.StatusCode != http.StatusOK {
+		return result, errors.Join(
+			fmt.Errorf("participant %d /%s: status %d", participantID, endpoint, resp.StatusCode), resp.Body.Close())
+	}
 	// One byte more than the limit tells an answer that is too long from one of exactly the limit.
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
 	if err == nil && len(respBody) > maxResponseSize {
@@ -267,12 +285,7 @@ func post[T any](
 		err = closeErr
 	}
 	if err != nil {
-		return fail(fmt.Sprintf("read response with status %d", resp.StatusCode), err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return result, fmt.Errorf("participant %d /%s: status %d: %s",
-			participantID, endpoint, resp.StatusCode, bytes.TrimSpace(respBody))
+		return fail("read response", err)
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		return fail("decode response", err)

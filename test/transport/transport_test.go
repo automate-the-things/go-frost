@@ -5,6 +5,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -41,20 +42,33 @@ func waitFor(ch <-chan struct{}) bool {
 	}
 }
 
-// callTimeout bounds a call that a defect can block. It is longer than the default limit of a node's shutdown, whose own
-// error is then reported, and a third of the timeout of the coordinator's client.
+// callTimeout is the deadline of a call that a defect can block. It is longer than the default limit of a node's shutdown,
+// whose own error is then reported, and a third of the timeout of the coordinator's client.
 const callTimeout = 2 * waitTimeout
 
-// bounded returns the error of call, or another error if call does not return within callTimeout.
-func bounded(name string, call func() error) error {
-	done := make(chan error, 1)
-	go func() { done <- call() }()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(callTimeout):
-		return fmt.Errorf("%s did not return within %v", name, callTimeout)
-	}
+// start calls Start of a node with callTimeout as its deadline. When it returns, no part of the call is still running.
+func start(node *Node) error {
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	return node.Start(ctx)
+}
+
+// stop calls Stop of a node with callTimeout as its deadline.
+func stop(node *Node) error {
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	return node.Stop(ctx)
+}
+
+// stopAtEnd stops a node when the test ends. It is called before Start, so that a node is stopped however Start ends.
+// Stopping a node again, or one that has not started, is not an error.
+func stopAtEnd(t *testing.T, node *Node) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := stop(node); err != nil {
+			t.Errorf("Failed to stop node: %v", err)
+		}
+	})
 }
 
 // cluster is a signing group with its running nodes.
@@ -89,9 +103,8 @@ func startCluster(t *testing.T, minSigners, maxSigners uint32, running ...frost.
 		running = participantIDs
 	}
 	c := &cluster{suite: suite, minSigners: minSigners, groupPublicKey: groupPubKey.Bytes()}
-	addr := ownLoopback(t)
 	for _, id := range running {
-		node := NewNode(id, addr, suite, keyPackages[id-1])
+		node := NewNode(id, "127.0.0.1:0", suite, keyPackages[id-1])
 		startNode(t, node)
 		c.nodes = append(c.nodes, node)
 	}
@@ -101,14 +114,10 @@ func startCluster(t *testing.T, minSigners, maxSigners uint32, running ...frost.
 // startNode starts a node and stops it when the test ends.
 func startNode(t *testing.T, node *Node) {
 	t.Helper()
-	if err := bounded("Start", node.Start); err != nil {
+	stopAtEnd(t, node)
+	if err := start(node); err != nil {
 		t.Fatalf("Failed to start node: %v", err)
 	}
-	t.Cleanup(func() {
-		if err := bounded("Stop", node.Stop); err != nil {
-			t.Errorf("Failed to stop node: %v", err)
-		}
-	})
 }
 
 // handle makes a node that has not started answer requests for path with handler.
@@ -119,25 +128,8 @@ func handle(node *Node, path string, handler http.HandlerFunc) {
 	node.server.Handler = mux
 }
 
-// ownLoopback returns an address with port 0 on a loopback IP that belongs to this process, so that no concurrent test
-// run takes over the port of a node that has stopped. Where only 127.0.0.1 can be bound, it returns that one.
-func ownLoopback(t *testing.T) string {
-	t.Helper()
-	pid := os.Getpid()
-	addr := fmt.Sprintf("127.%d.%d.%d:0", 1+pid>>16&0x7f, pid>>8&0xff, pid&0xff)
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp", addr)
-	if err != nil {
-		return "127.0.0.1:0"
-	}
-	if err := ln.Close(); err != nil {
-		t.Fatalf("release loopback address: %v", err)
-	}
-	return addr
-}
-
-// requireStopped fails the test unless the serving goroutine of a node has ended, its listener is closed and its address
-// refuses connections. On 127.0.0.1 another process can take over the released port, so the address is not dialed there.
+// requireStopped fails the test unless the serving goroutine of a node has ended and its listener is closed. The address
+// is not dialed: another process can take over the released port. Every call of Start must have returned before.
 func requireStopped(t *testing.T, node *Node) {
 	t.Helper()
 	select {
@@ -147,13 +139,6 @@ func requireStopped(t *testing.T, node *Node) {
 	}
 	if ln, ok := node.listener.(*net.TCPListener); !ok || !errors.Is(ln.SetDeadline(time.Time{}), net.ErrClosed) {
 		t.Error("The listener is still open")
-	}
-	if !strings.HasPrefix(node.Addr(), "127.0.0.1:") {
-		ctx, cancel := context.WithTimeout(t.Context(), waitTimeout)
-		defer cancel()
-		if err := node.checkHealth(ctx); !isConnRefused(err) {
-			t.Errorf("Expected a refused connection, got: %v", err)
-		}
 	}
 	if t.Failed() {
 		t.FailNow()
@@ -175,23 +160,16 @@ func requireAnswers(t *testing.T, node *Node) {
 func startAndStop(t *testing.T, node *Node, ready <-chan struct{}) (startErr, stopErr error) {
 	t.Helper()
 	var wg sync.WaitGroup
-	wg.Go(func() { startErr = node.Start() })
+	wg.Go(func() { startErr = start(node) })
 	wg.Go(func() { node.Addr() })
 	wg.Go(func() {
 		if ready != nil && !waitFor(ready) {
 			stopErr = errors.New("the node did not become ready for Stop")
 			return
 		}
-		stopErr = node.Stop()
+		stopErr = stop(node)
 	})
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	if !waitFor(done) {
-		t.Fatalf("Start and Stop did not both return within %v", waitTimeout)
-	}
+	wg.Wait()
 	return startErr, stopErr
 }
 
@@ -200,18 +178,8 @@ func startAndStop(t *testing.T, node *Node, ready <-chan struct{}) (startErr, st
 func (c *cluster) coordinator(t *testing.T, addrs map[frost.Identifier]string) *NetworkCoordinator {
 	t.Helper()
 	nc := NewNetworkCoordinator(c.suite, addrs, c.groupPublicKey, c.minSigners)
-	t.Cleanup(nc.client.CloseIdleConnections)
+	t.Cleanup(nc.CloseIdleConnections)
 	return nc
-}
-
-// transportOf returns the HTTP transport of a coordinator.
-func transportOf(t *testing.T, nc *NetworkCoordinator) *http.Transport {
-	t.Helper()
-	transport, ok := nc.client.Transport.(*http.Transport)
-	if !ok {
-		t.Fatalf("Expected the coordinator to have an HTTP transport, got: %T", nc.client.Transport)
-	}
-	return transport
 }
 
 // addrsOf maps each node to the address it actually bound. Nodes are created
@@ -222,6 +190,38 @@ func addrsOf(nodes ...*Node) map[frost.Identifier]string {
 		addrs[n.id] = n.Addr()
 	}
 	return addrs
+}
+
+// serve has the handler of a node answer a POST request with req as its JSON body, without a connection.
+// If arrived is not nil, reading the body waits until every request that shares arrived has got that far.
+func serve(t *testing.T, node *Node, path string, req any, arrived *sync.WaitGroup) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	body, err := json.Marshal(req)
+	if err != nil {
+		t.Errorf("marshal request: %v", err)
+	}
+	var reader io.Reader = bytes.NewReader(body)
+	if arrived != nil {
+		reader = &meetingReader{Reader: reader, arrived: arrived}
+	}
+	node.server.Handler.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, reader))
+	return w
+}
+
+// meetingReader is a request body whose first Read waits for the first Read of the others that share arrived.
+type meetingReader struct {
+	io.Reader
+	arrived *sync.WaitGroup
+	once    sync.Once
+}
+
+func (r *meetingReader) Read(p []byte) (int, error) {
+	r.once.Do(func() {
+		r.arrived.Done()
+		r.arrived.Wait()
+	})
+	return r.Reader.Read(p)
 }
 
 // listen returns a listener on a free loopback port. Nothing accepts its connections.
@@ -244,7 +244,7 @@ func refuseDial(t *testing.T, nc *NetworkCoordinator, addr string) {
 		refused = syscall.Errno(10061) // WSAECONNREFUSED: syscall.ECONNREFUSED has another value there
 	}
 	var dialer net.Dialer
-	transportOf(t, nc).DialContext = func(ctx context.Context, network, target string) (net.Conn, error) {
+	nc.ownTransport.DialContext = func(ctx context.Context, network, target string) (net.Conn, error) {
 		if target == addr {
 			return nil, &net.OpError{Op: "dial", Net: network, Err: os.NewSyscallError("connect", refused)}
 		}
@@ -276,17 +276,11 @@ func requireVerifies(t *testing.T, nc *NetworkCoordinator, verifier frost.Identi
 	}
 }
 
-// sign calls Sign of a coordinator, bounded by callTimeout.
+// sign calls Sign of a coordinator with callTimeout as its deadline.
 func sign(nc *NetworkCoordinator, participants []frost.Identifier, message []byte) (frost.Signature, error) {
-	var signature frost.Signature
-	err := bounded("Sign", func() (err error) {
-		signature, err = nc.Sign(participants, message)
-		return err
-	})
-	if err != nil {
-		return frost.Signature{}, err
-	}
-	return signature, nil
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	return nc.Sign(ctx, participants, message)
 }
 
 // signAndVerify signs with the given participants and has the verifier node check the signature.
@@ -489,21 +483,59 @@ func TestSessionIsolation(t *testing.T) {
 	}
 }
 
-// TestRoundTwoTakesSessionOnce tests that a node answers only one round 2 request of a session.
+// TestRoundTwoTakesSessionOnce tests that each node answers only one round 2 request of a session.
 func TestRoundTwoTakesSessionOnce(t *testing.T) {
 	c := startCluster(t, 2, 3, 1, 2)
 	coordinator := c.coordinator(t, addrsOf(c.nodes...))
 	participants := []frost.Identifier{1, 2}
-	commitments, err := coordinator.collectCommitments("session", participants)
+	commitments, err := coordinator.collectCommitments(t.Context(), "session", participants)
 	if err != nil {
 		t.Fatalf("Round 1 failed: %v", err)
 	}
-	if _, err := coordinator.collectSignatureShares("session", participants, []byte("first"), commitments); err != nil {
+	if _, err := coordinator.collectSignatureShares(t.Context(), "session", participants, []byte("first"), commitments); err != nil {
 		t.Fatalf("Round 2 failed: %v", err)
 	}
-	_, err = coordinator.collectSignatureShares("session", participants, []byte("second"), commitments)
-	if err == nil || !strings.Contains(err.Error(), "/round2: status 404: Session not found") {
-		t.Errorf("Expected an unknown session, got: %v", err)
+
+	// One node at a time, because a round with both ends with the first rejection.
+	for _, id := range participants {
+		_, err := coordinator.collectSignatureShares(
+			t.Context(), "session", []frost.Identifier{id}, []byte("second"), commitments)
+		if want := fmt.Sprintf("participant %d /round2: status 404", id); err == nil || err.Error() != want {
+			t.Errorf("Expected %q, got: %v", want, err)
+		}
+	}
+}
+
+// TestRoundTwoOverlapping tests that a node answers exactly one of several round 2 requests of a session that arrive at
+// the same time.
+func TestRoundTwoOverlapping(t *testing.T) {
+	c := startCluster(t, 2, 3, 1, 2)
+	coordinator := c.coordinator(t, addrsOf(c.nodes...))
+	for i := range 50 {
+		session := fmt.Sprintf("session %d", i)
+		commitments, err := coordinator.collectCommitments(t.Context(), session, []frost.Identifier{1, 2})
+		if err != nil {
+			t.Fatalf("Round 1 failed: %v", err)
+		}
+
+		statuses := make([]int, 8)
+		var arrived, wg sync.WaitGroup
+		arrived.Add(len(statuses))
+		for j := range statuses {
+			wg.Go(func() {
+				req := RoundTwoRequest{SessionID: session, Message: []byte{byte(j)}, CommitmentList: commitments}
+				statuses[j] = serve(t, c.nodes[0], "/round2", req, &arrived).Code
+			})
+		}
+		wg.Wait()
+
+		counts := make(map[int]int)
+		for _, status := range statuses {
+			counts[status]++
+		}
+		if counts[http.StatusOK] != 1 || counts[http.StatusNotFound] != len(statuses)-1 {
+			t.Fatalf("Expected one share and status 404 for the others, got the statuses %v", statuses)
+		}
 	}
 }
 
@@ -531,19 +563,23 @@ func TestVerifyUndecodableSignature(t *testing.T) {
 		r, z, groupPublicKey []byte
 		want                 string
 	}{
-		{"R", undecodable, undecodable, c.groupPublicKey, "status 400: Invalid signature R"},
-		{"Z", validR, undecodable, c.groupPublicKey, "status 400: Invalid signature Z"},
-		{"group public key", validR, validZ, undecodable, "status 400: Invalid group public key"},
+		{"R", undecodable, undecodable, c.groupPublicKey, "Invalid signature R"},
+		{"Z", validR, undecodable, c.groupPublicKey, "Invalid signature Z"},
+		{"group public key", validR, validZ, undecodable, "Invalid group public key"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := post[VerifyResponse](t.Context(), coordinator, 1, "verify", VerifyRequest{
+			req := VerifyRequest{
 				Message:        message,
 				SignatureR:     tc.r,
 				SignatureZ:     tc.z,
 				GroupPublicKey: tc.groupPublicKey,
-			})
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("Expected %q, got: %v", tc.want, err)
+			}
+			_, err := post[VerifyResponse](t.Context(), coordinator, 1, "verify", req)
+			if err == nil || err.Error() != "participant 1 /verify: status 400" {
+				t.Errorf("Expected status 400, got: %v", err)
+			}
+			if w := serve(t, c.nodes[0], "/verify", req, nil); !strings.HasPrefix(w.Body.String(), tc.want) {
+				t.Errorf("Expected the answer %q, got: %q", tc.want, w.Body)
 			}
 		})
 	}
@@ -556,12 +592,12 @@ func TestNodeStartAddressInUse(t *testing.T) {
 	taken := c.nodes[0]
 
 	node := NewNode(2, taken.Addr(), c.suite, taken.keyPackage)
-	if err := bounded("Start", node.Start); !isAddrInUse(err) {
+	if err := start(node); !isAddrInUse(err) {
 		t.Fatalf("Expected an address in use, got: %v", err)
 	}
 
 	// Another address, because the test cannot rely on a port that it has released.
-	node.server.Addr = ownLoopback(t)
+	node.server.Addr = "127.0.0.1:0"
 	startNode(t, node)
 	requireAnswers(t, node)
 }
@@ -574,7 +610,7 @@ func TestNodeStartTwice(t *testing.T) {
 	addr := node.Addr()
 	requireRejected := func() {
 		t.Helper()
-		if err := bounded("Start", node.Start); err == nil || err.Error() != "node 1: already started" {
+		if err := start(node); err == nil || err.Error() != "node 1: already started" {
 			t.Errorf("Expected a rejected Start, got: %v", err)
 		}
 		if got := node.Addr(); got != addr {
@@ -584,7 +620,7 @@ func TestNodeStartTwice(t *testing.T) {
 
 	requireRejected()
 	requireAnswers(t, node)
-	if err := bounded("Stop", node.Stop); err != nil {
+	if err := stop(node); err != nil {
 		t.Fatalf("Stop failed: %v", err)
 	}
 	requireStopped(t, node)
@@ -595,16 +631,16 @@ func TestNodeStartTwice(t *testing.T) {
 // ends the node.
 func TestNodeStartConcurrently(t *testing.T) {
 	c := startCluster(t, 2, 3, 1)
-	addr := ownLoopback(t)
 	for range 50 {
-		node := NewNode(2, addr, c.suite, c.nodes[0].keyPackage)
+		node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+		stopAtEnd(t, node)
 		errs := make([]error, 8)
 		begin := make(chan struct{})
 		var wg sync.WaitGroup
 		for i := range errs {
 			wg.Go(func() {
 				<-begin
-				errs[i] = bounded("Start", node.Start)
+				errs[i] = start(node)
 			})
 		}
 		close(begin)
@@ -622,18 +658,18 @@ func TestNodeStartConcurrently(t *testing.T) {
 			t.Errorf("Expected one successful Start, got: %d", succeeded)
 		}
 		requireAnswers(t, node)
-		if err := bounded("Stop", node.Stop); err != nil {
+		if err := stop(node); err != nil {
 			t.Errorf("Stop failed: %v", err)
 		}
 		requireStopped(t, node)
 	}
 }
 
-// TestNodeStop tests that a stopped node has ended its serving goroutine and refuses connections.
+// TestNodeStop tests that a stopped node has ended its serving goroutine and closed its listener.
 func TestNodeStop(t *testing.T) {
 	c := startCluster(t, 2, 3, 1)
 	node := c.nodes[0]
-	if err := bounded("Stop", node.Stop); err != nil {
+	if err := stop(node); err != nil {
 		t.Fatalf("Stop failed: %v", err)
 	}
 	requireStopped(t, node)
@@ -644,9 +680,9 @@ func TestNodeStop(t *testing.T) {
 // That request is then still answered, so Start succeeds.
 func TestNodeStopDuringStart(t *testing.T) {
 	c := startCluster(t, 2, 3, 1)
-	addr := ownLoopback(t)
 	for i := range 400 {
-		node := NewNode(2, addr, c.suite, c.nodes[0].keyPackage)
+		node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+		stopAtEnd(t, node)
 		var serving chan struct{}
 		if i%2 == 1 {
 			serving = make(chan struct{})
@@ -662,19 +698,178 @@ func TestNodeStopDuringStart(t *testing.T) {
 		if serving != nil && startErr != nil {
 			t.Fatalf("Start failed although its health check was being answered: %v", startErr)
 		}
+		if startErr != nil && startErr.Error() == "node 2: already stopped" {
+			continue // Stop came first, so the node has never bound a listener.
+		}
 		if startErr != nil && !strings.Contains(startErr.Error(), "node 2: health check on ") {
-			t.Fatalf("Expected no error or a failed health check, got: %v", startErr)
+			t.Fatalf("Expected no error, a stopped node or a failed health check, got: %v", startErr)
 		}
 		requireStopped(t, node)
 	}
+}
+
+// holdBind makes a node that has not started hold its bind: the listener is bound, or the bind has failed with err, but
+// Start does not know it yet. The hold ends when the test closes release. bound is closed when it begins.
+func holdBind(node *Node, err error) (bound, release chan struct{}) {
+	bound, release = make(chan struct{}), make(chan struct{})
+	listen := node.listen
+	node.listen = func(ctx context.Context, network, address string) (net.Listener, error) {
+		if err != nil {
+			close(bound)
+			<-release
+			return nil, err
+		}
+		ln, err := listen(ctx, network, address)
+		close(bound)
+		<-release
+		return ln, err
+	}
+	return bound, release
+}
+
+// TestNodeStopDuringBind tests that Stop does not return while a concurrent Start holds a bound listener, or a bind
+// whose failure it has not reported yet.
+func TestNodeStopDuringBind(t *testing.T) {
+	c := startCluster(t, 2, 3, 1)
+	errBind := errors.New("bind failed")
+	for _, tc := range []struct {
+		name    string
+		bindErr error
+		want    string
+	}{
+		{"bound", nil, "node 2: health check on "},
+		{"bind failed", errBind, "node 2: listen on "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+			stopAtEnd(t, node)
+			bound, release := holdBind(node, tc.bindErr)
+
+			var startErr, stopErr error
+			var starting sync.WaitGroup
+			starting.Go(func() { startErr = start(node) })
+			stopped := make(chan struct{})
+			if !waitFor(bound) {
+				t.Error("Start did not bind")
+			}
+			go func() {
+				defer close(stopped)
+				stopErr = stop(node)
+			}()
+			select {
+			case <-stopped:
+				t.Error("Stop returned while Start held the bind")
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(release)
+			<-stopped
+			// Without waiting for Start: the port must be free as soon as Stop has returned.
+			if stopErr != nil {
+				t.Errorf("Stop failed: %v", stopErr)
+			}
+			node.mu.RLock()
+			ln := node.listener
+			node.mu.RUnlock()
+			if tc.bindErr == nil && !errors.Is(ln.(*net.TCPListener).SetDeadline(time.Time{}), net.ErrClosed) {
+				t.Error("The listener is open after Stop")
+			}
+
+			starting.Wait()
+			if startErr == nil || !strings.HasPrefix(startErr.Error(), tc.want) || !errors.Is(startErr, tc.bindErr) && tc.bindErr != nil {
+				t.Errorf("Expected the error %q from Start, got: %v", tc.want, startErr)
+			}
+		})
+	}
+}
+
+// TestNodeStopDeadline tests that Stop returns an error when its context ends before Start has finished the bind, and
+// that Start then still closes the listener.
+func TestNodeStopDeadline(t *testing.T) {
+	c := startCluster(t, 2, 3, 1)
+	node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+	stopAtEnd(t, node)
+	bound, release := holdBind(node, nil)
+	var startErr error
+	var starting sync.WaitGroup
+	starting.Go(func() { startErr = start(node) })
+	if !waitFor(bound) {
+		t.Error("Start did not bind")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	err := node.Stop(ctx)
+	close(release)
+	starting.Wait()
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "node 2: wait for the server to end: ") {
+		t.Errorf("Expected an exceeded deadline from Stop, got: %v", err)
+	}
+	if startErr == nil {
+		t.Error("Expected Start to fail on a stopped node")
+	}
+	requireStopped(t, node)
+}
+
+// TestNodeStopBeforeStart tests that a node that was stopped first does not bind a listener.
+func TestNodeStopBeforeStart(t *testing.T) {
+	c := startCluster(t, 2, 3, 1)
+	node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+	node.listen = func(context.Context, string, string) (net.Listener, error) {
+		t.Error("The stopped node bound a listener")
+		return nil, errors.New("unexpected bind")
+	}
+	if err := stop(node); err != nil {
+		t.Errorf("Stop failed: %v", err)
+	}
+	if err := start(node); err == nil || err.Error() != "node 2: already stopped" {
+		t.Errorf("Expected a rejected Start, got: %v", err)
+	}
+}
+
+// TestCallsEndWithContext tests that Start and Sign return when their context ends, long before their own limits, and
+// that Start leaves nothing running then.
+func TestCallsEndWithContext(t *testing.T) {
+	c := startCluster(t, 2, 3, 1)
+
+	t.Run("Start", func(t *testing.T) {
+		node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+		stopAtEnd(t, node)
+		node.startupTimeout = 4 * waitTimeout
+		handle(node, "/health", func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		began := time.Now()
+		err := node.Start(ctx)
+		if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "shutdown") {
+			t.Errorf("Expected an exceeded deadline of the health check, got: %v", err)
+		}
+		if took := time.Since(began); took > callTimeout {
+			t.Errorf("Start returned only after %v", took)
+		}
+		requireStopped(t, node)
+	})
+
+	t.Run("Sign", func(t *testing.T) {
+		coordinator := c.coordinator(t, map[frost.Identifier]string{2: stalledAddr(t)})
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		began := time.Now()
+		if _, err := coordinator.Sign(ctx, []frost.Identifier{2}, []byte("message")); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Expected an exceeded deadline, got: %v", err)
+		}
+		if took := time.Since(began); took > callTimeout {
+			t.Errorf("Sign returned only after %v", took)
+		}
+	})
 }
 
 // TestNodeStopDuringHealthCheck tests that Stop ends a node whose health check is still running, without waiting for
 // the startup limit.
 func TestNodeStopDuringHealthCheck(t *testing.T) {
 	c := startCluster(t, 2, 3, 1)
-	addr := ownLoopback(t)
-	node := NewNode(2, addr, c.suite, c.nodes[0].keyPackage)
+	node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+	stopAtEnd(t, node)
 	node.startupTimeout = 4 * waitTimeout
 	node.shutdownTimeout = 50 * time.Millisecond
 	checking := make(chan struct{})
@@ -696,7 +891,6 @@ func TestNodeStopDuringHealthCheck(t *testing.T) {
 // TestNodeStartHealthCheckFails tests that Start reports a failed health check and leaves nothing running.
 func TestNodeStartHealthCheckFails(t *testing.T) {
 	c := startCluster(t, 2, 3, 1)
-	addr := ownLoopback(t)
 	ready := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})) // answers 200
 	t.Cleanup(ready.Close)
 	for _, tc := range []struct {
@@ -727,17 +921,13 @@ func TestNodeStartHealthCheckFails(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			node := NewNode(2, addr, c.suite, c.nodes[0].keyPackage)
+			node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
 			node.startupTimeout = tc.startupTimeout
 			handle(node, "/health", tc.health)
 
-			err := bounded("Start", node.Start)
+			stopAtEnd(t, node)
+			err := start(node)
 			if err == nil {
-				t.Cleanup(func() {
-					if err := bounded("Stop", node.Stop); err != nil {
-						t.Errorf("Failed to stop node: %v", err)
-					}
-				})
 				t.Fatal("Expected Start to fail")
 			}
 			// An exceeded deadline of the shutdown must not pass for one of the health check.
@@ -754,7 +944,12 @@ func TestNodeStartHealthCheckFails(t *testing.T) {
 func TestNodeStopReturnsServeError(t *testing.T) {
 	c := startCluster(t, 2, 3, 1)
 	node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
-	if err := bounded("Start", node.Start); err != nil {
+	t.Cleanup(func() {
+		if err := stop(node); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("Failed to stop node: %v", err)
+		}
+	})
+	if err := start(node); err != nil {
 		t.Fatalf("Failed to start node: %v", err)
 	}
 	if err := node.listener.Close(); err != nil {
@@ -765,7 +960,7 @@ func TestNodeStopReturnsServeError(t *testing.T) {
 		t.Fatalf("The serving goroutine did not end within %v after its listener was closed", waitTimeout)
 	}
 
-	err := bounded("Stop", node.Stop)
+	err := stop(node)
 	if !errors.Is(err, net.ErrClosed) || !strings.Contains(err.Error(), "node 2: serve: ") {
 		t.Errorf("Expected the serve error of the closed listener, got: %v", err)
 	}
@@ -804,7 +999,7 @@ func TestNodeStopClosesOpenConnections(t *testing.T) {
 		t.Fatal("The request did not reach the handler")
 	}
 
-	err = bounded("Stop", node.Stop)
+	err = stop(node)
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "node 2: shutdown: ") {
 		t.Errorf("Expected an exceeded shutdown deadline, got: %v", err)
 	}
@@ -819,38 +1014,69 @@ func TestNodeStopClosesOpenConnections(t *testing.T) {
 	}
 }
 
-// wrappedTransport is a default transport of another type than *http.Transport.
-type wrappedTransport struct{ http.RoundTripper }
+// wrappedTransport is a default transport of another type than *http.Transport. It rejects requests to the host reject
+// and counts the others.
+type wrappedTransport struct {
+	http.RoundTripper
+	reject   string
+	accepted atomic.Int32
+	closed   atomic.Bool
+}
+
+var errRejected = errors.New("rejected by the wrapper")
+
+func (w *wrappedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host == w.reject {
+		return nil, errors.Join(errRejected, r.Body.Close())
+	}
+	w.accepted.Add(1)
+	return w.RoundTripper.RoundTrip(r)
+}
+
+func (w *wrappedTransport) CloseIdleConnections() { w.closed.Store(true) }
 
 // TestCoordinatorTransport tests that a coordinator closes idle connections after a time, limits its requests and does
-// not share the default transport, also if the process has replaced that one by another type.
-// It changes http.DefaultTransport, so no test of this package may run in parallel with it.
+// not share the original default transport.
 func TestCoordinatorTransport(t *testing.T) {
-	original := http.DefaultTransport
-	for _, tc := range []struct {
-		name             string
-		defaultTransport http.RoundTripper
-	}{
-		{"original default transport", original},
-		{"wrapped default transport", wrappedTransport{original}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Cleanup(func() { http.DefaultTransport = original })
-			http.DefaultTransport = tc.defaultTransport
+	c := &cluster{suite: ristretto255_sha512.New(), minSigners: 2}
+	coordinator := c.coordinator(t, nil)
+	transport := coordinator.ownTransport
+	if transport == nil || coordinator.client.Transport != transport || transport == http.DefaultTransport {
+		t.Fatalf("Expected a transport of the coordinator's own, got: %v", coordinator.client.Transport)
+	}
+	if transport.IdleConnTimeout <= 0 {
+		t.Errorf("Expected a finite idle timeout, got: %v", transport.IdleConnTimeout)
+	}
+	if timeout := coordinator.client.Timeout; timeout <= callTimeout {
+		t.Errorf("Expected a finite request timeout above %v, got: %v", callTimeout, timeout)
+	}
+}
 
-			c := &cluster{suite: ristretto255_sha512.New(), minSigners: 2}
-			coordinator := c.coordinator(t, nil)
-			transport := transportOf(t, coordinator)
-			if transport == original {
-				t.Error("The coordinator uses the shared default transport")
-			}
-			if transport.IdleConnTimeout <= 0 {
-				t.Errorf("Expected a finite idle timeout, got: %v", transport.IdleConnTimeout)
-			}
-			if timeout := coordinator.client.Timeout; timeout <= callTimeout {
-				t.Errorf("Expected a finite request timeout above %v, got: %v", callTimeout, timeout)
-			}
-		})
+// TestCoordinatorKeepsWrappedTransport tests that the requests of a coordinator go through a default transport that the
+// process has replaced by another type, and that the coordinator does not close the connections of that transport.
+// It changes http.DefaultTransport, so no test of this package may run in parallel with it.
+func TestCoordinatorKeepsWrappedTransport(t *testing.T) {
+	c := startCluster(t, 2, 3)
+	addrs := addrsOf(c.nodes...)
+	own := http.DefaultTransport.(*http.Transport).Clone()
+	t.Cleanup(own.CloseIdleConnections)
+	wrapper := &wrappedTransport{RoundTripper: own, reject: addrs[3]}
+
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = wrapper
+	coordinator := c.coordinator(t, addrs)
+
+	signAndVerify(t, coordinator, []frost.Identifier{1, 2}, 1, []byte("message"))
+	if got := wrapper.accepted.Load(); got != 5 {
+		t.Errorf("Expected the wrapper to pass on 5 requests, got: %d", got)
+	}
+	if _, err := sign(coordinator, []frost.Identifier{3}, []byte("message")); !errors.Is(err, errRejected) {
+		t.Errorf("Expected the wrapper to reject the request to participant 3, got: %v", err)
+	}
+	coordinator.CloseIdleConnections()
+	if wrapper.closed.Load() {
+		t.Error("The coordinator closed the idle connections of a transport it does not own")
 	}
 }
 
@@ -919,7 +1145,7 @@ func TestPostBadResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name, contentLength, answer, want string
 	}{
-		{"truncated", "100", `{"valid":true}`, "read response with status 200: unexpected EOF"},
+		{"truncated", "100", `{"valid":true}`, "read response: unexpected EOF"},
 		{"not JSON", "2", "OK", "decode response: "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1014,7 +1240,7 @@ func TestCollectCancelsAndWaits(t *testing.T) {
 		running := make(chan struct{})
 		var ended atomic.Bool
 
-		_, err := collect([]frost.Identifier{1, 2}, func(ctx context.Context, id frost.Identifier) (int, error) {
+		_, err := collect(t.Context(), []frost.Identifier{1, 2}, func(ctx context.Context, id frost.Identifier) (int, error) {
 			if id == 2 {
 				<-running
 				return 0, errFailed
@@ -1035,7 +1261,8 @@ func TestCollectCancelsAndWaits(t *testing.T) {
 	})
 }
 
-// TestSignCancelsRequests tests that the failure of one node ends the HTTP request to another one.
+// TestSignCancelsRequests tests that the error status of one node ends the HTTP request to another one, although the
+// node holds the body of its answer back until its own request is canceled.
 func TestSignCancelsRequests(t *testing.T) {
 	running := make(chan struct{})
 	canceled := make(chan bool, 1)
@@ -1048,11 +1275,20 @@ func TestSignCancelsRequests(t *testing.T) {
 			close(running)
 			canceled <- waitFor(r.Context().Done())
 		},
-		2: func(w http.ResponseWriter, _ *http.Request) {
+		2: func(w http.ResponseWriter, r *http.Request) {
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				t.Errorf("read request body: %v", err)
+			}
 			if !waitFor(running) {
 				t.Error("The request to participant 1 did not arrive")
 			}
-			http.Error(w, "request failed", http.StatusInternalServerError)
+			w.WriteHeader(http.StatusInternalServerError)
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				t.Errorf("flush the status: %v", err)
+			}
+			if !waitFor(r.Context().Done()) {
+				t.Errorf("The failed request to participant 2 did not end within %v", waitTimeout)
+			}
 		},
 	}
 	addrs := make(map[frost.Identifier]string, len(handlers))
@@ -1064,7 +1300,7 @@ func TestSignCancelsRequests(t *testing.T) {
 
 	c := &cluster{suite: ristretto255_sha512.New(), minSigners: 2}
 	_, err := sign(c.coordinator(t, addrs), []frost.Identifier{1, 2}, []byte("message"))
-	if err == nil || !strings.Contains(err.Error(), "participant 2 /round1: status 500: request failed") {
+	if err == nil || !strings.Contains(err.Error(), "participant 2 /round1: status 500") {
 		t.Errorf("Expected the failure of participant 2, got: %v", err)
 	}
 
