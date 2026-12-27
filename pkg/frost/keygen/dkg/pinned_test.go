@@ -20,6 +20,7 @@ import (
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/secp256k1_sha256"
 	"github.com/jeremyhahn/go-frost/pkg/frost/group"
+	"github.com/jeremyhahn/go-frost/pkg/frost/helpers"
 )
 
 const pinnedMinSigners = uint32(3)
@@ -295,40 +296,75 @@ func TestPart1_PinnedRandomErrors(t *testing.T) {
 			if outer.Parameter != want.Parameter || outer.Reason != want.Reason {
 				t.Errorf("Part1 error is for %q: %q, want %q: %q", outer.Parameter, outer.Reason, want.Parameter, want.Reason)
 			}
-			if !errors.As(outer.Err, &inner) || inner.Parameter != "random" {
-				t.Errorf("Part1 inner error = %#v, want a ParameterError for %q", outer.Err, "random")
+			wantInner := frost.ParameterError{Parameter: "random", Reason: "failed to generate random bytes", Err: errRandomSource}
+			if !errors.As(outer.Err, &inner) || *inner != wantInner {
+				t.Errorf("Part1 inner error = %#v, want %#v", outer.Err, wantInner)
 			}
 		})
 	}
 }
 
-// TestVerifyShare_PinnedErrors pins the error text and the order of the checks.
+// TestVerifyShare_PinnedErrors pins the error type, its fields, the error text and the order of the checks.
 func TestVerifyShare_PinnedErrors(t *testing.T) {
+	const recipient = frost.Identifier(0x01020304)
 	suite := p256_sha256.New()
-	_, pkg, err := Part1(1, 4, pinnedMinSigners, suite)
+	grp := suite.Group()
+	// With this suite, a check that runs after the identifier conversion is never reached.
+	undecodable := &failingSuite{Ciphersuite: suite, grp: undecodableGroup{Group: grp}}
+	secret, pkg, err := Part1(1, 4, pinnedMinSigners, suite)
 	if err != nil {
 		t.Fatalf("Part1 error = %v", err)
 	}
+	otherID, err := helpers.IdentifierToScalar(grp, recipient+1)
+	if err != nil {
+		t.Fatalf("IdentifierToScalar error = %v", err)
+	}
+	otherShare := evaluatePolynomial(secret.Coefficients, otherID, grp)
+
+	emptyCommitment := frost.NewParameterError("commitment", "cannot be empty", frost.ErrInvalidCommitment)
+	nilShare := frost.NewParameterError("share", "cannot be nil", frost.ErrInvalidParameters)
+	invalidShare := frost.NewParticipantError(recipient, "invalid share", frost.ErrInvalidKeyShare)
 
 	testCases := []struct {
 		name       string
+		suite      ciphersuite.Ciphersuite
 		share      group.Scalar
 		commitment []group.Element
 		wrapped    error
 		want       string
+		typed      error
+		culprits   []frost.Identifier
 	}{
-		{"empty commitment and nil share", nil, nil, frost.ErrInvalidCommitment, "parameter commitment is invalid: cannot be empty: invalid commitment"},
-		{"nil share", nil, pkg.Commitment, frost.ErrInvalidParameters, "parameter share is invalid: cannot be nil: invalid parameters"},
-		{"wrong share", suite.Group().NewScalar(), pkg.Commitment, frost.ErrInvalidKeyShare, "participant 16909060: invalid share: invalid key share"},
+		{"empty commitment and nil share", undecodable, nil, nil, frost.ErrInvalidCommitment, "parameter commitment is invalid: cannot be empty: invalid commitment", emptyCommitment, nil},
+		{"nil share", undecodable, nil, pkg.Commitment, frost.ErrInvalidParameters, "parameter share is invalid: cannot be nil: invalid parameters", nilShare, nil},
+		{"wrong share", suite, grp.NewScalar(), pkg.Commitment, frost.ErrInvalidKeyShare, "participant 16909060: invalid share: invalid key share", invalidShare, []frost.Identifier{recipient}},
+		{"share of another participant", suite, otherShare, pkg.Commitment, frost.ErrInvalidKeyShare, "participant 16909060: invalid share: invalid key share", invalidShare, []frost.Identifier{recipient}},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := VerifyShare(0x01020304, tc.share, tc.commitment, suite)
+			err := VerifyShare(recipient, tc.share, tc.commitment, tc.suite)
 			if !errors.Is(err, tc.wrapped) {
 				t.Fatalf("VerifyShare error = %v, want one that wraps %v", err, tc.wrapped)
 			}
 			if err.Error() != tc.want {
 				t.Errorf("VerifyShare error text = %q, want %q", err.Error(), tc.want)
+			}
+			switch want := tc.typed.(type) {
+			case *frost.ParameterError:
+				var got *frost.ParameterError
+				if !errors.As(err, &got) || *got != *want {
+					t.Errorf("VerifyShare error = %#v, want %#v", err, want)
+				}
+			case *frost.ParticipantError:
+				var got *frost.ParticipantError
+				if !errors.As(err, &got) || *got != *want {
+					t.Errorf("VerifyShare error = %#v, want %#v", err, want)
+				}
+			default:
+				t.Fatalf("no check for the error type %T", want)
+			}
+			if got := frost.GetCulprits(err); !slices.Equal(got, tc.culprits) {
+				t.Errorf("VerifyShare error culprits = %v, want %v", got, tc.culprits)
 			}
 		})
 	}
@@ -376,7 +412,13 @@ func TestEvaluateCommitmentPolynomial_MatchesScalarEvaluation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Part1 error = %v", err)
 			}
-			x := slices.MaxFunc(secret.Coefficients, group.Scalar.Compare)
+			x, err := helpers.IdentifierToScalar(grp, 0x01020304)
+			if err != nil {
+				t.Fatalf("IdentifierToScalar error = %v", err)
+			}
+			if len(secret.Commitment) != int(pinnedMinSigners) {
+				t.Fatalf("Part1 returned %d commitment elements, want %d", len(secret.Commitment), pinnedMinSigners)
+			}
 
 			if !evaluateCommitmentPolynomial(nil, x, grp).IsIdentity() {
 				t.Error("an empty commitment does not evaluate to the identity")
