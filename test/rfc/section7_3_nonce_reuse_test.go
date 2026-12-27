@@ -74,7 +74,8 @@ func TestSection7_3_NonceCommitmentTracking(t *testing.T) {
 }
 
 func TestSection7_3_NonceReuseDetection(t *testing.T) {
-	commitments := trackerCommitments(t)
+	// Two calls of RoundOne by participant 1
+	_, commitments := newSigningGroup(t, ristretto255_sha512.New(), 2, 2).roundOne(t, 1, 1)
 	recorded, fresh := commitments[0], commitments[1]
 
 	// Reuse of one of the two nonces is enough
@@ -96,10 +97,8 @@ func TestSection7_3_NonceReuseDetection(t *testing.T) {
 			})
 			// A refused call records neither commitment
 			requireSessionCount(t, tracker, "session", 2)
-			if tc.name == "BindingReused" {
-				requireRecorded(t, tracker, "session", 1, fresh)
-				requireSessionCount(t, tracker, "session", 4)
-			}
+			requireRecorded(t, tracker, "session", 1, fresh)
+			requireSessionCount(t, tracker, "session", 4)
 		})
 	}
 }

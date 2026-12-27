@@ -147,6 +147,24 @@ func TestAppendixC_TrustedDealerKeyGeneration(t *testing.T) {
 				t.Errorf("Participant %d has the same share in two deals of the same secret", pkg.Identifier)
 			}
 		}
+
+		// Different shares do not show that each coefficient is new, but the
+		// commitment has one element for each coefficient
+		first, second := packages[0].VerificationShares, again[0].VerificationShares
+		if len(first) != minParticipants || len(second) != minParticipants {
+			t.Fatalf("The commitments have %d and %d elements, want %d", len(first), len(second), minParticipants)
+		}
+		if !first[0].VerificationKey.Equal(second[0].VerificationKey) {
+			t.Error("The constant element differs in two deals of the same secret")
+		}
+		for j := 1; j < minParticipants; j++ {
+			if first[j].VerificationKey.Equal(second[j].VerificationKey) {
+				t.Errorf("Coefficient %d is the same in two deals", j)
+			}
+			if second[j].VerificationKey.Equal(second[j-1].VerificationKey) {
+				t.Errorf("Coefficients %d and %d of one deal are the same", j-1, j)
+			}
+		}
 	})
 
 	t.Run("FreshSecretPerDeal", func(t *testing.T) {
