@@ -1,6 +1,6 @@
 # Service API
 
-> **Status: NORMATIVE** · Scope: `pkg/frost/service`, the FROST service and the session manager · Last verified: 2026-12-24
+> **Status: NORMATIVE** · Scope: `pkg/frost/service`, the FROST service and the session manager · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Package `service` generates keys, signs and verifies with a few calls. `Sign`
@@ -131,7 +131,7 @@ Use the session manager in a coordinator. The signers run
 
 1. Calls `CreateSession` with the signers and the message.
 2. Passes each commitment to `AddCommitment`.
-3. Calls `GetCommitmentList` and sends the list to every signer.
+3. Calls `GetCommitmentList` and sends the message and the list to every signer.
 4. Passes each signature share to `AddSignatureShare` and keeps its own copy.
 5. Aggregates the copies with `pkg/frost/signing` and verifies the result.
 6. Calls `DeleteSession`.
@@ -195,8 +195,8 @@ Match errors with `errors.Is`. Use `errors.As` when you need the details:
 - `*frost.ParticipantError`: `Identifier` names the participant whose step
   failed. The cause can be the call itself, such as too few signers. Do not
   treat the name as proof of misbehavior.
-- `*frost.SignatureShareError`: comes from `AggregateWithVerification` and names
-  the signer of a bad share.
+- `*frost.SignatureShareError`: comes from `AggregateWithVerification`. Its
+  `Culprits` method names the signer of a bad share.
 
 The [API reference](../api/reference.md#service-layer) lists the errors of each
 method.
