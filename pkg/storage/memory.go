@@ -13,10 +13,9 @@ import (
 	"github.com/jeremyhahn/go-frost/pkg/secmem"
 )
 
-// memoryEntry represents a stored item with metadata and expiration.
+// memoryEntry represents a stored item and its expiration.
 type memoryEntry struct {
 	data       []byte
-	metadata   map[string]string
 	expiration time.Time // Zero value means no expiration
 }
 
@@ -77,7 +76,7 @@ func NewMemoryBackend() Backend {
 	}
 }
 
-// Put stores data at the given key with optional metadata/options.
+// Put stores a copy of data at the given key. Of opts it uses only TTL.
 func (m *MemoryBackend) Put(key string, data []byte, opts *Options) error {
 	if key == "" {
 		return ErrInvalidKey
@@ -100,12 +99,6 @@ func (m *MemoryBackend) Put(key string, data []byte, opts *Options) error {
 		expiration = time.Now().Add(time.Duration(opts.TTL) * time.Second)
 	}
 
-	// Copy metadata to avoid external modifications
-	metadata := make(map[string]string)
-	for k, v := range opts.Metadata {
-		metadata[k] = v
-	}
-
 	// Store a copy of the data to avoid external modifications
 	dataCopy := make([]byte, len(data))
 	copy(dataCopy, data)
@@ -116,7 +109,6 @@ func (m *MemoryBackend) Put(key string, data []byte, opts *Options) error {
 
 	m.data[key] = &memoryEntry{
 		data:       dataCopy,
-		metadata:   metadata,
 		expiration: expiration,
 	}
 
@@ -301,21 +293,4 @@ func (m *MemoryBackend) Close() error {
 	m.closed = true
 
 	return nil
-}
-
-// cleanExpired removes expired entries; not part of Backend.
-func (m *MemoryBackend) cleanExpired() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.closed {
-		return
-	}
-
-	now := time.Now()
-	for key, entry := range m.data {
-		if entry.expired(now) {
-			m.dropEntry(key)
-		}
-	}
 }

@@ -3,17 +3,6 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-// Package signer provides cryptographic signer abstractions compatible with
-// crypto.Signer for use with HSM, TPM, and other hardware-backed keys.
-//
-// This package allows go-frost to work with keys stored in:
-//   - Software (standard crypto/ed25519)
-//   - Hardware Security Modules (HSM)
-//   - Trusted Platform Modules (TPM)
-//   - Cloud Key Management Systems (KMS)
-//   - go-xkms backed signers
-//
-// All signer implementations are compatible with Go's crypto.Signer interface.
 package signer
 
 import (
@@ -288,20 +277,9 @@ func (a *cryptoSignerAdapter) PublicKeyBytes() []byte {
 
 // SignBytes implements Signer.SignBytes.
 func (a *cryptoSignerAdapter) SignBytes(message []byte) ([]byte, error) {
-	// Use appropriate hash for the key type
-	// For Ed25519, crypto.Hash(0) means no hashing
-	var opts crypto.SignerOpts
-
-	switch a.signer.Public().(type) {
-	case ed25519.PublicKey:
-		opts = crypto.Hash(0) // Ed25519 doesn't hash
-	default:
-		// For other algorithms, might need SHA256 or other hash
-		// This can be customized based on the signer type
-		opts = crypto.Hash(0)
-	}
-
-	return a.signer.Sign(rand.Reader, message, opts)
+	// crypto.Hash(0) tells the signer that message has not been hashed. It is
+	// passed for every key type.
+	return a.signer.Sign(rand.Reader, message, crypto.Hash(0))
 }
 
 // MultiSigner manages multiple signers for different participants.

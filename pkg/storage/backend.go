@@ -3,12 +3,6 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-// Package storage provides storage backend implementations compatible with
-// go-xkms and go-objstore interfaces.
-//
-// This package allows go-frost to have its own storage implementations while
-// maintaining interface compatibility with external storage providers like
-// go-xkms and go-objstore.
 package storage
 
 // Backend defines the storage interface compatible with go-xkms and go-objstore.
@@ -96,6 +90,7 @@ type Options struct {
 
 	// Metadata provides optional key-value metadata for the stored object.
 	// Support for this field depends on the storage backend implementation.
+	// The memory and file backends ignore it: they neither store nor return it.
 	Metadata map[string]string
 
 	// TTL specifies the time-to-live for the stored object in seconds.
