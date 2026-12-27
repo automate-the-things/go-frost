@@ -1,6 +1,6 @@
 # RFC 9591 Compliance
 
-> **Status: NORMATIVE** · Scope: RFC 9591 conformance of go-frost · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: RFC 9591 conformance of go-frost · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 go-frost implements the FROST threshold signature scheme specified in [RFC 9591](https://www.rfc-editor.org/rfc/rfc9591.html). This page maps each part of the RFC to the code, and lists what the RFC leaves to the application. RFC 9591 is an informational document of the Crypto Forum Research Group; it is not an IETF standard, and this page is not a certification of conformance.
@@ -97,7 +97,7 @@ make test-rfc
 make test-rfc-full
 ```
 
-The timing tests can fail on a busy machine. See the [Testing Guide](../guides/testing.md#rfc-compliance-tests).
+The timing tests can fail on a busy machine, or because of the race detector, which both targets use. See the [Testing Guide](../guides/testing.md#rfc-compliance-tests).
 
 ## Beyond the RFC
 
