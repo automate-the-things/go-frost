@@ -8,10 +8,13 @@ package security
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
+	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 )
 
 // TestFrostNonceTracker_RecordSigningCommitments tests recording commitments.
@@ -127,6 +130,135 @@ func TestFrostNonceTracker_DetectBindingNonceReuse(t *testing.T) {
 
 	if !errors.Is(err, ErrCommitmentReused) {
 		t.Errorf("expected ErrCommitmentReused, got: %v", err)
+	}
+}
+
+// randomNonceCommitment returns the commitment of a random nonce.
+func randomNonceCommitment(t *testing.T) group.Element {
+	t.Helper()
+	grp := ristretto255_sha512.New().Group()
+	nonce, err := grp.RandomScalar()
+	if err != nil {
+		t.Fatalf("RandomScalar failed: %v", err)
+	}
+	return grp.ScalarBaseMult(nonce)
+}
+
+// TestFrostNonceTracker_RefusedCallRecordsNothing tests that a call with one
+// reused commitment does not record the other one.
+func TestFrostNonceTracker_RefusedCallRecordsNothing(t *testing.T) {
+	const sessionID = "test-session-refused"
+	const participantID = frost.Identifier(1)
+	ctx := context.Background()
+	recorded := frost.SigningCommitments{
+		HidingNonceCommitment:  randomNonceCommitment(t),
+		BindingNonceCommitment: randomNonceCommitment(t),
+	}
+	fresh := frost.SigningCommitments{
+		HidingNonceCommitment:  randomNonceCommitment(t),
+		BindingNonceCommitment: randomNonceCommitment(t),
+	}
+
+	for _, tc := range []struct {
+		name            string
+		hiding, binding group.Element
+	}{
+		{"both reused", recorded.HidingNonceCommitment, recorded.BindingNonceCommitment},
+		{"hiding reused", recorded.HidingNonceCommitment, fresh.BindingNonceCommitment},
+		{"binding reused", fresh.HidingNonceCommitment, recorded.BindingNonceCommitment},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := NewDefaultFrostNonceTracker()
+			requireCount := func(want int) {
+				t.Helper()
+				count, err := tracker.SessionCommitmentCount(ctx, sessionID)
+				if err != nil {
+					t.Fatalf("SessionCommitmentCount failed: %v", err)
+				}
+				if count != want {
+					t.Errorf("expected %d commitments, got %d", want, count)
+				}
+			}
+
+			if err := tracker.RecordSigningCommitments(ctx, sessionID, participantID, recorded); err != nil {
+				t.Fatalf("RecordSigningCommitments failed: %v", err)
+			}
+			err := tracker.RecordSigningCommitments(ctx, sessionID, participantID, frost.SigningCommitments{
+				HidingNonceCommitment:  tc.hiding,
+				BindingNonceCommitment: tc.binding,
+			})
+			if !errors.Is(err, ErrCommitmentReused) {
+				t.Errorf("expected ErrCommitmentReused, got: %v", err)
+			}
+			requireCount(2)
+
+			if err := tracker.RecordSigningCommitments(ctx, sessionID, participantID, fresh); err != nil {
+				t.Errorf("fresh commitments were refused: %v", err)
+			}
+			requireCount(4)
+		})
+	}
+}
+
+// TestFrostNonceTracker_ConcurrentRecording tests that one of several
+// concurrent calls with a common commitment succeeds, and that the other calls
+// record nothing.
+func TestFrostNonceTracker_ConcurrentRecording(t *testing.T) {
+	const participantID = frost.Identifier(1)
+	const callers = 8
+	const rounds = 50
+	ctx := context.Background()
+
+	same := make([]frost.SigningCommitments, callers)
+	sameBinding := make([]frost.SigningCommitments, callers)
+	hiding, binding := randomNonceCommitment(t), randomNonceCommitment(t)
+	for i := range callers {
+		same[i] = frost.SigningCommitments{HidingNonceCommitment: hiding, BindingNonceCommitment: binding}
+		sameBinding[i] = frost.SigningCommitments{
+			HidingNonceCommitment: randomNonceCommitment(t), BindingNonceCommitment: binding,
+		}
+	}
+
+	for name, commitments := range map[string][]frost.SigningCommitments{
+		"same commitments":        same,
+		"same binding commitment": sameBinding,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tracker := NewDefaultFrostNonceTracker()
+			for round := range rounds {
+				sessionID := fmt.Sprintf("test-session-concurrent-%d", round)
+				errs := make([]error, callers)
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				for i := range callers {
+					wg.Go(func() {
+						<-start
+						errs[i] = tracker.RecordSigningCommitments(ctx, sessionID, participantID, commitments[i])
+					})
+				}
+				close(start)
+				wg.Wait()
+
+				successes := 0
+				for _, err := range errs {
+					if err == nil {
+						successes++
+					} else if !errors.Is(err, ErrCommitmentReused) {
+						t.Errorf("expected ErrCommitmentReused, got: %v", err)
+					}
+				}
+				if successes != 1 {
+					t.Errorf("expected 1 successful call, got %d", successes)
+				}
+				count, err := tracker.SessionCommitmentCount(ctx, sessionID)
+				if err != nil {
+					t.Fatalf("SessionCommitmentCount failed: %v", err)
+				}
+				if count != 2 {
+					t.Errorf("expected 2 commitments, got %d", count)
+				}
+			}
+		})
 	}
 }
 

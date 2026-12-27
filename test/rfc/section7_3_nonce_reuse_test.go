@@ -94,6 +94,12 @@ func TestSection7_3_NonceReuseDetection(t *testing.T) {
 				HidingNonceCommitment:  tc.hiding,
 				BindingNonceCommitment: tc.binding,
 			})
+			// A refused call records neither commitment
+			requireSessionCount(t, tracker, "session", 2)
+			if tc.name == "BindingReused" {
+				requireRecorded(t, tracker, "session", 1, fresh)
+				requireSessionCount(t, tracker, "session", 4)
+			}
 		})
 	}
 }

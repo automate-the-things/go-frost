@@ -8,6 +8,7 @@ package security
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
@@ -24,6 +25,9 @@ import (
 //   - Sessions should be cleared after successful completion to free memory
 type FrostNonceTracker struct {
 	tracker CommitmentTracker
+
+	// recordMu makes the checks and records of RecordSigningCommitments one step.
+	recordMu sync.Mutex
 }
 
 // NewFrostNonceTracker creates a new FROST nonce tracker.
@@ -42,6 +46,7 @@ func NewDefaultFrostNonceTracker() *FrostNonceTracker {
 
 // RecordSigningCommitments records both hiding and binding commitments for a participant.
 // This is called when a participant generates commitments (Round 1).
+// Both commitments are checked before the first one is recorded.
 // Returns error if any commitment was already recorded (nonce reuse detected).
 func (t *FrostNonceTracker) RecordSigningCommitments(
 	ctx context.Context,
@@ -51,7 +56,6 @@ func (t *FrostNonceTracker) RecordSigningCommitments(
 ) error {
 	now := time.Now()
 
-	// Record hiding commitment
 	hidingCommitment := CommitmentIdentifier{
 		SessionID:      sessionID,
 		ParticipantID:  fmt.Sprintf("%d-hiding", participantID),
@@ -65,13 +69,6 @@ func (t *FrostNonceTracker) RecordSigningCommitments(
 		},
 	}
 
-	if err := t.tracker.RecordCommitment(ctx, hidingCommitment); err != nil {
-		// Error is already sanitized by the tracker
-		return fmt.Errorf("hiding commitment recording failed for participant %d in session %s: %w",
-			participantID, sessionID, err)
-	}
-
-	// Record binding commitment
 	bindingCommitment := CommitmentIdentifier{
 		SessionID:      sessionID,
 		ParticipantID:  fmt.Sprintf("%d-binding", participantID),
@@ -85,13 +82,32 @@ func (t *FrostNonceTracker) RecordSigningCommitments(
 		},
 	}
 
-	if err := t.tracker.RecordCommitment(ctx, bindingCommitment); err != nil {
-		// Clean up hiding commitment if binding fails
-		// This ensures atomic commitment recording
-		_ = t.ClearParticipant(ctx, sessionID, participantID)
-		// Error is already sanitized by the tracker
+	// Errors are already sanitized by the tracker
+	hidingError := func(err error) error {
+		return fmt.Errorf("hiding commitment recording failed for participant %d in session %s: %w",
+			participantID, sessionID, err)
+	}
+	bindingError := func(err error) error {
 		return fmt.Errorf("binding commitment recording failed for participant %d in session %s: %w",
 			participantID, sessionID, err)
+	}
+
+	t.recordMu.Lock()
+	defer t.recordMu.Unlock()
+
+	// Check both commitments before the first one is recorded
+	if err := t.tracker.CheckCommitment(ctx, hidingCommitment); err != nil {
+		return hidingError(err)
+	}
+	if err := t.tracker.CheckCommitment(ctx, bindingCommitment); err != nil {
+		return bindingError(err)
+	}
+
+	if err := t.tracker.RecordCommitment(ctx, hidingCommitment); err != nil {
+		return hidingError(err)
+	}
+	if err := t.tracker.RecordCommitment(ctx, bindingCommitment); err != nil {
+		return bindingError(err)
 	}
 
 	return nil
