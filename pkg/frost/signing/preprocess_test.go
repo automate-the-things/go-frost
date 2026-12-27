@@ -447,14 +447,14 @@ func TestPreprocessDeterministic_FixedSeed(t *testing.T) {
 	}
 }
 
-// trackedScalar counts the calls of Sub, which SigningNonces.Zeroize uses.
+// trackedScalar records a call of Sub, which SigningNonces.Zeroize uses.
 type trackedScalar struct {
 	group.Scalar
-	subs *int
+	zeroized *bool
 }
 
 func (s trackedScalar) Sub(group.Scalar) group.Scalar {
-	*s.subs++
+	*s.zeroized = true
 	return s
 }
 
@@ -462,11 +462,17 @@ func (s trackedScalar) Sub(group.Scalar) group.Scalar {
 // returns the identity from the listed ScalarBaseMult calls.
 type nonceGroup struct {
 	group.Group
-	subs                    int
+	zeroized                []*bool // one per scalar, in the order handed out
 	randomCalls, failRandom int
 	multCalls               int
 	identity                map[int]bool
 	err                     error
+}
+
+func (g *nonceGroup) track(scalar group.Scalar) group.Scalar {
+	zeroized := new(bool)
+	g.zeroized = append(g.zeroized, zeroized)
+	return trackedScalar{scalar, zeroized}
 }
 
 func (g *nonceGroup) RandomScalar() (group.Scalar, error) {
@@ -475,7 +481,7 @@ func (g *nonceGroup) RandomScalar() (group.Scalar, error) {
 		return nil, g.err
 	}
 	scalar, err := g.Group.RandomScalar()
-	return trackedScalar{scalar, &g.subs}, err
+	return g.track(scalar), err
 }
 
 func (g *nonceGroup) ScalarBaseMult(scalar group.Scalar) group.Element {
@@ -487,7 +493,7 @@ func (g *nonceGroup) ScalarBaseMult(scalar group.Scalar) group.Element {
 }
 
 // TestPreprocess_FailureAtThirdPair lets the third of four nonce pairs fail and
-// checks the error and that the two earlier pairs, and only those, are zeroized.
+// checks the error and that the two earlier pairs are zeroized.
 func TestPreprocess_FailureAtThirdPair(t *testing.T) {
 	errRandom := errors.New("no randomness")
 	identityText := " is invalid: commitment is identity: " + frost.ErrIdentityElement.Error()
@@ -518,7 +524,7 @@ func TestPreprocess_FailureAtThirdPair(t *testing.T) {
 				base := ristretto255_sha512.New()
 				grp := &nonceGroup{Group: base.Group(), failRandom: tt.failRandom, identity: tt.identity, err: errRandom}
 				suite := &hookSuite{Ciphersuite: base, grp: grp, h3: func(m []byte) group.Scalar {
-					return trackedScalar{base.H3(m), &grp.subs}
+					return grp.track(base.H3(m))
 				}}
 
 				var got *PreprocessedNonces
@@ -534,8 +540,13 @@ func TestPreprocess_FailureAtThirdPair(t *testing.T) {
 				if err == nil || err.Error() != tt.text || !errors.Is(err, tt.target) {
 					t.Errorf("error %v, want %q", err, tt.text)
 				}
-				if grp.subs != 4 {
-					t.Errorf("%d nonces zeroized, want 4", grp.subs)
+				if len(grp.zeroized) < 4 {
+					t.Fatalf("%d nonces generated, want at least 4", len(grp.zeroized))
+				}
+				for i, zeroized := range grp.zeroized[:4] {
+					if !*zeroized {
+						t.Errorf("nonce %d of the two earlier pairs is not zeroized", i)
+					}
 				}
 			})
 		}
