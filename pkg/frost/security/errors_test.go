@@ -511,6 +511,78 @@ func TestErrorSanitizer_RealWorldExamples(t *testing.T) {
 	}
 }
 
+// TestErrorIdentity pins errors.Is and errors.As for every sentinel, on its own
+// and through each method of ErrorSanitizer. Sanitizing keeps three sentinels
+// and drops the others, and it drops the type of the error it is given.
+func TestErrorIdentity(t *testing.T) {
+	sentinels := []struct {
+		name string
+		err  error
+		kept bool
+	}{
+		{"ErrCommitmentReused", ErrCommitmentReused, true},
+		{"ErrInvalidSession", ErrInvalidSession, false},
+		{"ErrSessionExpired", ErrSessionExpired, false},
+		{"ErrParticipantNotFound", ErrParticipantNotFound, false},
+		{"ErrInvalidCommitmentData", ErrInvalidCommitmentData, false},
+		{"ErrMessageTooLarge", ErrMessageTooLarge, false},
+		{"ErrMessageValidationFailed", ErrMessageValidationFailed, true},
+		{"ErrAuthenticationFailed", ErrAuthenticationFailed, true},
+		{"ErrParticipantExcluded", ErrParticipantExcluded, false},
+	}
+	configs := []struct {
+		name     string
+		config   ErrorSanitizerConfig
+		disabled bool
+	}{
+		{"production", DefaultProductionErrorConfig(), false},
+		{"development", DefaultDevelopmentErrorConfig(), false},
+		{"disabled", ErrorSanitizerConfig{Mode: ErrorSanitizationDisabled}, true},
+	}
+	methods := []struct {
+		name string
+		call func(*ErrorSanitizer, error) error
+	}{
+		{"Sanitize", func(s *ErrorSanitizer, err error) error { return s.Sanitize(err) }},
+		{"SanitizeCommitmentError", func(s *ErrorSanitizer, err error) error {
+			return s.SanitizeCommitmentError("session-1", 1, err)
+		}},
+		{"SanitizeVerificationError", func(s *ErrorSanitizer, err error) error {
+			return s.SanitizeVerificationError("op", err)
+		}},
+	}
+
+	for _, sentinel := range sentinels {
+		t.Run(sentinel.name, func(t *testing.T) {
+			for _, target := range sentinels {
+				want := target.name == sentinel.name
+				if got := errors.Is(sentinel.err, target.err); got != want {
+					t.Errorf("errors.Is(err, %s) = %v, want %v", target.name, got, want)
+				}
+			}
+		})
+
+		for _, c := range configs {
+			for _, m := range methods {
+				t.Run(sentinel.name+"/"+c.name+"/"+m.name, func(t *testing.T) {
+					input := frost.NewParameterError("p", "reason", sentinel.err)
+					err := m.call(NewErrorSanitizer(c.config), input)
+					for _, target := range sentinels {
+						want := target.name == sentinel.name && (sentinel.kept || c.disabled)
+						if got := errors.Is(err, target.err); got != want {
+							t.Errorf("errors.Is(err, %s) = %v, want %v", target.name, got, want)
+						}
+					}
+					var paramErr *frost.ParameterError
+					if got := errors.As(err, &paramErr); got != c.disabled {
+						t.Errorf("errors.As(err, *frost.ParameterError) = %v, want %v", got, c.disabled)
+					}
+				})
+			}
+		}
+	}
+}
+
 // Benchmark tests to ensure sanitization doesn't have excessive overhead
 func BenchmarkErrorSanitizer_Production(b *testing.B) {
 	sanitizer := NewErrorSanitizer(DefaultProductionErrorConfig())

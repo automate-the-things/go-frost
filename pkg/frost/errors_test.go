@@ -728,3 +728,101 @@ func TestGetCulprits(t *testing.T) {
 		}
 	})
 }
+
+// TestErrorIdentity pins errors.Is for every sentinel: it matches itself,
+// directly and through each error type of the package, and no other sentinel.
+func TestErrorIdentity(t *testing.T) {
+	sentinels := []struct {
+		name string
+		err  error
+	}{
+		{"ErrInvalidParameters", ErrInvalidParameters},
+		{"ErrInvalidParticipant", ErrInvalidParticipant},
+		{"ErrInvalidCommitment", ErrInvalidCommitment},
+		{"ErrInvalidSignatureShare", ErrInvalidSignatureShare},
+		{"ErrInvalidSignature", ErrInvalidSignature},
+		{"ErrInvalidThreshold", ErrInvalidThreshold},
+		{"ErrInsufficientParticipants", ErrInsufficientParticipants},
+		{"ErrDuplicateParticipant", ErrDuplicateParticipant},
+		{"ErrInvalidKeyShare", ErrInvalidKeyShare},
+		{"ErrInvalidPolynomial", ErrInvalidPolynomial},
+		{"ErrDeserializationFailed", ErrDeserializationFailed},
+		{"ErrSerializationFailed", ErrSerializationFailed},
+		{"ErrIdentityElement", ErrIdentityElement},
+		{"ErrZeroScalar", ErrZeroScalar},
+		{"ErrInvalidNonce", ErrInvalidNonce},
+		{"ErrInvalidBindingFactor", ErrInvalidBindingFactor},
+		{"ErrInvalidGroupCommitment", ErrInvalidGroupCommitment},
+		{"ErrInvalidChallenge", ErrInvalidChallenge},
+		{"ErrUnsortedCommitments", ErrUnsortedCommitments},
+		{"ErrEmptyCommitmentList", ErrEmptyCommitmentList},
+		{"ErrInvalidConfiguration", ErrInvalidConfiguration},
+	}
+	wrappers := []struct {
+		name string
+		wrap func(error) error
+	}{
+		{"direct", func(err error) error { return err }},
+		{"ParameterError", func(err error) error { return NewParameterError("p", "reason", err) }},
+		{"ParticipantError", func(err error) error { return NewParticipantError(1, "reason", err) }},
+		{"VerificationError", func(err error) error { return NewVerificationError("op", "reason", err) }},
+		{"SignatureShareError", func(err error) error { return NewSignatureShareError([]Identifier{1}, "reason", err) }},
+		{"ProofOfKnowledgeError", func(err error) error { return NewProofOfKnowledgeError(1, "reason", err) }},
+		{"SecretShareError", func(err error) error { return NewSecretShareError(1, "reason", err) }},
+	}
+
+	for _, w := range wrappers {
+		for _, s := range sentinels {
+			t.Run(w.name+"/"+s.name, func(t *testing.T) {
+				err := w.wrap(s.err)
+				for _, target := range sentinels {
+					want := target.name == s.name
+					if got := errors.Is(err, target.err); got != want {
+						t.Errorf("errors.Is(err, %s) = %v, want %v", target.name, got, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestErrorTypeIdentity pins errors.As for every error type of the package and
+// for a bare sentinel, which matches none of them.
+func TestErrorTypeIdentity(t *testing.T) {
+	targets := []struct {
+		name string
+		as   func(error) bool
+	}{
+		{"ParameterError", func(err error) bool { var e *ParameterError; return errors.As(err, &e) }},
+		{"ParticipantError", func(err error) bool { var e *ParticipantError; return errors.As(err, &e) }},
+		{"VerificationError", func(err error) bool { var e *VerificationError; return errors.As(err, &e) }},
+		{"SignatureShareError", func(err error) bool { var e *SignatureShareError; return errors.As(err, &e) }},
+		{"ProofOfKnowledgeError", func(err error) bool { var e *ProofOfKnowledgeError; return errors.As(err, &e) }},
+		{"SecretShareError", func(err error) bool { var e *SecretShareError; return errors.As(err, &e) }},
+		{"CulpritError", func(err error) bool { var e CulpritError; return errors.As(err, &e) }},
+	}
+	tests := []struct {
+		name    string
+		err     error
+		culprit bool
+	}{
+		{"sentinel", ErrInvalidThreshold, false},
+		{"ParameterError", NewParameterError("p", "reason", ErrInvalidParameters), false},
+		{"ParticipantError", NewParticipantError(1, "reason", ErrInvalidParticipant), true},
+		{"VerificationError", NewVerificationError("op", "reason", ErrInvalidSignature), false},
+		{"SignatureShareError", NewSignatureShareError([]Identifier{1}, "reason", ErrInvalidSignatureShare), true},
+		{"ProofOfKnowledgeError", NewProofOfKnowledgeError(1, "reason", ErrInvalidCommitment), true},
+		{"SecretShareError", NewSecretShareError(1, "reason", ErrInvalidKeyShare), true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, target := range targets {
+				want := target.name == tt.name || (target.name == "CulpritError" && tt.culprit)
+				if got := target.as(tt.err); got != want {
+					t.Errorf("errors.As(err, %s) = %v, want %v", target.name, got, want)
+				}
+			}
+		})
+	}
+}
