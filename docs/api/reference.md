@@ -1,6 +1,6 @@
 # API Reference
 
-> **Status: NORMATIVE** · Scope: go-frost public API · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: go-frost public API · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 The exported API of go-frost, grouped by package. Import paths start with
@@ -828,8 +828,9 @@ func NewCoordinatorWithAuthenticator(suite ciphersuite.Ciphersuite, participants
 func NewCoordinatorWithSecurity(suite ciphersuite.Ciphersuite, participants map[frost.Identifier]Participant, aggregator Aggregator, groupPublicKey group.Element, authenticator security.ParticipantAuthenticator, reputationTracker security.ReputationTracker) Coordinator
 ```
 
-Drives both rounds over `Participant` values in one process. Run one signing
-session at a time per coordinator. `Sign` needs a group public key, so a
+Drives both rounds over `Participant` values in one process. Call
+`RequestCommitments` before `RequestSignatureShares`; `Sign` calls both. Run one
+signing session at a time per coordinator. `Sign` needs a group public key, so a
 coordinator from `NewCoordinator` returns `ErrInvalidParameters`. `Sign` uses
 `Aggregator.Aggregate`: verify its result.
 
@@ -976,8 +977,8 @@ func RerandomizedAggregate(
 
 | Function | Counterpart |
 |---|---|
-| `NewRerandomizedParticipant(keyPackage, params, suite)` | `NewParticipant`; has `RoundOne` and `RoundTwo` |
-| `NewRerandomizedAggregator(suite, minSigners, params)` | `NewAggregator`; has `Aggregate`, `Verify` and `GetRandomizedPublicKey` |
+| `NewRerandomizedParticipant(keyPackage, params, suite)` | `NewParticipant`; returns a `*RerandomizedParticipant` with `RoundOne` and `RoundTwo` |
+| `NewRerandomizedAggregator(suite, minSigners, params)` | `NewAggregator`; returns a `*RerandomizedAggregator` with `Aggregate`, `Verify` and `GetRandomizedPublicKey` |
 | `RerandomizedSign` | `Sign` |
 | `RerandomizedAggregate` | `Aggregate` |
 | `RerandomizedVerify(msg, signature, params, suite)` | `VerifySignature` |
@@ -1306,10 +1307,10 @@ func SanitizeError(err error) error
 
 Removes details from an error before it leaves the process. `ErrorSanitizer` has
 `Sanitize`, `SanitizeCommitmentError` and `SanitizeVerificationError`.
-`ErrorSanitizerConfig` has `Mode`, `AllowParticipantID` and `AllowSessionID`; the
-modes are `ErrorSanitizationProduction`, `ErrorSanitizationDevelopment` and
-`ErrorSanitizationDisabled`. Call `frost.GetCulprits` on the original error first.
-See [Error sanitization](../error-sanitization/user.md).
+`ErrorSanitizerConfig` has `Mode`, `AllowParticipantID` and `AllowSessionID`. `Mode`
+has the type `ErrorSanitizationMode`, with the values `ErrorSanitizationProduction`,
+`ErrorSanitizationDevelopment` and `ErrorSanitizationDisabled`. Call
+`frost.GetCulprits` on the original error first. See [Error sanitization](../error-sanitization/user.md).
 
 ### SecurityConfig
 
@@ -1416,7 +1417,7 @@ func (m *MemoryBackend) Take(key string) ([]byte, time.Time, error)
 
 `Take` removes an entry and returns its data without copying it, with the time the
 entry expires. The zero time means it does not expire. An entry with no data stays
-in place and returns an empty slice. A missing or expired key gives
+in place, and `Take` returns a nil slice and no error. A missing or expired key gives
 `ErrNotFound`, an empty key `ErrInvalidKey`, and a closed backend
 `ErrStorageClosed`.
 
