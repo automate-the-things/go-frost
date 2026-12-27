@@ -230,60 +230,128 @@ pinned staticcheck honnef.co/go/tools/cmd/staticcheck v0.8.2
 # shellcheck disable=SC2016 # Literal recipe text.
 pins+=('$m@$V')
 
-# unlisted_installs <makefile>: prints each <module>@<version> that the makefile, or a makefile it includes, gives to
-# go install, get or run and that is not in pins. Make expands their whole text, so variables and called definitions
-# are resolved.
-unlisted_installs() {
-  local probe="$work/probe.mk" text file
-  local included=()
+# unlisted_installs <directory> <makefile>: runs make in the directory and prints each <module>@<version> that go install,
+# get or run is given and that is not in pins. It looks in two places:
+# - the text of the makefile and of every makefile it includes, expanded by make, which also covers a branch or a
+#   definition that no target reaches;
+# - the commands make prints for each target on its own, because a target's variables also apply to its prerequisites.
+# The makefile and its includes are named relative to the directory: a makefile name cannot hold a space.
+unlisted_installs() (
+  probe="$work/probe.mk"
+  included=()
+  cd "$1" || exit 1
   # MAKEFILE_LIST names the makefile, then every makefile it includes at any depth, then the probe.
   # shellcheck disable=SC2016 # Makefile text.
   echo '$(info makefiles:$(MAKEFILE_LIST))' >"${probe:?}"
-  text="$("$make_bin" -n --no-print-directory -C "$repo_root" -f "$1" -f "$probe" help)" || return 1
+  text="$("$make_bin" -n --no-print-directory -f "$2" -f "$probe" help)" || exit 1
   text="$(sed -n 's/^makefiles: *//p' <<<"$text")"
-  text="${text#"$1"}"
+  text="${text#"$2"}"
   read -ra included <<<"${text%"$probe"}"
   {
     echo 'define MAKEFILE_TEXT'
-    for file in "$1" ${included[@]+"${included[@]}"}; do
-      [[ "$file" = /* ]] || file="$repo_root/$file"
-      sed -e ':a' -e '/\\$/{N;s/\\\n/ /;ba' -e '}' "$file" | sed '/^[[:space:]]*#/d' || return 1
+    for file in "$2" ${included[@]+"${included[@]}"}; do
+      join_lines <"$file" | sed '/^[[:space:]]*#/d' || exit 1
       echo
     done
     # shellcheck disable=SC2016 # Makefile text.
     printf 'endef\n$(info $(MAKEFILE_TEXT))\n'
   } >"${probe:?}"
-  text="$("$make_bin" -n --no-print-directory -C "$repo_root" -f "$1" -f "$probe" help)" || return 1
+  text="$("$make_bin" -n --no-print-directory -f "$2" -f "$probe" help)" || exit 1
+  names="$(target_names "$2")" || exit 1
+  while IFS= read -r name; do
+    # -B: a target that is up to date prints its commands too.
+    commands="$("$make_bin" -nB --no-print-directory -f "$2" "$name" </dev/null)" || exit 1
+    text+=$'\n'"$(join_lines <<<"$commands")"
+  done <<<"$names"
   { grep -oE '\bgo +(install|get|run) [^;&|]*' <<<"$text" || true; } | tr -d "\"'" |
-    { grep -oE '[^[:space:]]+@[^[:space:]]*' || true; } | { grep -vxF -f <(printf '%s\n' "${pins[@]}") || true; }
+    { grep -oE '[^[:space:]]+@[^[:space:]]*' || true; } | { grep -vxF -f <(printf '%s\n' "${pins[@]}") || true; } |
+    LC_ALL=C sort -u
+)
+
+# join_lines: copies stdin and joins each line that ends in a backslash with the next one.
+join_lines() {
+  sed -e ':a' -e '/\\$/{N;s/\\\n/ /;ba' -e '}'
 }
 
-# expect_unlisted <description> <makefile> <expected output>
+# target_names <makefile>: prints every target make knows in the current directory. A pattern rule gives one target, with
+# the stem "any".
+target_names() {
+  local database
+  database="$(LC_ALL=C "$make_bin" -rnp --no-print-directory -f "$1" help)" || return 1
+  awk '
+    /^# (Implicit Rules|Files)$/ { rules = 1; next }
+    /^# (Variables|Directories|Pattern-specific Variable Values|VPATH Search Paths)$/ { rules = 0 }
+    rules && /^[^#\t :=][^:=]*:/ && previous != "# Not a target:" {
+      sub(/:.*/, "")
+      count = split($0, names, " ")
+      for (i = 1; i <= count; i++) {
+        if (names[i] ~ /^\.[A-Z_]+$/) continue
+        gsub(/%/, "any", names[i])
+        print names[i]
+      }
+    }
+    { previous = $0 }
+  ' <<<"$database" | sort -u
+}
+
+# expect_unlisted <description> <directory> <makefile> <expected output>
 expect_unlisted() {
   local got
-  got="$(unlisted_installs "$2")" || got='make failed'
-  if [ "$got" = "$3" ]; then
+  got="$(unlisted_installs "$2" "$3")" || got='make failed'
+  if [ "$got" = "$4" ]; then
     echo "ok: $1"
   else
-    echo "FAIL: $1: installs outside the pinned list: '$got', want '$3'" >&2
+    echo "FAIL: $1: installs outside the pinned list: '$got', want '$4'" >&2
     failures=$((failures + 1))
   fi
 }
 
-expect_unlisted 'every install of the Makefile is pinned' "$repo_root/Makefile" ''
-cp "$repo_root/Makefile" "$work/added.mk"
-# shellcheck disable=SC2016 # Makefile text.
-printf '\nX_VERSION := latest\nadded:\n\t@go install \\\n\t  example.com/x@$(X_VERSION)\n\t$(GOCMD) run example.com/y@$(X_VERSION) .\n' \
-  >>"${work:?}/added.mk"
-expect_unlisted 'an added tool at latest is named' "$work/added.mk" $'example.com/x@latest\nexample.com/y@latest'
+expect_unlisted 'every install of the Makefile is pinned' "$repo_root" Makefile ''
 
-cp "$repo_root/Makefile" "$work/including.mk"
-printf '\ninclude %s\n' "$work/included.mk" >>"${work:?}/including.mk"
-printf 'included:\n\t@go install example.com/x@latest\ninclude %s\n' "$work/nested.mk" >"${work:?}/included.mk"
+# unlisted_cases <directory for temporary files>: each case adds makefile text to a copy of the Makefile, or to a small
+# makefile with a pinned lint target, which has fewer targets to run.
 # shellcheck disable=SC2016 # Makefile text.
-printf 'Y_VERSION := latest\nnested:\n\t@go install example.com/y@$(Y_VERSION)\n' >"${work:?}/nested.mk"
-expect_unlisted 'a tool at latest in an included makefile is named' "$work/including.mk" \
-  $'example.com/x@latest\nexample.com/y@latest'
+unlisted_cases() {
+  local TMPDIR="$1" dir golangci_lint=github.com/golangci/golangci-lint/v2/cmd/golangci-lint
+  export TMPDIR
+  mkdir -p "$TMPDIR"
+  local work
+  work="$(mktemp -d)"
+  dir="$work/makefiles"
+  mkdir "$dir"
+  cp -R "$repo_root/make" "$dir/make"
+  printf 'GOCMD=go\nGOLANGCI_LINT_VERSION := %s\nhelp:\n\t@echo help\nlint:\n\t@go install %s@$(GOLANGCI_LINT_VERSION)\n' \
+    "$(ci_version GOLANGCI_LINT_VERSION)" "$golangci_lint" >"${dir:?}/small.mk"
+  expect_unlisted "a small makefile with a pinned tool passes (${1##*/})" "$dir" small.mk ''
+
+  cp "$dir/small.mk" "$dir/added.mk"
+  printf '\nX_VERSION := latest\nadded:\n\t@go install \\\n\t  example.com/x@$(X_VERSION)\n\t$(GOCMD) run example.com/y@$(X_VERSION) .\n' \
+    >>"${dir:?}/added.mk"
+  expect_unlisted "an added tool at latest is named (${1##*/})" "$dir" added.mk $'example.com/x@latest\nexample.com/y@latest'
+
+  cp "$dir/small.mk" "$dir/including.mk"
+  printf '\ninclude included.mk\n' >>"${dir:?}/including.mk"
+  printf 'included:\n\t@go install example.com/x@latest\ninclude nested.mk\n' >"${dir:?}/included.mk"
+  printf 'Y_VERSION := latest\nnested:\n\t@go install example.com/y@$(Y_VERSION)\n' >"${dir:?}/nested.mk"
+  expect_unlisted "a tool at latest in an included makefile is named (${1##*/})" "$dir" including.mk \
+    $'example.com/x@latest\nexample.com/y@latest'
+
+  cp "$repo_root/Makefile" "$dir/inherited.mk"
+  printf '\nextra-lint: GOLANGCI_LINT_VERSION := latest\nextra-lint: lint\n' >>"${dir:?}/inherited.mk"
+  expect_unlisted "a version a target gives its prerequisite is named (${1##*/})" "$dir" inherited.mk "$golangci_lint@latest"
+
+  cp "$dir/small.mk" "$dir/pattern.mk"
+  printf '\nextra-%%: GOLANGCI_LINT_VERSION := latest\nextra-%%: lint\n\t@echo $*\n' >>"${dir:?}/pattern.mk"
+  expect_unlisted "a version a pattern rule gives its prerequisite is named (${1##*/})" "$dir" pattern.mk "$golangci_lint@latest"
+
+  cp "$dir/small.mk" "$dir/existing.mk"
+  printf '\nmake: GOLANGCI_LINT_VERSION := latest\nmake:\n\t@go install %s@$(GOLANGCI_LINT_VERSION)\n' "$golangci_lint" \
+    >>"${dir:?}/existing.mk"
+  expect_unlisted "a version for a target that is up to date is named (${1##*/})" "$dir" existing.mk "$golangci_lint@latest"
+}
+
+unlisted_cases "$work/plain"
+unlisted_cases "$work/with space"
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed" >&2
