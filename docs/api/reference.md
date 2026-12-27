@@ -380,6 +380,12 @@ type Ciphersuite interface {
 | `Hash` | The hash function without domain separation | Bytes |
 | `HashToCurve` | Mapping bytes to a group element | Element |
 
+`H4`, `H5` and `Hash` return 64 bytes for Ed25519 and ristretto255, 114 bytes for
+Ed448, and 32 bytes for P-256 and secp256k1.
+
+`VerifySignature` takes the signature as `R` followed by `z`, each in the fixed
+length of the group. It returns nil when the signature is valid.
+
 ### Suite Packages
 
 Each package below `pkg/frost/ciphersuite` has a `New()` constructor.
@@ -401,11 +407,11 @@ Package `pkg/frost/ciphersuite/suites`.
 
 | Function | Description |
 |---|---|
-| `Parse(name string) (ciphersuite.CiphersuiteID, error)` | Accepts the identifier, the short name or `<group>-<hash>`, in any case. An empty name gives `Default()` |
-| `Get(id ciphersuite.CiphersuiteID) (ciphersuite.Ciphersuite, error)` | Returns the suite |
+| `Parse(name string) (ciphersuite.CiphersuiteID, error)` | Accepts the identifier, the short name or `<group>-<hash>`, in any case. Ignores spaces around the name. An empty name gives `Default()` |
+| `Get(id ciphersuite.CiphersuiteID) (ciphersuite.Ciphersuite, error)` | Returns a new instance of the suite. Takes the exact identifier; for other names use `ByName` |
 | `ByName(name string) (ciphersuite.Ciphersuite, error)` | `Parse`, then `Get` |
 | `List() []ciphersuite.CiphersuiteID` | All suites |
-| `ShortName(id ciphersuite.CiphersuiteID) string` | For example `ristretto255` |
+| `ShortName(id ciphersuite.CiphersuiteID) string` | For example `ristretto255`. Returns an unknown identifier unchanged |
 | `Default() ciphersuite.CiphersuiteID` | ristretto255, or P-256 when the Go FIPS 140-3 module is active |
 | `FIPSSelectable(id ciphersuite.CiphersuiteID) bool` | True for P-256 only |
 
@@ -512,6 +518,15 @@ type Element interface {
 Scalar multiplication is `Group.ScalarMult`. Compare secret scalars with `Equal`,
 not with `Compare`.
 
+Operations return a new value and leave their operands unchanged. Only `Zeroize`
+changes its scalar. Every argument must be non-nil and come from the same group;
+other values cause a panic.
+
+`NewScalar` returns zero and `NewElement` returns the identity. `Inv` of zero
+returns `frost.ErrZeroScalar`. `Order` and `Scalar.Bytes` use the byte order that
+`ByteOrder` returns. `Cofactor` is 8 for Ed25519, 4 for Ed448 and 1 for the other
+groups.
+
 Each implementation package has a `NewGroup()` constructor and the constants
 `ScalarSize` and `ElementSize`, in bytes.
 
@@ -549,6 +564,10 @@ func NewScalarFromNat(nat *bigmod.Nat) *Scalar
 func NewElement(point *secp.Point) *Element
 func NewScalar(value *secp.Scalar) *Scalar
 ```
+
+The pointer you pass is kept, not copied, so do not change the value afterwards.
+`NewScalar` and `NewScalarFromBytes` of `ed448` and `NewScalarFromBigInt` of `p256`
+do copy it.
 
 Pass a valid point of the group to `NewElement`. For bytes from another party,
 use `Group.DeserializeElement` and `Group.DeserializeScalar` instead.
@@ -989,11 +1008,16 @@ func RerandomizedAggregate(
 | Function | Counterpart |
 |---|---|
 | `NewRerandomizedParticipant(keyPackage, params, suite)` | `NewParticipant`; returns a `*RerandomizedParticipant` with `RoundOne` and `RoundTwo` |
-| `NewRerandomizedAggregator(suite, minSigners, params)` | `NewAggregator`; returns a `*RerandomizedAggregator` with `Aggregate`, `Verify` and `GetRandomizedPublicKey` |
+| `NewRerandomizedAggregator(suite, minSigners, params)` | `NewAggregator`; returns a `*RerandomizedAggregator` with `Aggregate`, `Verify` and `GetRandomizedPublicKey`. Its `Aggregate(commitmentList, msg, signatureShares, verificationShares)` works like `AggregateWithVerification` |
 | `RerandomizedSign` | `Sign` |
 | `RerandomizedAggregate` | `Aggregate` |
 | `RerandomizedVerify(msg, signature, params, suite)` | `VerifySignature` |
-| `RandomizeKeyPackage(keyPackage, params, suite)` | Returns the randomized key package |
+| `RandomizeKeyPackage(keyPackage, params, suite)` | None; returns a randomized copy of the key package |
+
+`NewRandomizedParams` uses the scalar you pass as the randomizer.
+`ComputeRandomizer` derives the randomizer from `randomness`, the commitment list
+and the message. The same inputs, with the list in the same order, give the same
+parameters. `randomness` and `params` must not be nil.
 
 All signers need the same `RandomizedParams`. Pass the original key packages and
 verification keys to the functions that take `params`; they apply the randomizer.
@@ -1049,6 +1073,17 @@ type CommitmentListEncoder interface {
 
 `RandomBytesSize` is 32, the number of random bytes that go into a nonce.
 
+`PolynomialHelper.Generate` returns `degree + 1` coefficients, so a threshold of `t`
+needs degree `t - 1`. `Evaluate` returns zero for a polynomial without
+coefficients. In `DeriveInterpolatingValue`, `xi` must be one of `xCoords`, and
+`xCoords` must not contain duplicates; otherwise it returns
+`ErrInvalidParameters`.
+
+Pass commitment lists sorted by identifier, with both commitments set in each
+entry. `Encode` returns an empty slice for an empty list; the two `Compute` methods
+that take a list return `ErrEmptyCommitmentList`. `GetBindingFactor` returns the
+scalar in the list, not a copy.
+
 ## Serialization
 
 Package `pkg/frost/serialization`. A versioned byte format for values that travel
@@ -1101,7 +1136,8 @@ the header alone. The `DataType` constants are `DataTypeUnknown`,
 `DataTypeSignatureShare`.
 
 Errors: `ErrInvalidHeader`, `ErrVersionMismatch`, `ErrCiphersuiteMismatch`,
-`ErrDataTypeMismatch` and `ErrInvalidData`.
+`ErrDataTypeMismatch` and `ErrInvalidData`. An error from the group's own encoding
+or decoding is returned unchanged and matches none of these.
 
 ## Keystore
 
@@ -1140,7 +1176,7 @@ The file backend does not encrypt. Put its directory on an encrypted volume. Aft
 | `MemoryStorage` | The in-memory `StorageBackend` that `NewMemoryStorage` returns; its data is lost when the process ends |
 | `Config` | `Group`, `Storage` and `Tags` for `NewKeychainStore` |
 | `StorageBackend` | `Put`, `Get`, `Delete`, `Exists`, `List`, `Close`, and `PutSecret` and `GetSecret` for `*secmem.SecretBytes` |
-| `PutOptions` | `Permissions`, `Metadata`, `TTL`; `DefaultPutOptions()` uses mode `0600` |
+| `PutOptions` | `Permissions`, `Metadata`, and `TTL` in seconds; `DefaultPutOptions()` uses mode `0600` and no expiry. The file backend ignores `Metadata` and `TTL` |
 | `KeyMetadata` | `KeyID`, `GroupID`, `MinSigners`, `MaxSigners`, `CreatedAt`, `UpdatedAt`, `Tags` |
 | `GroupPublicKeyEntry` | `GroupID`, `PublicKey`, `MinSigners`, `MaxSigners`, `CreatedAt` |
 | `StoredKeyPackage` | The stored form of a key package, from `FromKeyPackage`; `Seal`, `OpenStoredKeyPackage` and `ToKeyPackage` convert it |
@@ -1164,7 +1200,9 @@ sentinels are `ErrNotFound`, `ErrAlreadyExists`, `ErrInvalidIdentifier`,
 `ErrDeserializeScalar`, `ErrSerializeElement`, `ErrDeserializeElement`,
 `ErrMarshalJSON`, `ErrUnmarshalJSON`, `ErrStorageBackend`, `ErrInvalidKeyPackage`,
 `ErrInvalidMetadata`, `ErrMissingSecretShare`, `ErrProtectedMemory` and
-`ErrPlaintextSerialization`.
+`ErrPlaintextSerialization`. When the keystore adds a cause, it returns a new
+`*KeystoreError`, and `errors.Is` does not match the sentinel. Extract the error with
+`errors.As` and compare its `Op` with the sentinel's.
 
 ## Security
 
@@ -1360,7 +1398,7 @@ use. It holds byte slices; it cannot hold a `group.Scalar`. See
 |---|---|
 | `Init()`, `Purge()` | Call at the start and the end of the process |
 | `NewSecretBytes(data []byte) *SecretBytes` | Seals `data` and overwrites the slice; nil for empty input |
-| `NewSecret(size int, fill func(dst []byte) (int, error)) (*SecretBytes, error)` | Lets `fill` write the secret directly into protected memory |
+| `NewSecret(size int, fill func(dst []byte) (int, error)) (*SecretBytes, error)` | Lets `fill` write the secret directly into protected memory. `fill` returns the number of bytes it wrote, which becomes the size of the secret |
 | `WithSecret(secret *SecretBytes, fn func([]byte) error) error` | Opens the secret for the duration of `fn` |
 | `Clone(s *SecretBytes) (*SecretBytes, error)` | Copies a secret |
 | `ZeroBytes(b []byte)` | Overwrites a slice with zeros |
@@ -1389,10 +1427,12 @@ func NewMultiSigner() *MultiSigner
 
 `FromCryptoSigner` wraps a key held elsewhere, for example in an HSM.
 `Ed25519Signer` is the type behind the first two constructors; call its `Destroy`
-method when you are finished. Its `PrivateKey` method is deprecated.
+method when you are finished. Its `PrivateKey` method is deprecated. Neither method
+is part of `Signer`, so both need a type assertion to `*signer.Ed25519Signer`.
 
 `MultiSigner` maps participant numbers to signers: `AddSigner`, `GetSigner`,
-`HasSigner`, `RemoveSigner`, `PublicKeys` and `Ed25519PublicKeys`.
+`HasSigner`, `RemoveSigner`, `PublicKeys` and `Ed25519PublicKeys`. `GetSigner`
+returns nil for a number that has no signer.
 
 ## Storage
 
@@ -1418,6 +1458,10 @@ func DefaultOptions() *Options
 only `Permissions`, and the memory backend uses only `TTL` and `Metadata`. Errors:
 `ErrNotFound`, `ErrAlreadyExists`, `ErrInvalidKey`, `ErrPermissionDenied` and
 `ErrStorageClosed`.
+
+`Put` replaces an existing value. `Get` returns a copy. `List` returns the keys that
+start with `prefix`, or every key when it is empty; do not rely on the order. Both
+backends are safe for concurrent use.
 
 `NewFileBackend` returns a `*FileBackend` and `NewMemoryBackend` a
 `*MemoryBackend`, both as a `Backend`. `MemoryBackend` has one more method, which
