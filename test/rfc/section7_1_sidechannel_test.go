@@ -1,4 +1,4 @@
-// RFC 9591 Section 7.1 side-channel tests: Welch's t-test, |t| < 5.0 over 2000 samples, on scalar multiplication, nonce generation, share verification and hashing.
+// RFC 9591 Section 7.1 side-channel tests: Welch's t-test with minSampleSize measurements per input class. Scalar multiplication, nonce generation, share verification and equality are checked against tTestThreshold; hashing is only logged.
 package rfc_test
 
 import (
@@ -18,10 +18,10 @@ import (
 
 const (
 	// Statistical parameters for timing analysis
-	minSampleSize     = 2000 // Minimum measurements per input class
+	minSampleSize     = 2000 // Measurements per input class
 	tTestThreshold    = 5.0  // t-statistic threshold (p < 0.0000006)
 	warmupIterations  = 200  // Warmup iterations to stabilize cache/CPU
-	benchmarkDuration = 3    // Seconds per benchmark run
+	benchmarkDuration = 3    // Not used by the tests or benchmarks
 )
 
 // timingSample represents a collection of timing measurements
@@ -42,7 +42,7 @@ func (ts *timingSample) mean() float64 {
 	return sum / float64(len(ts.measurements))
 }
 
-// variance calculates the variance of timing measurements
+// variance calculates the population variance (divisor n) of timing measurements
 func (ts *timingSample) variance() float64 {
 	if len(ts.measurements) == 0 {
 		return 0
@@ -56,14 +56,15 @@ func (ts *timingSample) variance() float64 {
 	return sum / float64(len(ts.measurements))
 }
 
-// stdDev calculates the standard deviation
+// stdDev calculates the population standard deviation
 func (ts *timingSample) stdDev() float64 {
 	return math.Sqrt(ts.variance())
 }
 
 // welchTTest performs Welch's t-test between two samples
 // Returns the t-statistic. Higher absolute values indicate more likely difference.
-// Threshold: |t| < 4.5 indicates no significant timing difference (p < 0.00001)
+// It returns 0 if a sample has fewer than 2 measurements or both variances are 0.
+// The tests compare |t| with tTestThreshold.
 func welchTTest(s1, s2 *timingSample) float64 {
 	n1 := float64(len(s1.measurements))
 	n2 := float64(len(s2.measurements))
@@ -86,7 +87,7 @@ func welchTTest(s1, s2 *timingSample) float64 {
 	return (mean1 - mean2) / denominator
 }
 
-// TestScalarMultiplicationTiming checks scalar multiplication timing across low, high and random Hamming weight scalars.
+// TestScalarMultiplicationTiming compares the timing of ScalarMult, with the generator as the element, across three independent samples of random scalars.
 func TestScalarMultiplicationTiming(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping intensive timing test in -short mode")
@@ -98,90 +99,81 @@ func TestScalarMultiplicationTiming(t *testing.T) {
 	// Generate test element
 	baseElement := grp.Generator()
 
-	// Generate different scalar classes
-	smallScalars := make([]group.Scalar, minSampleSize)
-	largeScalars := make([]group.Scalar, minSampleSize)
-	randomScalars := make([]group.Scalar, minSampleSize)
+	// Generate independent samples of random scalars
+	scalarsA := make([]group.Scalar, minSampleSize)
+	scalarsB := make([]group.Scalar, minSampleSize)
+	scalarsC := make([]group.Scalar, minSampleSize)
 
 	for i := 0; i < minSampleSize; i++ {
-		// All scalars are generated uniformly - we're testing timing independence
-		// regardless of scalar value. The ristretto255 library should provide
-		// constant-time operations for all valid scalars.
-		s, err := grp.RandomScalar()
+		// All three samples are drawn with RandomScalar. The ristretto255 library
+		// should provide constant-time operations for all valid scalars.
+		a, err := grp.RandomScalar()
 		if err != nil {
 			t.Fatalf("Failed to create scalar: %v", err)
 		}
-		smallScalars[i] = s
+		scalarsA[i] = a
 
-		l, err := grp.RandomScalar()
+		b, err := grp.RandomScalar()
 		if err != nil {
 			t.Fatalf("Failed to create scalar: %v", err)
 		}
-		largeScalars[i] = l
+		scalarsB[i] = b
 
-		r, err := grp.RandomScalar()
+		c, err := grp.RandomScalar()
 		if err != nil {
 			t.Fatalf("Failed to create scalar: %v", err)
 		}
-		randomScalars[i] = r
+		scalarsC[i] = c
 	}
 
 	// Warmup
 	for i := 0; i < warmupIterations; i++ {
-		grp.ScalarMult(baseElement, smallScalars[0])
+		grp.ScalarMult(baseElement, scalarsA[0])
 	}
 
 	// Collect timing samples
-	smallSample := &timingSample{name: "small scalars", measurements: make([]time.Duration, 0, minSampleSize)}
-	largeSample := &timingSample{name: "large scalars", measurements: make([]time.Duration, 0, minSampleSize)}
-	randomSample := &timingSample{name: "random scalars", measurements: make([]time.Duration, 0, minSampleSize)}
+	sampleA := &timingSample{name: "random scalars A", measurements: make([]time.Duration, 0, minSampleSize)}
+	sampleB := &timingSample{name: "random scalars B", measurements: make([]time.Duration, 0, minSampleSize)}
+	sampleC := &timingSample{name: "random scalars C", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	for i := 0; i < minSampleSize; i++ {
-		// Time small scalar multiplication
-		start := time.Now()
-		grp.ScalarMult(baseElement, smallScalars[i])
-		smallSample.measurements = append(smallSample.measurements, time.Since(start))
-
-		// Time large scalar multiplication
-		start = time.Now()
-		grp.ScalarMult(baseElement, largeScalars[i])
-		largeSample.measurements = append(largeSample.measurements, time.Since(start))
-
-		// Time random scalar multiplication
-		start = time.Now()
-		grp.ScalarMult(baseElement, randomScalars[i])
-		randomSample.measurements = append(randomSample.measurements, time.Since(start))
-	}
+	measureAlternating(
+		func(i int) {
+			scalarsA[i].Copy()
+			scalarsB[i].Copy()
+			scalarsC[i].Copy()
+		},
+		timedClass{sampleA, func(i int) { grp.ScalarMult(baseElement, scalarsA[i]) }},
+		timedClass{sampleB, func(i int) { grp.ScalarMult(baseElement, scalarsB[i]) }},
+		timedClass{sampleC, func(i int) { grp.ScalarMult(baseElement, scalarsC[i]) }},
+	)
 
 	// Statistical analysis
-	tSmallVsLarge := welchTTest(smallSample, largeSample)
-	tSmallVsRandom := welchTTest(smallSample, randomSample)
-	tLargeVsRandom := welchTTest(largeSample, randomSample)
+	tAVsB := welchTTest(sampleA, sampleB)
+	tAVsC := welchTTest(sampleA, sampleC)
+	tBVsC := welchTTest(sampleB, sampleC)
 
 	t.Logf("Scalar Multiplication Timing Analysis:")
-	t.Logf("  Small scalars:  mean=%.2fns, stddev=%.2fns", smallSample.mean(), smallSample.stdDev())
-	t.Logf("  Large scalars:  mean=%.2fns, stddev=%.2fns", largeSample.mean(), largeSample.stdDev())
-	t.Logf("  Random scalars: mean=%.2fns, stddev=%.2fns", randomSample.mean(), randomSample.stdDev())
-	t.Logf("  t-statistic (small vs large):  %.4f (threshold: %.1f)", tSmallVsLarge, tTestThreshold)
-	t.Logf("  t-statistic (small vs random): %.4f (threshold: %.1f)", tSmallVsRandom, tTestThreshold)
-	t.Logf("  t-statistic (large vs random): %.4f (threshold: %.1f)", tLargeVsRandom, tTestThreshold)
+	t.Logf("  Random scalars A: mean=%.2fns, stddev=%.2fns", sampleA.mean(), sampleA.stdDev())
+	t.Logf("  Random scalars B: mean=%.2fns, stddev=%.2fns", sampleB.mean(), sampleB.stdDev())
+	t.Logf("  Random scalars C: mean=%.2fns, stddev=%.2fns", sampleC.mean(), sampleC.stdDev())
+	t.Logf("  t-statistic (A vs B): %.4f (threshold: %.1f)", tAVsB, tTestThreshold)
+	t.Logf("  t-statistic (A vs C): %.4f (threshold: %.1f)", tAVsC, tTestThreshold)
+	t.Logf("  t-statistic (B vs C): %.4f (threshold: %.1f)", tBVsC, tTestThreshold)
 
-	// Verify constant-time behavior
-	if math.Abs(tSmallVsLarge) > tTestThreshold {
-		t.Errorf("TIMING LEAK DETECTED: Small vs Large scalars, |t|=%.4f > %.1f", math.Abs(tSmallVsLarge), tTestThreshold)
+	// Compare each |t| with the threshold
+	if math.Abs(tAVsB) > tTestThreshold {
+		t.Errorf("TIMING LEAK DETECTED: random scalars A vs B, |t|=%.4f > %.1f", math.Abs(tAVsB), tTestThreshold)
 	}
-	if math.Abs(tSmallVsRandom) > tTestThreshold {
-		t.Errorf("TIMING LEAK DETECTED: Small vs Random scalars, |t|=%.4f > %.1f", math.Abs(tSmallVsRandom), tTestThreshold)
+	if math.Abs(tAVsC) > tTestThreshold {
+		t.Errorf("TIMING LEAK DETECTED: random scalars A vs C, |t|=%.4f > %.1f", math.Abs(tAVsC), tTestThreshold)
 	}
-	if math.Abs(tLargeVsRandom) > tTestThreshold {
-		t.Errorf("TIMING LEAK DETECTED: Large vs Random scalars, |t|=%.4f > %.1f", math.Abs(tLargeVsRandom), tTestThreshold)
+	if math.Abs(tBVsC) > tTestThreshold {
+		t.Errorf("TIMING LEAK DETECTED: random scalars B vs C, |t|=%.4f > %.1f", math.Abs(tBVsC), tTestThreshold)
 	}
 }
 
-// TestScalarBaseMultiplicationTiming verifies constant-time base scalar multiplication.
-//
-// This test ensures that ScalarBaseMult (multiplication with the generator)
-// takes the same time regardless of the scalar value.
+// TestScalarBaseMultiplicationTiming compares the timing of ScalarBaseMult
+// (multiplication with the generator) across two independent samples of random scalars.
 func TestScalarBaseMultiplicationTiming(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping intensive timing test in -short mode")
@@ -190,50 +182,49 @@ func TestScalarBaseMultiplicationTiming(t *testing.T) {
 	suite := ristretto255_sha512.New()
 	grp := suite.Group()
 
-	// Generate different scalar classes
-	smallScalars := make([]group.Scalar, minSampleSize)
-	largeScalars := make([]group.Scalar, minSampleSize)
+	// Generate independent samples of random scalars
+	scalarsA := make([]group.Scalar, minSampleSize)
+	scalarsB := make([]group.Scalar, minSampleSize)
 
 	for i := 0; i < minSampleSize; i++ {
-		// Generate random scalars - testing that timing is independent of scalar value
-		s, err := grp.RandomScalar()
+		// Both samples are drawn with RandomScalar
+		a, err := grp.RandomScalar()
 		if err != nil {
 			t.Fatalf("Failed to create scalar: %v", err)
 		}
-		smallScalars[i] = s
+		scalarsA[i] = a
 
-		l, err := grp.RandomScalar()
+		b, err := grp.RandomScalar()
 		if err != nil {
 			t.Fatalf("Failed to create scalar: %v", err)
 		}
-		largeScalars[i] = l
+		scalarsB[i] = b
 	}
 
 	// Warmup
 	for i := 0; i < warmupIterations; i++ {
-		grp.ScalarBaseMult(smallScalars[0])
+		grp.ScalarBaseMult(scalarsA[0])
 	}
 
 	// Collect timing samples
-	smallSample := &timingSample{name: "small scalars", measurements: make([]time.Duration, 0, minSampleSize)}
-	largeSample := &timingSample{name: "large scalars", measurements: make([]time.Duration, 0, minSampleSize)}
+	sampleA := &timingSample{name: "random scalars A", measurements: make([]time.Duration, 0, minSampleSize)}
+	sampleB := &timingSample{name: "random scalars B", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	for i := 0; i < minSampleSize; i++ {
-		start := time.Now()
-		grp.ScalarBaseMult(smallScalars[i])
-		smallSample.measurements = append(smallSample.measurements, time.Since(start))
-
-		start = time.Now()
-		grp.ScalarBaseMult(largeScalars[i])
-		largeSample.measurements = append(largeSample.measurements, time.Since(start))
-	}
+	measureAlternating(
+		func(i int) {
+			scalarsA[i].Copy()
+			scalarsB[i].Copy()
+		},
+		timedClass{sampleA, func(i int) { grp.ScalarBaseMult(scalarsA[i]) }},
+		timedClass{sampleB, func(i int) { grp.ScalarBaseMult(scalarsB[i]) }},
+	)
 
 	// Statistical analysis
-	tStat := welchTTest(smallSample, largeSample)
+	tStat := welchTTest(sampleA, sampleB)
 
 	t.Logf("ScalarBaseMult Timing Analysis:")
-	t.Logf("  Small scalars: mean=%.2fns, stddev=%.2fns", smallSample.mean(), smallSample.stdDev())
-	t.Logf("  Large scalars: mean=%.2fns, stddev=%.2fns", largeSample.mean(), largeSample.stdDev())
+	t.Logf("  Random scalars A: mean=%.2fns, stddev=%.2fns", sampleA.mean(), sampleA.stdDev())
+	t.Logf("  Random scalars B: mean=%.2fns, stddev=%.2fns", sampleB.mean(), sampleB.stdDev())
 	t.Logf("  t-statistic: %.4f (threshold: %.1f)", tStat, tTestThreshold)
 
 	if math.Abs(tStat) > tTestThreshold {
@@ -241,7 +232,7 @@ func TestScalarBaseMultiplicationTiming(t *testing.T) {
 	}
 }
 
-// TestNonceGenerationTiming verifies constant-time nonce generation.
+// TestNonceGenerationTiming compares the timing of nonce generation across two groups of random secrets.
 //
 // Nonce generation uses H3(random_bytes || secret) which should have
 // timing independent of the secret value.
@@ -250,7 +241,7 @@ func TestNonceGenerationTiming(t *testing.T) {
 	grp := suite.Group()
 	nonceGen := helpers.NewNonceGenerator(suite)
 
-	// Generate different secret classes
+	// Generate random secrets: the first half is group 1, the second half group 2
 	secrets := make([]group.Scalar, 2*minSampleSize)
 	for i := range secrets {
 		s, err := grp.RandomScalar()
@@ -269,21 +260,19 @@ func TestNonceGenerationTiming(t *testing.T) {
 	sample1 := &timingSample{name: "secrets group 1", measurements: make([]time.Duration, 0, minSampleSize)}
 	sample2 := &timingSample{name: "secrets group 2", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	for i := 0; i < minSampleSize; i++ {
-		start := time.Now()
-		_, err := nonceGen.Generate(secrets[i])
-		if err != nil {
+	generate := func(secret group.Scalar) {
+		if _, err := nonceGen.Generate(secret); err != nil {
 			t.Fatalf("Nonce generation failed: %v", err)
 		}
-		sample1.measurements = append(sample1.measurements, time.Since(start))
-
-		start = time.Now()
-		_, err = nonceGen.Generate(secrets[i+minSampleSize])
-		if err != nil {
-			t.Fatalf("Nonce generation failed: %v", err)
-		}
-		sample2.measurements = append(sample2.measurements, time.Since(start))
 	}
+	measureAlternating(
+		func(i int) {
+			secrets[i].Copy()
+			secrets[i+minSampleSize].Copy()
+		},
+		timedClass{sample1, func(i int) { generate(secrets[i]) }},
+		timedClass{sample2, func(i int) { generate(secrets[i+minSampleSize]) }},
+	)
 
 	// Statistical analysis
 	tStat := welchTTest(sample1, sample2)
@@ -298,7 +287,7 @@ func TestNonceGenerationTiming(t *testing.T) {
 	}
 }
 
-// TestSignatureShareVerificationTiming verifies constant-time signature share verification.
+// TestSignatureShareVerificationTiming compares the timing of signature share verification for valid and invalid shares.
 //
 // Signature share verification involves multiple scalar operations and should
 // take the same time for valid and invalid shares.
@@ -381,18 +370,17 @@ func TestSignatureShareVerificationTiming(t *testing.T) {
 	validSample := &timingSample{name: "valid shares", measurements: make([]time.Duration, 0, minSampleSize)}
 	invalidSample := &timingSample{name: "invalid shares", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	for i := 0; i < minSampleSize; i++ {
-		// Time valid share verification
-		validIdx := i % len(validShares)
-		start := time.Now()
-		participants[0].VerifySignatureShare(validShares[validIdx], message, commitmentList)
-		validSample.measurements = append(validSample.measurements, time.Since(start))
-
-		// Time invalid share verification
-		start = time.Now()
-		participants[0].VerifySignatureShare(invalidShares[i], message, commitmentList)
-		invalidSample.measurements = append(invalidSample.measurements, time.Since(start))
+	verify := func(share frost.SignatureShare) {
+		participants[0].VerifySignatureShare(share, message, commitmentList)
 	}
+	measureAlternating(
+		func(i int) {
+			validShares[i%len(validShares)].SignatureShare.Copy()
+			invalidShares[i].SignatureShare.Copy()
+		},
+		timedClass{validSample, func(i int) { verify(validShares[i%len(validShares)]) }},
+		timedClass{invalidSample, func(i int) { verify(invalidShares[i]) }},
+	)
 
 	// Statistical analysis
 	tStat := welchTTest(validSample, invalidSample)
@@ -403,17 +391,17 @@ func TestSignatureShareVerificationTiming(t *testing.T) {
 	t.Logf("  t-statistic: %.4f (threshold: %.1f)", tStat, tTestThreshold)
 
 	if math.Abs(tStat) > tTestThreshold {
-		t.Errorf("TIMING LEAK DETECTED: Signature verification, |t|=%.4f > %.1f", math.Abs(tStat), tTestThreshold)
+		t.Errorf("TIMING LEAK DETECTED: Signature share verification, |t|=%.4f > %.1f", math.Abs(tStat), tTestThreshold)
 	}
 }
 
-// TestHashOperationTiming verifies hash operation timing.
+// TestHashOperationTiming logs the timing of SHA-512 for two groups of random 32-byte inputs.
 //
 // NOTE: Hash operations (SHA-512) are NOT required to be constant-time
-// for non-secret data. This test is INFORMATIONAL only and verifies that
-// hash timing depends on input length but not input content.
+// for non-secret data. This test is INFORMATIONAL only: it logs the
+// t-statistic and does not compare it with a threshold.
 func TestHashOperationTiming(t *testing.T) {
-	// Test different input lengths
+	// Only the short input is timed
 	shortInput := make([]byte, 32)
 	mediumInput := make([]byte, 128)
 	longInput := make([]byte, 1024)
@@ -431,18 +419,16 @@ func TestHashOperationTiming(t *testing.T) {
 	shortSample1 := &timingSample{name: "short input 1", measurements: make([]time.Duration, 0, minSampleSize)}
 	shortSample2 := &timingSample{name: "short input 2", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	for i := 0; i < minSampleSize; i++ {
-		// Vary content but keep length
-		rand.Read(shortInput)
-		start := time.Now()
-		sha512.Sum512(shortInput)
-		shortSample1.measurements = append(shortSample1.measurements, time.Since(start))
-
-		rand.Read(shortInput)
-		start = time.Now()
-		sha512.Sum512(shortInput)
-		shortSample2.measurements = append(shortSample2.measurements, time.Since(start))
-	}
+	// Vary content but keep length
+	shortInput2 := make([]byte, len(shortInput))
+	measureAlternating(
+		func(int) {
+			rand.Read(shortInput)
+			rand.Read(shortInput2)
+		},
+		timedClass{shortSample1, func(int) { sha512.Sum512(shortInput) }},
+		timedClass{shortSample2, func(int) { sha512.Sum512(shortInput2) }},
+	)
 
 	// Statistical analysis
 	tStat := welchTTest(shortSample1, shortSample2)
@@ -456,7 +442,7 @@ func TestHashOperationTiming(t *testing.T) {
 	t.Logf("  This test is informational only")
 }
 
-// TestScalarEqualityTiming checks Equal timing; variations under 5ns are measurement noise.
+// TestScalarEqualityTiming compares the timing of scalar Equal for equal and unequal scalars; a mean difference under 5ns is treated as measurement noise.
 func TestScalarEqualityTiming(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping intensive timing test in -short mode")
@@ -495,16 +481,14 @@ func TestScalarEqualityTiming(t *testing.T) {
 	equalSample := &timingSample{name: "equal scalars", measurements: make([]time.Duration, 0, minSampleSize)}
 	unequalSample := &timingSample{name: "unequal scalars", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	// Interleave measurements to reduce systematic bias
-	for i := 0; i < minSampleSize; i++ {
-		start := time.Now()
-		baseScalars[i].Equal(equalScalars[i])
-		equalSample.measurements = append(equalSample.measurements, time.Since(start))
-
-		start = time.Now()
-		baseScalars[i].Equal(unequalScalars[i])
-		unequalSample.measurements = append(unequalSample.measurements, time.Since(start))
-	}
+	measureAlternating(
+		func(i int) {
+			baseScalars[i].Equal(equalScalars[i])
+			baseScalars[i].Equal(unequalScalars[i])
+		},
+		timedClass{equalSample, func(i int) { baseScalars[i].Equal(equalScalars[i]) }},
+		timedClass{unequalSample, func(i int) { baseScalars[i].Equal(unequalScalars[i]) }},
+	)
 
 	// Statistical analysis
 	tStat := welchTTest(equalSample, unequalSample)
@@ -516,7 +500,7 @@ func TestScalarEqualityTiming(t *testing.T) {
 	t.Logf("  Mean difference: %.2fns", meanDiff)
 	t.Logf("  t-statistic: %.4f (threshold: %.1f)", tStat, tTestThreshold)
 
-	// For very fast operations (< 100ns), allow higher t-statistic if absolute difference is tiny
+	// Allow a higher t-statistic if the absolute difference of the means is under 5ns
 	// This accounts for measurement noise which dominates for nanosecond-level operations
 	if math.Abs(tStat) > tTestThreshold {
 		if meanDiff < 5.0 {
@@ -529,7 +513,7 @@ func TestScalarEqualityTiming(t *testing.T) {
 	}
 }
 
-// TestElementEqualityTiming verifies constant-time element equality checks.
+// TestElementEqualityTiming compares the timing of element Equal for equal and unequal elements.
 //
 // The Equal() method for group elements MUST be constant-time.
 func TestElementEqualityTiming(t *testing.T) {
@@ -569,15 +553,14 @@ func TestElementEqualityTiming(t *testing.T) {
 	equalSample := &timingSample{name: "equal elements", measurements: make([]time.Duration, 0, minSampleSize)}
 	unequalSample := &timingSample{name: "unequal elements", measurements: make([]time.Duration, 0, minSampleSize)}
 
-	for i := 0; i < minSampleSize; i++ {
-		start := time.Now()
-		baseElements[i].Equal(equalElements[i])
-		equalSample.measurements = append(equalSample.measurements, time.Since(start))
-
-		start = time.Now()
-		baseElements[i].Equal(unequalElements[i])
-		unequalSample.measurements = append(unequalSample.measurements, time.Since(start))
-	}
+	measureAlternating(
+		func(i int) {
+			baseElements[i].Equal(equalElements[i])
+			baseElements[i].Equal(unequalElements[i])
+		},
+		timedClass{equalSample, func(i int) { baseElements[i].Equal(equalElements[i]) }},
+		timedClass{unequalSample, func(i int) { baseElements[i].Equal(unequalElements[i]) }},
+	)
 
 	// Statistical analysis
 	tStat := welchTTest(equalSample, unequalSample)
@@ -592,7 +575,7 @@ func TestElementEqualityTiming(t *testing.T) {
 	}
 }
 
-// BenchmarkScalarMultiplication benchmarks scalar multiplication for variance analysis.
+// BenchmarkScalarMultiplication benchmarks scalar multiplication.
 func BenchmarkScalarMultiplication(b *testing.B) {
 	suite := ristretto255_sha512.New()
 	grp := suite.Group()
@@ -606,7 +589,7 @@ func BenchmarkScalarMultiplication(b *testing.B) {
 	}
 }
 
-// BenchmarkScalarBaseMult benchmarks base scalar multiplication for variance analysis.
+// BenchmarkScalarBaseMult benchmarks base scalar multiplication.
 func BenchmarkScalarBaseMult(b *testing.B) {
 	suite := ristretto255_sha512.New()
 	grp := suite.Group()
@@ -619,7 +602,7 @@ func BenchmarkScalarBaseMult(b *testing.B) {
 	}
 }
 
-// BenchmarkNonceGeneration benchmarks nonce generation for variance analysis.
+// BenchmarkNonceGeneration benchmarks nonce generation.
 func BenchmarkNonceGeneration(b *testing.B) {
 	suite := ristretto255_sha512.New()
 	grp := suite.Group()
@@ -633,11 +616,12 @@ func BenchmarkNonceGeneration(b *testing.B) {
 	}
 }
 
-// BenchmarkSignatureVerification benchmarks signature verification for variance analysis.
+// BenchmarkSignatureVerification benchmarks a VerifySignatureShare call that returns an error:
+// the commitment list has one entry and the threshold is 2, so RoundTwo returns no share.
 func BenchmarkSignatureVerification(b *testing.B) {
 	suite := ristretto255_sha512.New()
 
-	// Setup key packages and participants
+	// Setup key packages and one participant
 	const numParticipants = 3
 	const threshold = 2
 
@@ -666,7 +650,7 @@ func BenchmarkSignatureVerification(b *testing.B) {
 	}
 }
 
-// BenchmarkHashOperation benchmarks hash operations for variance analysis.
+// BenchmarkHashOperation benchmarks hash operations.
 func BenchmarkHashOperation(b *testing.B) {
 	data := make([]byte, 128)
 	rand.Read(data)
