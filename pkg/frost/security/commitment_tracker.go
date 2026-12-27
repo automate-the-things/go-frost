@@ -107,14 +107,53 @@ func (t *InMemoryCommitmentTracker) RecordCommitment(_ context.Context, commitme
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	// Check for reuse
+	if err := t.checkLocked(hash, commitment); err != nil {
+		return err
+	}
+	t.recordLocked(hash, commitment)
+
+	return nil
+}
+
+// recordCommitmentPair records two different commitments in one step. If one of
+// them was already recorded, it records neither and returns the error of that
+// commitment in the place of the commitment.
+func (t *InMemoryCommitmentTracker) recordCommitmentPair(first, second CommitmentIdentifier) (firstErr, secondErr error) {
+	firstHash, secondHash := first.Hash(), second.Hash()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if err := t.checkLocked(firstHash, first); err != nil {
+		return err, nil
+	}
+	if err := t.checkLocked(secondHash, second); err != nil {
+		return nil, err
+	}
+	t.recordLocked(firstHash, first)
+	t.recordLocked(secondHash, second)
+
+	return nil, nil
+}
+
+// recordsPairsOf reports whether tracker is this store. A type that embeds the
+// store has its methods too, but can have a RecordCommitment of its own.
+func (t *InMemoryCommitmentTracker) recordsPairsOf(tracker CommitmentTracker) bool {
+	return tracker == CommitmentTracker(t)
+}
+
+// checkLocked returns an error if the hash was already recorded. The caller holds t.mu.
+func (t *InMemoryCommitmentTracker) checkLocked(hash string, commitment CommitmentIdentifier) error {
 	if _, exists := t.commitments[hash]; exists {
 		// Use sanitized error - don't leak commitment data
 		sanitizer := globalSanitizer
 		return sanitizer.SanitizeCommitmentError(commitment.SessionID, commitment.ParticipantID, ErrCommitmentReused)
 	}
+	return nil
+}
 
-	// Record commitment
+// recordLocked stores the commitment under its hash. The caller holds t.mu for writing.
+func (t *InMemoryCommitmentTracker) recordLocked(hash string, commitment CommitmentIdentifier) {
 	t.commitments[hash] = commitment
 
 	// Update session index
@@ -122,8 +161,6 @@ func (t *InMemoryCommitmentTracker) RecordCommitment(_ context.Context, commitme
 		t.sessionIndex[commitment.SessionID] = make(map[string]bool)
 	}
 	t.sessionIndex[commitment.SessionID][hash] = true
-
-	return nil
 }
 
 // CheckCommitment implements CommitmentTracker.CheckCommitment
@@ -133,13 +170,7 @@ func (t *InMemoryCommitmentTracker) CheckCommitment(_ context.Context, commitmen
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	if _, exists := t.commitments[hash]; exists {
-		// Use sanitized error - don't leak commitment data
-		sanitizer := globalSanitizer
-		return sanitizer.SanitizeCommitmentError(commitment.SessionID, commitment.ParticipantID, ErrCommitmentReused)
-	}
-
-	return nil
+	return t.checkLocked(hash, commitment)
 }
 
 // ClearSession implements CommitmentTracker.ClearSession

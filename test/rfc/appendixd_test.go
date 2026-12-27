@@ -156,7 +156,7 @@ func TestAppendixD_1_RejectionSampling(t *testing.T) {
 		var scalars []group.Scalar
 
 		for i := 0; i < samples; i++ {
-			s, _ := grp.RandomScalar()
+			s := randomScalar(t, grp)
 			scalars = append(scalars, s)
 		}
 
@@ -249,8 +249,8 @@ func TestAppendixD_2_WideReduction(t *testing.T) {
 		grp := suite.Group()
 
 		// Method doesn't matter - both should produce valid scalars
-		scalar1, _ := grp.RandomScalar()
-		scalar2, _ := grp.RandomScalar()
+		scalar1 := randomScalar(t, grp)
+		scalar2 := randomScalar(t, grp)
 
 		element1 := grp.ScalarBaseMult(scalar1)
 		element2 := grp.ScalarBaseMult(scalar2)
@@ -275,9 +275,9 @@ func TestAppendixD_SecurityProperties(t *testing.T) {
 	t.Run("NonPredictability", func(t *testing.T) {
 		// Random scalars should be unpredictable
 
-		scalar1, _ := grp.RandomScalar()
-		scalar2, _ := grp.RandomScalar()
-		scalar3, _ := grp.RandomScalar()
+		scalar1 := randomScalar(t, grp)
+		scalar2 := randomScalar(t, grp)
+		scalar3 := randomScalar(t, grp)
 
 		// Two scalars must not predict a third; a basic sanity check only.
 		if scalar1.Equal(scalar2) || scalar1.Equal(scalar3) || scalar2.Equal(scalar3) {
@@ -291,7 +291,7 @@ func TestAppendixD_SecurityProperties(t *testing.T) {
 		// careful implementation
 
 		// Generate scalar and use it
-		scalar, _ := grp.RandomScalar()
+		scalar := randomScalar(t, grp)
 		element := grp.ScalarBaseMult(scalar)
 
 		if element == nil {
@@ -309,7 +309,7 @@ func TestAppendixD_SecurityProperties(t *testing.T) {
 		scalars := make(map[string]bool)
 
 		for i := 0; i < samples; i++ {
-			scalar, _ := grp.RandomScalar()
+			scalar := randomScalar(t, grp)
 			scalars[string(scalar.Bytes())] = true
 		}
 

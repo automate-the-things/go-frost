@@ -8,6 +8,7 @@ package security
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
@@ -24,6 +25,19 @@ import (
 //   - Sessions should be cleared after successful completion to free memory
 type FrostNonceTracker struct {
 	tracker CommitmentTracker
+
+	// recordSlot makes the checks and records of RecordSigningCommitments one
+	// step for the calls through this wrapper, if the store has no pair write.
+	// The call that has its value in the channel has the slot. The first use
+	// creates the channel, so a tracker without a constructor call has one too.
+	recordSlot     chan struct{}
+	recordSlotInit sync.Once
+}
+
+// commitmentPairRecorder is a store that records two commitments in one step.
+type commitmentPairRecorder interface {
+	recordCommitmentPair(first, second CommitmentIdentifier) (firstErr, secondErr error)
+	recordsPairsOf(tracker CommitmentTracker) bool
 }
 
 // NewFrostNonceTracker creates a new FROST nonce tracker.
@@ -42,6 +56,11 @@ func NewDefaultFrostNonceTracker() *FrostNonceTracker {
 
 // RecordSigningCommitments records both hiding and binding commitments for a participant.
 // This is called when a participant generates commitments (Round 1).
+// The in-memory store checks and records both commitments in one step, or records
+// neither. Another store gets a separate write for each one, so the hiding
+// commitment stays recorded when the write of the binding commitment fails. Calls
+// with such a store run one after the other. A call whose context ends before its
+// turn returns an error that wraps ctx.Err() and does not use the store.
 // Returns error if any commitment was already recorded (nonce reuse detected).
 func (t *FrostNonceTracker) RecordSigningCommitments(
 	ctx context.Context,
@@ -51,7 +70,6 @@ func (t *FrostNonceTracker) RecordSigningCommitments(
 ) error {
 	now := time.Now()
 
-	// Record hiding commitment
 	hidingCommitment := CommitmentIdentifier{
 		SessionID:      sessionID,
 		ParticipantID:  fmt.Sprintf("%d-hiding", participantID),
@@ -65,13 +83,6 @@ func (t *FrostNonceTracker) RecordSigningCommitments(
 		},
 	}
 
-	if err := t.tracker.RecordCommitment(ctx, hidingCommitment); err != nil {
-		// Error is already sanitized by the tracker
-		return fmt.Errorf("hiding commitment recording failed for participant %d in session %s: %w",
-			participantID, sessionID, err)
-	}
-
-	// Record binding commitment
 	bindingCommitment := CommitmentIdentifier{
 		SessionID:      sessionID,
 		ParticipantID:  fmt.Sprintf("%d-binding", participantID),
@@ -85,13 +96,42 @@ func (t *FrostNonceTracker) RecordSigningCommitments(
 		},
 	}
 
+	hidingError := func(err error) error {
+		return signingCommitmentError("hiding commitment recording", sessionID, participantID, err)
+	}
+	bindingError := func(err error) error {
+		return signingCommitmentError("binding commitment recording", sessionID, participantID, err)
+	}
+
+	if store, ok := t.tracker.(commitmentPairRecorder); ok && store.recordsPairsOf(t.tracker) {
+		hidingErr, bindingErr := store.recordCommitmentPair(hidingCommitment, bindingCommitment)
+		if hidingErr != nil {
+			return hidingError(hidingErr)
+		}
+		if bindingErr != nil {
+			return bindingError(bindingErr)
+		}
+		return nil
+	}
+
+	if err := t.acquireRecordSlot(ctx); err != nil {
+		return signingCommitmentError("commitment recording", sessionID, participantID, err)
+	}
+	defer t.releaseRecordSlot()
+
+	// Check both commitments before the first one is recorded
+	if err := t.tracker.CheckCommitment(ctx, hidingCommitment); err != nil {
+		return hidingError(err)
+	}
+	if err := t.tracker.CheckCommitment(ctx, bindingCommitment); err != nil {
+		return bindingError(err)
+	}
+
+	if err := t.tracker.RecordCommitment(ctx, hidingCommitment); err != nil {
+		return hidingError(err)
+	}
 	if err := t.tracker.RecordCommitment(ctx, bindingCommitment); err != nil {
-		// Clean up hiding commitment if binding fails
-		// This ensures atomic commitment recording
-		_ = t.ClearParticipant(ctx, sessionID, participantID)
-		// Error is already sanitized by the tracker
-		return fmt.Errorf("binding commitment recording failed for participant %d in session %s: %w",
-			participantID, sessionID, err)
+		return bindingError(err)
 	}
 
 	return nil
@@ -115,9 +155,7 @@ func (t *FrostNonceTracker) CheckSigningCommitments(
 	}
 
 	if err := t.tracker.CheckCommitment(ctx, hidingCommitment); err != nil {
-		// Error is already sanitized by the tracker
-		return fmt.Errorf("hiding commitment check failed for participant %d in session %s: %w",
-			participantID, sessionID, err)
+		return signingCommitmentError("hiding commitment check", sessionID, participantID, err)
 	}
 
 	// Check binding commitment
@@ -129,12 +167,48 @@ func (t *FrostNonceTracker) CheckSigningCommitments(
 	}
 
 	if err := t.tracker.CheckCommitment(ctx, bindingCommitment); err != nil {
-		// Error is already sanitized by the tracker
-		return fmt.Errorf("binding commitment check failed for participant %d in session %s: %w",
-			participantID, sessionID, err)
+		return signingCommitmentError("binding commitment check", sessionID, participantID, err)
 	}
 
 	return nil
+}
+
+// acquireRecordSlot waits for the slot of recordSlot. It returns ctx.Err(), and
+// does not keep the slot, if the context ends first.
+func (t *FrostNonceTracker) acquireRecordSlot(ctx context.Context) error {
+	t.recordSlotInit.Do(func() { t.recordSlot = make(chan struct{}, 1) })
+
+	select {
+	case t.recordSlot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	// With a free slot and an ended context, select takes either case
+	if err := ctx.Err(); err != nil {
+		t.releaseRecordSlot()
+		return err
+	}
+	return nil
+}
+
+func (t *FrostNonceTracker) releaseRecordSlot() {
+	<-t.recordSlot
+}
+
+// signingCommitmentError reports that a step failed and wraps err unchanged. The
+// text names the participant and the session if the global sanitizer allows it.
+func signingCommitmentError(step, sessionID string, participantID frost.Identifier, err error) error {
+	config := globalSanitizer.config
+	unsanitized := config.Mode == ErrorSanitizationDisabled
+
+	msg := step + " failed"
+	if unsanitized || config.AllowParticipantID {
+		msg += fmt.Sprintf(" for participant %d", participantID)
+	}
+	if unsanitized || config.AllowSessionID {
+		msg += " in session " + sessionID
+	}
+	return fmt.Errorf("%s: %w", msg, err)
 }
 
 // ClearSession removes all commitments for a completed session.

@@ -264,7 +264,7 @@ func TestEndianness_LagrangeCoefficients(t *testing.T) {
 
 			// Verify that multiplying by lambda gives a valid result
 			// (non-zero scalar should have non-zero product with another non-zero scalar)
-			testScalar, _ := grp.RandomScalar()
+			testScalar := randomScalar(t, grp)
 			product := lambda.Mul(testScalar)
 			if product.IsZero() && !testScalar.IsZero() {
 				t.Errorf("Lagrange coefficient multiplication produced zero unexpectedly")

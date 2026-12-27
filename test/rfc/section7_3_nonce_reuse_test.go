@@ -1,4 +1,3 @@
-// RFC 9591 Section 7.3 tests: per-session commitment tracking, nonce reuse rejection and session clearing.
 package rfc
 
 import (
@@ -9,393 +8,176 @@ import (
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
-	"github.com/jeremyhahn/go-frost/pkg/frost/keygen"
+	"github.com/jeremyhahn/go-frost/pkg/frost/group"
 	"github.com/jeremyhahn/go-frost/pkg/frost/security"
-	"github.com/jeremyhahn/go-frost/pkg/frost/signing"
 )
 
-// TestSection7_3_NonceCommitmentTracking verifies that nonce commitments
-// are properly recorded and tracked as required by RFC 9591 Section 7.3.
-func TestSection7_3_NonceCommitmentTracking(t *testing.T) {
+// Section 7.3: the Coordinator MAY further hedge against nonce reuse attacks by
+// tracking participant nonce commitments used for a given group key. The RFC
+// does not define sessions, clearing or expiry; the tests of those check the
+// tracker's own behavior.
+
+// trackerCommitments returns the round one commitments of participants 1 and 2.
+func trackerCommitments(t *testing.T) frost.CommitmentList {
+	t.Helper()
+	_, commitments := newSigningGroup(t, ristretto255_sha512.New(), 2, 2).roundOne(t, 1, 2)
+	return commitments
+}
+
+func requireRecorded(t *testing.T, tracker *security.FrostNonceTracker, sessionID string, id frost.Identifier, commitments frost.SigningCommitments) {
+	t.Helper()
+	if err := tracker.RecordSigningCommitments(context.Background(), sessionID, id, commitments); err != nil {
+		t.Fatalf("Recording for participant %d in %s failed: %v", id, sessionID, err)
+	}
+}
+
+// requireReuse checks that both Check and Record report the commitments as reused.
+func requireReuse(t *testing.T, tracker *security.FrostNonceTracker, sessionID string, id frost.Identifier, commitments frost.SigningCommitments) {
+	t.Helper()
 	ctx := context.Background()
-
-	// Create nonce tracker
-	tracker := security.NewDefaultFrostNonceTracker()
-
-	// Setup ciphersuite and participants
-	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-	participantIDs := []frost.Identifier{1, 2}
-	keyPackages, _, err := dealer.GenerateShares(nil, 2, 2, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
+	if err := tracker.CheckSigningCommitments(ctx, sessionID, id, commitments); !errors.Is(err, security.ErrCommitmentReused) {
+		t.Errorf("CheckSigningCommitments returned %v, want ErrCommitmentReused", err)
 	}
-
-	participant1 := signing.NewParticipant(keyPackages[0], suite)
-
-	// Generate commitments
-	_, commitments, err := participant1.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitments: %v", err)
+	if err := tracker.RecordSigningCommitments(ctx, sessionID, id, commitments); !errors.Is(err, security.ErrCommitmentReused) {
+		t.Errorf("RecordSigningCommitments returned %v, want ErrCommitmentReused", err)
 	}
+}
 
-	sessionID := "test-session-1"
-
-	// Test: First recording should succeed
-	err = tracker.RecordSigningCommitments(ctx, sessionID, 1, commitments)
-	if err != nil {
-		t.Errorf("First commitment recording failed: %v", err)
-	}
-
-	// Test: Session should have 2 commitments (hiding + binding)
-	count, err := tracker.SessionCommitmentCount(ctx, sessionID)
+func requireSessionCount(t *testing.T, tracker *security.FrostNonceTracker, sessionID string, want int) {
+	t.Helper()
+	count, err := tracker.SessionCommitmentCount(context.Background(), sessionID)
 	if err != nil {
 		t.Fatalf("SessionCommitmentCount failed: %v", err)
 	}
-	if count != 2 {
-		t.Errorf("Expected 2 commitments (hiding + binding), got %d", count)
+	if count != want {
+		t.Errorf("Session %s has %d commitments, want %d", sessionID, count, want)
 	}
+}
 
-	// Test: Total count should also be 2
-	totalCount, err := tracker.TotalCommitmentCount(ctx)
+func TestSection7_3_NonceCommitmentTracking(t *testing.T) {
+	tracker := security.NewDefaultFrostNonceTracker()
+	commitments := trackerCommitments(t)
+
+	// The hiding and the binding commitment count separately
+	requireRecorded(t, tracker, "session-1", 1, commitments[0])
+	requireSessionCount(t, tracker, "session-1", 2)
+	requireRecorded(t, tracker, "session-2", 2, commitments[1])
+	requireSessionCount(t, tracker, "session-1", 2)
+
+	total, err := tracker.TotalCommitmentCount(context.Background())
 	if err != nil {
 		t.Fatalf("TotalCommitmentCount failed: %v", err)
 	}
-	if totalCount != 2 {
-		t.Errorf("Expected total of 2 commitments, got %d", totalCount)
+	if total != 4 {
+		t.Errorf("Expected total of 4 commitments, got %d", total)
 	}
 }
 
-// TestSection7_3_NonceReuseDetection verifies that nonce reuse is detected
-// and rejected as required by RFC 9591 Section 7.3.
 func TestSection7_3_NonceReuseDetection(t *testing.T) {
-	ctx := context.Background()
+	// Two calls of RoundOne by participant 1
+	_, commitments := newSigningGroup(t, ristretto255_sha512.New(), 2, 2).roundOne(t, 1, 1)
+	recorded, fresh := commitments[0], commitments[1]
 
-	// Create nonce tracker
-	tracker := security.NewDefaultFrostNonceTracker()
-
-	// Setup ciphersuite and participants
-	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-	participantIDs := []frost.Identifier{1, 2}
-	keyPackages, _, err := dealer.GenerateShares(nil, 2, 2, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
-
-	participant1 := signing.NewParticipant(keyPackages[0], suite)
-
-	// Generate commitments
-	_, commitments, err := participant1.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitments: %v", err)
-	}
-
-	sessionID := "test-session-reuse"
-
-	// Record commitments
-	err = tracker.RecordSigningCommitments(ctx, sessionID, 1, commitments)
-	if err != nil {
-		t.Fatalf("First commitment recording failed: %v", err)
-	}
-
-	// Test: Attempting to record same commitments again should fail
-	err = tracker.RecordSigningCommitments(ctx, sessionID, 1, commitments)
-	if err == nil {
-		t.Error("Nonce reuse was not detected")
-	}
-
-	// Test: Error should be ErrCommitmentReused
-	if !errors.Is(err, security.ErrCommitmentReused) {
-		t.Errorf("Expected ErrCommitmentReused, got: %v", err)
-	}
-
-	// Test: CheckSigningCommitments should also detect reuse
-	err = tracker.CheckSigningCommitments(ctx, sessionID, 1, commitments)
-	if err == nil {
-		t.Error("CheckSigningCommitments did not detect reuse")
-	}
-
-	if !errors.Is(err, security.ErrCommitmentReused) {
-		t.Errorf("Expected ErrCommitmentReused from Check, got: %v", err)
+	// Reuse of one of the two nonces is enough
+	for _, tc := range []struct {
+		name            string
+		hiding, binding group.Element
+	}{
+		{"BothReused", recorded.HidingNonceCommitment, recorded.BindingNonceCommitment},
+		{"HidingReused", recorded.HidingNonceCommitment, fresh.BindingNonceCommitment},
+		{"BindingReused", fresh.HidingNonceCommitment, recorded.BindingNonceCommitment},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := security.NewDefaultFrostNonceTracker()
+			requireRecorded(t, tracker, "session", 1, recorded)
+			requireReuse(t, tracker, "session", 1, frost.SigningCommitments{
+				Identifier:             1,
+				HidingNonceCommitment:  tc.hiding,
+				BindingNonceCommitment: tc.binding,
+			})
+			// A refused call records neither commitment
+			requireSessionCount(t, tracker, "session", 2)
+			requireRecorded(t, tracker, "session", 1, fresh)
+			requireSessionCount(t, tracker, "session", 4)
+		})
 	}
 }
 
-// TestSection7_3_SessionIsolation verifies that commitments are properly
-// isolated by session ID as required by RFC 9591 Section 7.3.
+// TestSection7_3_SessionIsolation checks that the tracker compares commitments
+// within one session only.
 func TestSection7_3_SessionIsolation(t *testing.T) {
-	ctx := context.Background()
-
-	// Create nonce tracker
 	tracker := security.NewDefaultFrostNonceTracker()
-
-	// Setup ciphersuite and participants
-	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-	participantIDs := []frost.Identifier{1, 2}
-	keyPackages, _, err := dealer.GenerateShares(nil, 2, 2, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
-
-	participant1 := signing.NewParticipant(keyPackages[0], suite)
-
-	// Generate commitments
-	_, commitments, err := participant1.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitments: %v", err)
-	}
-
-	// Test: Same commitments can be used in different sessions
-	err = tracker.RecordSigningCommitments(ctx, "session-1", 1, commitments)
-	if err != nil {
-		t.Errorf("Recording in session-1 failed: %v", err)
-	}
-
-	// Should succeed because it's a different session
-	err = tracker.RecordSigningCommitments(ctx, "session-2", 1, commitments)
-	if err != nil {
-		t.Errorf("Recording same commitments in session-2 failed: %v", err)
-	}
-
-	// But reuse within same session should fail
-	err = tracker.RecordSigningCommitments(ctx, "session-1", 1, commitments)
-	if err == nil {
-		t.Error("Reuse within same session was not detected")
-	}
-
-	if !errors.Is(err, security.ErrCommitmentReused) {
-		t.Errorf("Expected ErrCommitmentReused, got: %v", err)
-	}
+	commitments := trackerCommitments(t)
+	requireRecorded(t, tracker, "session-1", 1, commitments[0])
+	requireRecorded(t, tracker, "session-2", 1, commitments[0])
+	requireReuse(t, tracker, "session-1", 1, commitments[0])
+	requireReuse(t, tracker, "session-2", 1, commitments[0])
 }
 
-// TestSection7_3_ParticipantIsolation verifies that commitments are properly
-// isolated by participant ID as required by RFC 9591 Section 7.3.
+// TestSection7_3_ParticipantIsolation checks that the records of one
+// participant do not affect another one in the same session.
 func TestSection7_3_ParticipantIsolation(t *testing.T) {
-	ctx := context.Background()
-
-	// Create nonce tracker
 	tracker := security.NewDefaultFrostNonceTracker()
-
-	// Setup ciphersuite and participants
-	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-	participantIDs := []frost.Identifier{1, 2, 3}
-	keyPackages, _, err := dealer.GenerateShares(nil, 2, 3, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
-
-	participant1 := signing.NewParticipant(keyPackages[0], suite)
-	participant2 := signing.NewParticipant(keyPackages[1], suite)
-
-	// Generate different commitments for each participant
-	_, commitments1, err := participant1.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitments for participant 1: %v", err)
-	}
-
-	_, commitments2, err := participant2.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitments for participant 2: %v", err)
-	}
-
-	sessionID := "test-session-participants"
-
-	// Test: Different participants should be able to record independently
-	err = tracker.RecordSigningCommitments(ctx, sessionID, 1, commitments1)
-	if err != nil {
-		t.Errorf("Recording for participant 1 failed: %v", err)
-	}
-
-	err = tracker.RecordSigningCommitments(ctx, sessionID, 2, commitments2)
-	if err != nil {
-		t.Errorf("Recording for participant 2 failed: %v", err)
-	}
-
-	// Test: Each participant's reuse should be detected independently
-	err = tracker.RecordSigningCommitments(ctx, sessionID, 1, commitments1)
-	if err == nil {
-		t.Error("Participant 1 nonce reuse was not detected")
-	}
-
-	err = tracker.RecordSigningCommitments(ctx, sessionID, 2, commitments2)
-	if err == nil {
-		t.Error("Participant 2 nonce reuse was not detected")
-	}
+	// Both participants have the same two values, so only the participant differs
+	first := trackerCommitments(t)[0]
+	second := first
+	second.Identifier = 2
+	requireRecorded(t, tracker, "session", 1, first)
+	requireRecorded(t, tracker, "session", 2, second)
+	requireSessionCount(t, tracker, "session", 4)
+	requireReuse(t, tracker, "session", 1, first)
+	requireReuse(t, tracker, "session", 2, second)
+	requireSessionCount(t, tracker, "session", 4)
 }
 
-// TestSection7_3_SessionClearing verifies that sessions can be cleared
-// after successful signature completion as required by RFC 9591 Section 7.3.
 func TestSection7_3_SessionClearing(t *testing.T) {
-	ctx := context.Background()
-
-	// Create nonce tracker
 	tracker := security.NewDefaultFrostNonceTracker()
+	commitments := trackerCommitments(t)
+	requireRecorded(t, tracker, "session", 1, commitments[0])
+	requireRecorded(t, tracker, "other-session", 2, commitments[1])
+	requireSessionCount(t, tracker, "session", 2)
 
-	// Setup ciphersuite and participants
-	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-	participantIDs := []frost.Identifier{1, 2}
-	keyPackages, _, err := dealer.GenerateShares(nil, 2, 2, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
+	if err := tracker.ClearSession(context.Background(), "session"); err != nil {
+		t.Fatalf("ClearSession failed: %v", err)
 	}
+	requireSessionCount(t, tracker, "session", 0)
+	requireSessionCount(t, tracker, "other-session", 2)
 
-	participant1 := signing.NewParticipant(keyPackages[0], suite)
-
-	// Generate commitments
-	_, commitments, err := participant1.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitments: %v", err)
-	}
-
-	sessionID := "test-session-clear"
-
-	// Record commitments
-	err = tracker.RecordSigningCommitments(ctx, sessionID, 1, commitments)
-	if err != nil {
-		t.Fatalf("Recording commitments failed: %v", err)
-	}
-
-	// Verify commitments are tracked
-	count, err := tracker.SessionCommitmentCount(ctx, sessionID)
-	if err != nil {
-		t.Fatalf("SessionCommitmentCount failed: %v", err)
-	}
-	if count != 2 {
-		t.Errorf("Expected 2 commitments before clearing, got %d", count)
-	}
-
-	// Test: Clear session
-	err = tracker.ClearSession(ctx, sessionID)
-	if err != nil {
-		t.Errorf("ClearSession failed: %v", err)
-	}
-
-	// Test: Session should be empty after clearing
-	count, err = tracker.SessionCommitmentCount(ctx, sessionID)
-	if err != nil {
-		t.Fatalf("SessionCommitmentCount after clear failed: %v", err)
-	}
-	if count != 0 {
-		t.Errorf("Expected 0 commitments after clearing, got %d", count)
-	}
-
-	// Test: Same commitments can be used again after clearing
-	err = tracker.RecordSigningCommitments(ctx, sessionID, 1, commitments)
-	if err != nil {
-		t.Errorf("Recording after clear failed: %v", err)
-	}
+	// A cleared session has no record of its commitments
+	requireRecorded(t, tracker, "session", 1, commitments[0])
 }
 
-// TestSection7_3_ExpiredCommitmentClearing verifies that expired commitments
-// can be cleared to prevent unbounded memory growth as recommended by RFC 9591 Section 7.3.
 func TestSection7_3_ExpiredCommitmentClearing(t *testing.T) {
-	ctx := context.Background()
-
-	// Create nonce tracker
 	tracker := security.NewDefaultFrostNonceTracker()
+	requireRecorded(t, tracker, "session", 1, trackerCommitments(t)[0])
 
-	// Setup ciphersuite and participants
-	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-	participantIDs := []frost.Identifier{1, 2}
-	keyPackages, _, err := dealer.GenerateShares(nil, 2, 2, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
-
-	participant1 := signing.NewParticipant(keyPackages[0], suite)
-
-	// Generate commitments
-	_, commitments, err := participant1.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitments: %v", err)
-	}
-
-	sessionID := "test-session-expiry"
-
-	// Record commitments
-	err = tracker.RecordSigningCommitments(ctx, sessionID, 1, commitments)
-	if err != nil {
-		t.Fatalf("Recording commitments failed: %v", err)
-	}
-
-	// Test: No commitments should be expired with a far-future TTL
-	removedCount, err := tracker.ClearExpired(ctx, 24*time.Hour)
-	if err != nil {
-		t.Fatalf("ClearExpired with long TTL failed: %v", err)
-	}
-	if removedCount != 0 {
-		t.Errorf("Expected 0 commitments removed with long TTL, got %d", removedCount)
-	}
-
-	// Test: All commitments should be expired with a zero TTL
-	removedCount, err = tracker.ClearExpired(ctx, 0)
-	if err != nil {
-		t.Fatalf("ClearExpired with zero TTL failed: %v", err)
-	}
-	if removedCount != 2 {
-		t.Errorf("Expected 2 commitments removed with zero TTL, got %d", removedCount)
-	}
-
-	// Verify commitments were cleared
-	count, err := tracker.SessionCommitmentCount(ctx, sessionID)
-	if err != nil {
-		t.Fatalf("SessionCommitmentCount after expiry failed: %v", err)
-	}
-	if count != 0 {
-		t.Errorf("Expected 0 commitments after expiry, got %d", count)
+	for _, step := range []struct {
+		ttl                time.Duration
+		removed, remaining int
+	}{
+		{ttl: 24 * time.Hour, removed: 0, remaining: 2},
+		{ttl: 0, removed: 2, remaining: 0},
+	} {
+		removed, err := tracker.ClearExpired(context.Background(), step.ttl)
+		if err != nil {
+			t.Fatalf("ClearExpired(%v) failed: %v", step.ttl, err)
+		}
+		if removed != step.removed {
+			t.Errorf("ClearExpired(%v) removed %d commitments, want %d", step.ttl, removed, step.removed)
+		}
+		requireSessionCount(t, tracker, "session", step.remaining)
 	}
 }
 
-// TestSection7_3_CheckBeforeRecord verifies that commitments can be checked
-// before recording to detect potential reuse as recommended by RFC 9591 Section 7.3.
 func TestSection7_3_CheckBeforeRecord(t *testing.T) {
-	ctx := context.Background()
-
-	// Create nonce tracker
 	tracker := security.NewDefaultFrostNonceTracker()
+	commitments := trackerCommitments(t)[0]
 
-	// Setup ciphersuite and participants
-	suite := ristretto255_sha512.New()
-	dealer := keygen.NewDealer(suite)
-	participantIDs := []frost.Identifier{1, 2}
-	keyPackages, _, err := dealer.GenerateShares(nil, 2, 2, participantIDs)
-	if err != nil {
-		t.Fatalf("GenerateShares failed: %v", err)
-	}
-
-	participant1 := signing.NewParticipant(keyPackages[0], suite)
-
-	// Generate commitments
-	_, commitments, err := participant1.RoundOne()
-	if err != nil {
-		t.Fatalf("Failed to generate commitments: %v", err)
-	}
-
-	sessionID := "test-session-check"
-
-	// Test: Check should pass for unused commitments
-	err = tracker.CheckSigningCommitments(ctx, sessionID, 1, commitments)
-	if err != nil {
+	if err := tracker.CheckSigningCommitments(context.Background(), "session", 1, commitments); err != nil {
 		t.Errorf("Check for unused commitments failed: %v", err)
 	}
-
-	// Record commitments
-	err = tracker.RecordSigningCommitments(ctx, sessionID, 1, commitments)
-	if err != nil {
-		t.Fatalf("Recording commitments failed: %v", err)
-	}
-
-	// Test: Check should fail for used commitments
-	err = tracker.CheckSigningCommitments(ctx, sessionID, 1, commitments)
-	if err == nil {
-		t.Error("Check did not detect used commitments")
-	}
-
-	if !errors.Is(err, security.ErrCommitmentReused) {
-		t.Errorf("Expected ErrCommitmentReused, got: %v", err)
-	}
+	// Check does not record
+	requireSessionCount(t, tracker, "session", 0)
+	requireRecorded(t, tracker, "session", 1, commitments)
+	requireReuse(t, tracker, "session", 1, commitments)
 }

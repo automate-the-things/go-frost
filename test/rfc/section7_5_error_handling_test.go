@@ -1,4 +1,3 @@
-// RFC 9591 Section 7.5 tests: error sanitization in production, development and disabled modes.
 package rfc
 
 import (
@@ -7,12 +6,77 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jeremyhahn/go-frost/pkg/frost"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
 	"github.com/jeremyhahn/go-frost/pkg/frost/security"
+	"github.com/jeremyhahn/go-frost/pkg/frost/signing"
 )
 
-// TestSection7_5_ProductionModeSanitization verifies that sensitive information
-// is removed in production mode as required by RFC 9591 Section 7.5.
-func TestSection7_5_ProductionModeSanitization(t *testing.T) {
+// These tests cover the error sanitizer of pkg/frost/security. RFC 9591 does
+// not say what an error message may contain, and Section 7.5 is about removing
+// the Coordinator role. The nearest statement is in Section 5.1: the nonce value
+// is secret and MUST NOT be shared. TestSection7_5_SigningWithoutCoordinator is
+// the test of Section 7.5.
+
+// Section 7.5: every participant receives all commitments and signature shares,
+// verifies each share, and aggregates.
+func TestSection7_5_SigningWithoutCoordinator(t *testing.T) {
+	suite := ristretto255_sha512.New()
+	g := newSigningGroup(t, suite, 2, 3)
+	message := []byte("signed without a coordinator")
+
+	nonces, commitments := g.roundOne(t, 1, 3)
+	shares := g.roundTwo(t, nonces, message, commitments)
+
+	var first frost.Signature
+	for i, c := range commitments {
+		self := g.participants[c.Identifier]
+		for _, share := range shares {
+			if err := self.VerifySignatureShare(share, message, commitments); err != nil {
+				t.Fatalf("Participant %d rejects the share of participant %d: %v", c.Identifier, share.Identifier, err)
+			}
+		}
+
+		signature, err := signing.NewAggregator(suite, 2).Aggregate(
+			g.keyPackages[c.Identifier].GroupPublicKey, commitments, message, shares)
+		if err != nil {
+			t.Fatalf("Aggregate failed for participant %d: %v", c.Identifier, err)
+		}
+		g.requireVerifies(t, message, signature)
+		if i == 0 {
+			first = signature
+		} else if !signature.R.Equal(first.R) || !signature.Z.Equal(first.Z) {
+			t.Errorf("Participant %d has a different signature", c.Identifier)
+		}
+	}
+}
+
+// Section 7.5: the signature is invalid if a participant sends different
+// commitments to different participants.
+func TestSection7_5_SplitViewGivesInvalidSignature(t *testing.T) {
+	g := newSigningGroup(t, ristretto255_sha512.New(), 2, 3)
+	message := []byte("signed with a split view")
+
+	nonces, commitments := g.roundOne(t, 1, 3)
+	_, others := g.roundOne(t, 3)
+	splitView := frost.CommitmentList{commitments[0], others[0]}
+
+	share1, err := g.participants[1].RoundTwo(nonces[1], message, splitView)
+	if err != nil {
+		t.Fatalf("RoundTwo failed for participant 1: %v", err)
+	}
+	share3, err := g.participants[3].RoundTwo(nonces[3], message, commitments)
+	if err != nil {
+		t.Fatalf("RoundTwo failed for participant 3: %v", err)
+	}
+	shares := []frost.SignatureShare{share1, share3}
+
+	for _, view := range []frost.CommitmentList{commitments, splitView} {
+		g.requireRejected(t, message, g.aggregate(t, message, view, shares))
+	}
+}
+
+func TestErrorSanitization_ProductionMode(t *testing.T) {
 	sanitizer := security.NewErrorSanitizer(security.DefaultProductionErrorConfig())
 
 	testCases := []struct {
@@ -59,7 +123,6 @@ func TestSection7_5_ProductionModeSanitization(t *testing.T) {
 				}
 			}
 
-			// Verify that [REDACTED] marker is present
 			if !strings.Contains(sanitizedMsg, "[REDACTED]") {
 				t.Errorf("Sanitized message should contain [REDACTED] marker\nOriginal: %s\nSanitized: %s",
 					tc.input.Error(), sanitizedMsg)
@@ -68,9 +131,7 @@ func TestSection7_5_ProductionModeSanitization(t *testing.T) {
 	}
 }
 
-// TestSection7_5_DevelopmentModeSanitization verifies that development mode
-// provides more context while still redacting sensitive values as required by RFC 9591 Section 7.5.
-func TestSection7_5_DevelopmentModeSanitization(t *testing.T) {
+func TestErrorSanitization_DevelopmentMode(t *testing.T) {
 	config := security.DefaultDevelopmentErrorConfig()
 	sanitizer := security.NewErrorSanitizer(config)
 
@@ -110,9 +171,7 @@ func TestSection7_5_DevelopmentModeSanitization(t *testing.T) {
 	}
 }
 
-// TestSection7_5_DisabledModeSanitization verifies that disabled mode
-// returns errors unchanged as required by RFC 9591 Section 7.5.
-func TestSection7_5_DisabledModeSanitization(t *testing.T) {
+func TestErrorSanitization_DisabledMode(t *testing.T) {
 	config := security.ErrorSanitizerConfig{
 		Mode:               security.ErrorSanitizationDisabled,
 		AllowParticipantID: true,
@@ -122,7 +181,6 @@ func TestSection7_5_DisabledModeSanitization(t *testing.T) {
 
 	originalErr := errors.New("signature verification failed: scalar=0x1234567890abcdef1234")
 
-	// Test: Disabled mode returns original error unchanged
 	sanitized := sanitizer.Sanitize(originalErr)
 
 	if sanitized.Error() != originalErr.Error() {
@@ -131,21 +189,16 @@ func TestSection7_5_DisabledModeSanitization(t *testing.T) {
 	}
 }
 
-// TestSection7_5_NilErrorHandling verifies that nil errors are handled correctly
-// as required by RFC 9591 Section 7.5.
-func TestSection7_5_NilErrorHandling(t *testing.T) {
+func TestErrorSanitization_NilError(t *testing.T) {
 	sanitizer := security.NewErrorSanitizer(security.DefaultProductionErrorConfig())
 
-	// Test: Sanitizing nil should return nil
 	sanitized := sanitizer.Sanitize(nil)
 	if sanitized != nil {
 		t.Error("Sanitizing nil error should return nil")
 	}
 }
 
-// TestSection7_5_ErrorTypePreservation verifies that known error types
-// are preserved through sanitization as required by RFC 9591 Section 7.5.
-func TestSection7_5_ErrorTypePreservation(t *testing.T) {
+func TestErrorSanitization_ErrorTypePreservation(t *testing.T) {
 	sanitizer := security.NewErrorSanitizer(security.DefaultProductionErrorConfig())
 
 	testCases := []struct {
@@ -174,7 +227,6 @@ func TestSection7_5_ErrorTypePreservation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sanitized := sanitizer.Sanitize(tc.input)
 
-			// Test: Error type should be preserved
 			if !errors.Is(sanitized, tc.checkType) {
 				t.Errorf("Error type not preserved\nOriginal: %T\nSanitized: %T",
 					tc.input, sanitized)
@@ -183,10 +235,7 @@ func TestSection7_5_ErrorTypePreservation(t *testing.T) {
 	}
 }
 
-// TestSection7_5_SessionIDSanitization verifies that session IDs are handled
-// according to configuration as required by RFC 9591 Section 7.5.
-func TestSection7_5_SessionIDSanitization(t *testing.T) {
-	// Test: Production config doesn't allow session IDs
+func TestErrorSanitization_SessionID(t *testing.T) {
 	prodSanitizer := security.NewErrorSanitizer(security.DefaultProductionErrorConfig())
 
 	sessionErr := errors.New("commitment failed for session: abc-123-def-456")
@@ -196,27 +245,22 @@ func TestSection7_5_SessionIDSanitization(t *testing.T) {
 		t.Error("Production mode should redact session IDs")
 	}
 
-	// Test: Development config allows session IDs
 	devSanitizer := security.NewErrorSanitizer(security.DefaultDevelopmentErrorConfig())
 	sanitized = devSanitizer.Sanitize(sessionErr)
 
-	if !strings.Contains(sanitized.Error(), "session") {
-		t.Error("Development mode should preserve session context")
+	if !strings.Contains(sanitized.Error(), "abc-123-def-456") {
+		t.Errorf("Development mode should keep the session ID, got: %v", sanitized)
 	}
 }
 
-// TestSection7_5_MultipleRedactions verifies that multiple sensitive values
-// are all redacted as required by RFC 9591 Section 7.5.
-func TestSection7_5_MultipleRedactions(t *testing.T) {
+func TestErrorSanitization_MultipleRedactions(t *testing.T) {
 	sanitizer := security.NewErrorSanitizer(security.DefaultProductionErrorConfig())
 
-	// Error with multiple sensitive values
 	complexErr := errors.New("verification failed: hiding=0xabc123def456, binding=0x789012345678, scalar=secret_value_here, signature=base64encodedvalue1234567890")
 
 	sanitized := sanitizer.Sanitize(complexErr)
 	sanitizedMsg := sanitized.Error()
 
-	// Test: None of the sensitive values should remain
 	forbiddenValues := []string{
 		"0xabc123def456",
 		"0x789012345678",
@@ -231,25 +275,20 @@ func TestSection7_5_MultipleRedactions(t *testing.T) {
 		}
 	}
 
-	// Test: [REDACTED] marker should be present
 	if !strings.Contains(sanitizedMsg, "[REDACTED]") {
 		t.Errorf("Sanitized message should contain [REDACTED] markers\nOriginal: %s\nSanitized: %s",
 			complexErr.Error(), sanitizedMsg)
 	}
 }
 
-// TestSection7_5_ByteArrayRedaction verifies that byte arrays are redacted
-// as required by RFC 9591 Section 7.5.
-func TestSection7_5_ByteArrayRedaction(t *testing.T) {
+func TestErrorSanitization_ByteArrayRedaction(t *testing.T) {
 	sanitizer := security.NewErrorSanitizer(security.DefaultProductionErrorConfig())
 
-	// Error with byte array representation
 	byteArrayErr := errors.New("commitment verification failed: bytes=[10, 20, 30, 40, 50, 60, 70, 80]")
 
 	sanitized := sanitizer.Sanitize(byteArrayErr)
 	sanitizedMsg := sanitized.Error()
 
-	// Test: Byte array should be redacted
 	if strings.Contains(sanitizedMsg, "[10, 20, 30") {
 		t.Errorf("Byte array not redacted\nOriginal: %s\nSanitized: %s",
 			byteArrayErr.Error(), sanitizedMsg)
@@ -261,57 +300,48 @@ func TestSection7_5_ByteArrayRedaction(t *testing.T) {
 	}
 }
 
-// TestSection7_5_CommitmentErrorSanitization verifies that commitment-specific
-// errors are properly sanitized as required by RFC 9591 Section 7.5.
-func TestSection7_5_CommitmentErrorSanitization(t *testing.T) {
+func TestErrorSanitization_CommitmentError(t *testing.T) {
 	config := security.DefaultProductionErrorConfig()
 	sanitizer := security.NewErrorSanitizer(config)
 
 	baseErr := security.ErrCommitmentReused
 
-	// Test: Sanitize commitment error with context
 	sanitized := sanitizer.SanitizeCommitmentError("test-session", 42, baseErr)
 
-	// Test: Should contain participant ID (allowed in production)
-	if config.AllowParticipantID && !strings.Contains(sanitized.Error(), "42") {
+	if !config.AllowParticipantID || config.AllowSessionID {
+		t.Fatalf("Production config allows participant ID %t and session ID %t, want true and false",
+			config.AllowParticipantID, config.AllowSessionID)
+	}
+	if !strings.Contains(sanitized.Error(), "42") {
 		t.Error("Commitment error should include participant ID when allowed")
 	}
 
-	// Test: Should not contain session ID (not allowed in production by default)
-	if !config.AllowSessionID && strings.Contains(sanitized.Error(), "test-session") {
+	if strings.Contains(sanitized.Error(), "test-session") {
 		t.Error("Commitment error should not include session ID when not allowed")
 	}
 
-	// Test: Original error type should be preserved
 	if !errors.Is(sanitized, security.ErrCommitmentReused) {
 		t.Error("Commitment error type should be preserved")
 	}
 }
 
-// TestSection7_5_VerificationErrorSanitization verifies that verification-specific
-// errors are properly sanitized as required by RFC 9591 Section 7.5.
-func TestSection7_5_VerificationErrorSanitization(t *testing.T) {
+func TestErrorSanitization_VerificationError(t *testing.T) {
 	sanitizer := security.NewErrorSanitizer(security.DefaultProductionErrorConfig())
 
-	baseErr := errors.New("signature share verification failed: z=0xdeadbeef")
+	baseErr := errors.New("equation does not hold: z=0xdeadbeef")
 
-	// Test: Sanitize verification error
 	sanitized := sanitizer.SanitizeVerificationError("signature share verification", baseErr)
 
-	// Test: Should not contain hex value
 	if strings.Contains(sanitized.Error(), "0xdeadbeef") {
 		t.Error("Verification error should not contain hex values")
 	}
 
-	// Test: Should preserve operation context
-	if !strings.Contains(sanitized.Error(), "verification") {
+	if !strings.Contains(sanitized.Error(), "signature share verification") {
 		t.Error("Verification error should preserve operation context")
 	}
 }
 
-// TestSection7_5_ConfigurationModes verifies different configuration modes
-// work correctly as required by RFC 9591 Section 7.5.
-func TestSection7_5_ConfigurationModes(t *testing.T) {
+func TestErrorSanitization_ConfigurationModes(t *testing.T) {
 	testErr := errors.New("operation failed: scalar=0x123456789abcdef0")
 
 	testCases := []struct {
