@@ -1414,7 +1414,8 @@ func NewMemoryBackend() Backend
 func DefaultOptions() *Options
 ```
 
-`Options` has `Permissions`, `Metadata` and `TTL` in seconds. Errors:
+`Options` has `Permissions`, `Metadata` and `TTL` in seconds. The file backend uses
+only `Permissions`, and the memory backend uses only `TTL` and `Metadata`. Errors:
 `ErrNotFound`, `ErrAlreadyExists`, `ErrInvalidKey`, `ErrPermissionDenied` and
 `ErrStorageClosed`.
 
