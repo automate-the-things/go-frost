@@ -2,10 +2,15 @@ package signing
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
+	"github.com/jeremyhahn/go-frost/pkg/frost/group"
+	"github.com/jeremyhahn/go-frost/pkg/frost/helpers"
 	"github.com/jeremyhahn/go-frost/pkg/frost/keygen"
 )
 
@@ -827,5 +832,381 @@ func TestAggregateWithStrategy_AllCheaters_MissingCommitment(t *testing.T) {
 	culprits := frost.GetCulprits(err)
 	if len(culprits) == 0 {
 		t.Error("Expected at least one culprit for missing commitment")
+	}
+}
+
+// hookSuite replaces the group and single hash functions of a ciphersuite.
+type hookSuite struct {
+	ciphersuite.Ciphersuite
+	grp        group.Group
+	h1, h2, h3 func([]byte) group.Scalar
+}
+
+func (s *hookSuite) Group() group.Group {
+	if s.grp != nil {
+		return s.grp
+	}
+	return s.Ciphersuite.Group()
+}
+
+func (s *hookSuite) H1(m []byte) group.Scalar {
+	if s.h1 != nil {
+		return s.h1(m)
+	}
+	return s.Ciphersuite.H1(m)
+}
+
+func (s *hookSuite) H2(m []byte) group.Scalar {
+	if s.h2 != nil {
+		return s.h2(m)
+	}
+	return s.Ciphersuite.H2(m)
+}
+
+func (s *hookSuite) H3(m []byte) group.Scalar {
+	if s.h3 != nil {
+		return s.h3(m)
+	}
+	return s.Ciphersuite.H3(m)
+}
+
+// deserializeGroup answers one DeserializeScalar call with a fixed result.
+type deserializeGroup struct {
+	group.Group
+	call, calls int
+	scalar      group.Scalar
+	err         error
+}
+
+func (g *deserializeGroup) DeserializeScalar(data []byte) (group.Scalar, error) {
+	g.calls++
+	if g.calls == g.call {
+		return g.scalar, g.err
+	}
+	return g.Group.DeserializeScalar(data)
+}
+
+// aggregateInput holds the arguments of one aggregation.
+type aggregateInput struct {
+	suite       ciphersuite.Ciphersuite
+	publicKey   group.Element
+	commitments frost.CommitmentList
+	msg         []byte
+	shares      []frost.SignatureShare
+	keys        []frost.VerificationShare
+}
+
+func (in aggregateInput) aggregate(strategy CheaterDetectionStrategy) (frost.Signature, error) {
+	return AggregateWithStrategy(in.publicKey, in.commitments, in.msg, in.shares, in.keys, strategy, in.suite, 2)
+}
+
+// newAggregateInput signs with participants 1 and 2 of a 2-of-3 group.
+func newAggregateInput(t *testing.T) aggregateInput {
+	t.Helper()
+	suite := ristretto255_sha512.New()
+	keyPackages, pubKeyPkg, err := keygen.TrustedDealerKeygen(3, 2, []frost.Identifier{1, 2, 3}, suite)
+	if err != nil {
+		t.Fatalf("TrustedDealerKeygen failed: %v", err)
+	}
+	in := aggregateInput{
+		suite:     suite,
+		publicKey: pubKeyPkg.GroupPublicKey,
+		msg:       []byte("test message"),
+		keys:      slices.Clone(keyPackages[0].VerificationShares),
+	}
+	nonces := make([]frost.SigningNonces, 2)
+	for i := range nonces {
+		n, c, err := NewParticipant(*keyPackages[i], suite).RoundOne()
+		if err != nil {
+			t.Fatalf("RoundOne failed: %v", err)
+		}
+		nonces[i] = n
+		in.commitments = append(in.commitments, c)
+	}
+	for i := range nonces {
+		share, err := NewParticipant(*keyPackages[i], suite).RoundTwo(nonces[i], in.msg, in.commitments)
+		if err != nil {
+			t.Fatalf("RoundTwo failed: %v", err)
+		}
+		in.shares = append(in.shares, share)
+	}
+	return in
+}
+
+// wantAggregate is the expected result of one aggregation. An empty text means
+// that no error is expected.
+type wantAggregate struct {
+	text     string
+	target   error
+	culprits []frost.Identifier
+}
+
+func (w wantAggregate) check(t *testing.T, in aggregateInput, strategy CheaterDetectionStrategy) {
+	t.Helper()
+	_, err := in.aggregate(strategy)
+	if w.text == "" {
+		if err != nil {
+			t.Errorf("%s: unexpected error: %v", strategy, err)
+		}
+		return
+	}
+	if err == nil {
+		t.Errorf("%s: no error, want %q", strategy, w.text)
+		return
+	}
+	if err.Error() != w.text {
+		t.Errorf("%s: error %q, want %q", strategy, err, w.text)
+	}
+	if !errors.Is(err, w.target) {
+		t.Errorf("%s: error %q does not wrap %q", strategy, err, w.target)
+	}
+	if got := frost.GetCulprits(err); !slices.Equal(got, w.culprits) {
+		t.Errorf("%s: culprits %v, want %v", strategy, got, w.culprits)
+	}
+}
+
+func TestAggregateWithStrategy_SameSignature(t *testing.T) {
+	in := newAggregateInput(t)
+	want, err := in.aggregate(CheaterDetectionDisabled)
+	if err != nil {
+		t.Fatalf("aggregation failed: %v", err)
+	}
+	if err := NewAggregator(in.suite, 2).Verify(in.msg, want, in.publicKey); err != nil {
+		t.Fatalf("Verify failed: %v", err)
+	}
+	for _, strategy := range []CheaterDetectionStrategy{CheaterDetectionFirstCheater, CheaterDetectionAllCheaters} {
+		got, err := in.aggregate(strategy)
+		if err != nil {
+			t.Fatalf("%s: aggregation failed: %v", strategy, err)
+		}
+		if !slices.Equal(got.R.Bytes(), want.R.Bytes()) || !slices.Equal(got.Z.Bytes(), want.Z.Bytes()) {
+			t.Errorf("%s: signature differs from the one of %s", strategy, CheaterDetectionDisabled)
+		}
+	}
+}
+
+// TestAggregateWithStrategy_CheckOrder starts with every input invalid and
+// repairs one input per step, so each step shows the next check.
+func TestAggregateWithStrategy_CheckOrder(t *testing.T) {
+	valid := newAggregateInput(t)
+	grp := valid.suite.Group()
+	one, err := helpers.IdentifierToScalar(grp, 1)
+	if err != nil {
+		t.Fatalf("IdentifierToScalar failed: %v", err)
+	}
+	suite := &hookSuite{
+		Ciphersuite: valid.suite,
+		h1:          func([]byte) group.Scalar { return one },
+		h2:          func([]byte) group.Scalar { return grp.NewScalar() },
+	}
+
+	identityNonce := slices.Clone(valid.commitments)
+	identityNonce[0].HidingNonceCommitment = grp.Identity()
+
+	// With binding factors of one, the four commitments add up to the identity.
+	cancelling := slices.Clone(valid.commitments)
+	cancelling[1].HidingNonceCommitment = cancelling[0].HidingNonceCommitment.
+		Add(cancelling[0].BindingNonceCommitment).
+		Add(cancelling[1].BindingNonceCommitment).
+		Negate()
+
+	empty := wantAggregate{text: frost.ErrEmptyCommitmentList.Error(), target: frost.ErrEmptyCommitmentList}
+	nilKey := wantAggregate{
+		text:   "parameter groupPublicKey is invalid: cannot be nil: " + frost.ErrInvalidParameters.Error(),
+		target: frost.ErrInvalidParameters,
+	}
+	tooFew := wantAggregate{text: frost.ErrInsufficientParticipants.Error(), target: frost.ErrInsufficientParticipants}
+	nonce := wantAggregate{
+		text:     "participant 1: hiding nonce commitment is identity element: " + frost.ErrIdentityElement.Error(),
+		target:   frost.ErrIdentityElement,
+		culprits: []frost.Identifier{1},
+	}
+	sum := wantAggregate{
+		text:   "verification failed for groupCommitment: group commitment is identity element: " + frost.ErrIdentityElement.Error(),
+		target: frost.ErrIdentityElement,
+	}
+	challenge := wantAggregate{
+		text: "parameter challenge is invalid: failed to compute: verification failed for challenge: " +
+			"computed challenge is zero - possible hash collision: " + frost.ErrInvalidChallenge.Error(),
+		target: frost.ErrInvalidChallenge,
+	}
+
+	in := aggregateInput{suite: suite, msg: valid.msg}
+	steps := []struct {
+		name                 string
+		repair               func()
+		disabled, first, all wantAggregate
+	}{
+		{"commitment list", func() {}, empty, empty, empty},
+		{"group public key", func() { in.commitments = identityNonce }, nilKey, nilKey, nilKey},
+		{"number of shares", func() { in.publicKey = valid.publicKey }, tooFew, tooFew, tooFew},
+		{
+			"verification shares", func() { in.shares = valid.shares },
+			nonce,
+			wantAggregate{
+				text:   "parameter verificationShares is invalid: cannot be empty for verification: " + frost.ErrInvalidParameters.Error(),
+				target: frost.ErrInvalidParameters,
+			},
+			wantAggregate{
+				text:   "parameter verificationShares is invalid: cannot be empty for cheater detection: " + frost.ErrInvalidParameters.Error(),
+				target: frost.ErrInvalidParameters,
+			},
+		},
+		{"nonce commitment", func() { in.keys = valid.keys }, nonce, nonce, nonce},
+		{"group commitment", func() { in.commitments = cancelling }, sum, sum, sum},
+		{"challenge", func() { in.commitments = valid.commitments }, wantAggregate{}, challenge, challenge},
+	}
+	for _, step := range steps {
+		step.repair()
+		t.Run(step.name, func(t *testing.T) {
+			step.disabled.check(t, in, CheaterDetectionDisabled)
+			step.first.check(t, in, CheaterDetectionFirstCheater)
+			step.all.check(t, in, CheaterDetectionAllCheaters)
+		})
+	}
+
+	t.Run("participant scalar", func(t *testing.T) {
+		errScalar := errors.New("scalar rejected")
+		want := wantAggregate{text: "parameter participantScalar is invalid: failed to create: scalar rejected", target: errScalar}
+		for _, strategy := range []CheaterDetectionStrategy{CheaterDetectionFirstCheater, CheaterDetectionAllCheaters} {
+			in := valid
+			in.suite = &hookSuite{Ciphersuite: valid.suite, grp: &deserializeGroup{Group: grp, call: 2, err: errScalar}}
+			want.check(t, in, strategy)
+		}
+	})
+}
+
+// TestAggregateWithStrategy_ShareErrors compares what the first-cheater and the
+// all-cheaters strategies report for the same input.
+func TestAggregateWithStrategy_ShareErrors(t *testing.T) {
+	valid := newAggregateInput(t)
+	grp := valid.suite.Group()
+	one, err := helpers.IdentifierToScalar(grp, 1)
+	if err != nil {
+		t.Fatalf("IdentifierToScalar failed: %v", err)
+	}
+	errScalar := errors.New("scalar rejected")
+
+	good1, good2 := valid.shares[0], valid.shares[1]
+	bad := func(share frost.SignatureShare) frost.SignatureShare {
+		share.SignatureShare = share.SignatureShare.Add(one)
+		return share
+	}
+	key1, key2, key3 := valid.keys[0], valid.keys[1], valid.keys[2]
+	wrongKey1 := frost.VerificationShare{Identifier: 1, VerificationKey: key2.VerificationKey}
+	share3 := frost.SignatureShare{Identifier: 3, SignatureShare: one}
+
+	ok := wantAggregate{}
+	participant := func(id frost.Identifier, reason string, target error) wantAggregate {
+		return wantAggregate{fmt.Sprintf("participant %d: %s: %v", id, reason, target), target, []frost.Identifier{id}}
+	}
+	badShare := func(id frost.Identifier) wantAggregate {
+		return wantAggregate{
+			fmt.Sprintf("invalid signature share from participant %d: signature share verification failed: "+
+				"sig_share*G != commitment + lambda*pk*challenge: %v", id, frost.ErrInvalidSignatureShare),
+			frost.ErrInvalidSignatureShare,
+			[]frost.Identifier{id},
+		}
+	}
+	culprits := func(ids ...frost.Identifier) wantAggregate {
+		from := fmt.Sprintf("s from %d participants", len(ids))
+		if len(ids) == 1 {
+			from = fmt.Sprintf(" from participant %d", ids[0])
+		}
+		return wantAggregate{
+			fmt.Sprintf("invalid signature share%s: signature share verification failed: %v", from, frost.ErrInvalidSignatureShare),
+			frost.ErrInvalidSignatureShare,
+			ids,
+		}
+	}
+
+	tests := []struct {
+		name       string
+		shares     []frost.SignatureShare
+		keys       []frost.VerificationShare
+		grp        func() group.Group
+		first, all wantAggregate
+	}{
+		{name: "one invalid share", shares: []frost.SignatureShare{good1, bad(good2)}, first: badShare(2), all: culprits(2)},
+		{name: "two invalid shares", shares: []frost.SignatureShare{bad(good1), bad(good2)}, first: badShare(1), all: culprits(1, 2)},
+		{name: "order of the shares", shares: []frost.SignatureShare{bad(good2), bad(good1)}, first: badShare(2), all: culprits(2, 1)},
+		{name: "same invalid share twice", shares: []frost.SignatureShare{bad(good1), bad(good1)}, first: badShare(1), all: culprits(1, 1)},
+		{
+			name:   "missing key before invalid share",
+			shares: []frost.SignatureShare{good1, bad(good2)},
+			keys:   []frost.VerificationShare{key2, key3},
+			first:  participant(1, "verification key not found", frost.ErrInvalidParameters),
+			all:    culprits(1, 2),
+		},
+		{
+			name:   "invalid share before missing key",
+			shares: []frost.SignatureShare{bad(good1), good2},
+			keys:   []frost.VerificationShare{key1},
+			first:  badShare(1),
+			all:    culprits(1, 2),
+		},
+		{
+			name:   "no commitment for the share",
+			shares: []frost.SignatureShare{good1, share3},
+			first: wantAggregate{
+				"participant 3: binding factor not found: participant 3: binding factor not found: " + frost.ErrInvalidParticipant.Error(),
+				frost.ErrInvalidParticipant,
+				[]frost.Identifier{3},
+			},
+			all: culprits(3),
+		},
+		{
+			name:   "no key and no commitment for the share",
+			shares: []frost.SignatureShare{good1, share3},
+			keys:   []frost.VerificationShare{key1, key2},
+			first:  participant(3, "verification key not found", frost.ErrInvalidParameters),
+			all:    culprits(3),
+		},
+		{name: "repeated key, valid entry last", keys: []frost.VerificationShare{wrongKey1, key1, key2}, first: badShare(1), all: ok},
+		{name: "repeated key, valid entry first", keys: []frost.VerificationShare{key1, wrongKey1, key2}, first: ok, all: culprits(1)},
+		{
+			name:  "repeated key, nil entry first",
+			keys:  []frost.VerificationShare{{Identifier: 1}, key1, key2},
+			first: participant(1, "verification key not found", frost.ErrInvalidParameters),
+			all:   ok,
+		},
+		{
+			// Calls 1 and 2 convert the identifiers of the commitment list.
+			name:  "identifier of the share is no scalar",
+			grp:   func() group.Group { return &deserializeGroup{Group: grp, call: 3, err: errScalar} },
+			first: wantAggregate{"parameter shareIDScalar is invalid: failed to create: scalar rejected", errScalar, nil},
+			all:   culprits(1),
+		},
+		{
+			name: "no interpolating value",
+			grp:  func() group.Group { return &deserializeGroup{Group: grp, call: 3, scalar: grp.NewScalar()} },
+			first: wantAggregate{
+				"participant 1: failed to compute interpolating value: parameter xi is invalid: not found in x-coordinates: " +
+					frost.ErrInvalidParameters.Error(),
+				frost.ErrInvalidParameters,
+				[]frost.Identifier{1},
+			},
+			all: culprits(1),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for strategy, want := range map[CheaterDetectionStrategy]wantAggregate{
+				CheaterDetectionFirstCheater: tt.first,
+				CheaterDetectionAllCheaters:  tt.all,
+			} {
+				in := valid
+				if tt.shares != nil {
+					in.shares = tt.shares
+				}
+				if tt.keys != nil {
+					in.keys = tt.keys
+				}
+				if tt.grp != nil {
+					in.suite = &hookSuite{Ciphersuite: valid.suite, grp: tt.grp()}
+				}
+				want.check(t, in, strategy)
+			}
+		})
 	}
 }
