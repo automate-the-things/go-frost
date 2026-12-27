@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -274,7 +273,7 @@ func TestNodeFailureHandling(t *testing.T) {
 	if err == nil {
 		t.Fatal("Expected signing to fail with unavailable node")
 	}
-	if !errors.Is(err, syscall.ECONNREFUSED) || !strings.Contains(err.Error(), "participant 2 ") {
+	if !isConnRefused(err) || !strings.Contains(err.Error(), "participant 2 ") {
 		t.Errorf("Expected a refused connection to participant 2, got: %v", err)
 	}
 
@@ -347,19 +346,36 @@ func TestLargeScaleDistributed(t *testing.T) {
 	signAndVerify(t, coordinator, []frost.Identifier{1, 2, 3, 4, 5}, 6, []byte("Large scale distributed test"))
 }
 
-// TestVerifyUndecodableSignature tests that a signature that cannot be decoded is an error, not an invalid signature.
+// TestVerifyUndecodableSignature tests that a signature or a group public key that cannot be decoded is an error,
+// not an invalid signature.
 func TestVerifyUndecodableSignature(t *testing.T) {
 	c := startCluster(t, 2, 3)
 	coordinator := c.coordinator(t, addrsOf(c.nodes...))
+	message := []byte("message")
+	signature := signAndVerify(t, coordinator, []frost.Identifier{1, 2}, 1, message)
+	validR, validZ := signature.R.Bytes(), signature.Z.Bytes()
+	undecodable := []byte{1}
 
-	_, err := post[VerifyResponse](t.Context(), coordinator, 1, "verify", VerifyRequest{
-		Message:        []byte("message"),
-		SignatureR:     []byte{1},
-		SignatureZ:     []byte{1},
-		GroupPublicKey: c.groupPublicKey,
-	})
-	if err == nil || !strings.Contains(err.Error(), "status 400: Invalid signature R") {
-		t.Errorf("Expected status 400 for signature R, got: %v", err)
+	for _, tc := range []struct {
+		name                 string
+		r, z, groupPublicKey []byte
+		want                 string
+	}{
+		{"R", undecodable, undecodable, c.groupPublicKey, "status 400: Invalid signature R"},
+		{"Z", validR, undecodable, c.groupPublicKey, "status 400: Invalid signature Z"},
+		{"group public key", validR, validZ, undecodable, "status 400: Invalid group public key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := post[VerifyResponse](t.Context(), coordinator, 1, "verify", VerifyRequest{
+				Message:        message,
+				SignatureR:     tc.r,
+				SignatureZ:     tc.z,
+				GroupPublicKey: tc.groupPublicKey,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Expected %q, got: %v", tc.want, err)
+			}
+		})
 	}
 }
 
@@ -369,7 +385,7 @@ func TestNodeStartAddressInUse(t *testing.T) {
 	taken := c.nodes[0]
 
 	err := NewNode(2, taken.Addr(), c.suite, taken.keyPackage).Start()
-	if !errors.Is(err, syscall.EADDRINUSE) {
+	if !isAddrInUse(err) {
 		t.Errorf("Expected an address in use, got: %v", err)
 	}
 }
@@ -387,8 +403,27 @@ func TestNodeStop(t *testing.T) {
 	default:
 		t.Error("The serving goroutine still runs after Stop")
 	}
-	if err := node.checkHealth(t.Context()); !errors.Is(err, syscall.ECONNREFUSED) {
+	if err := node.checkHealth(t.Context()); !isConnRefused(err) {
 		t.Errorf("Expected a refused connection after Stop, got: %v", err)
+	}
+}
+
+// TestNodeStopReturnsServeError tests that Stop returns the error that ended the serving goroutine.
+func TestNodeStopReturnsServeError(t *testing.T) {
+	c := startCluster(t, 2, 3, 1)
+	node := NewNode(2, "127.0.0.1:0", c.suite, c.nodes[0].keyPackage)
+	if err := node.Start(); err != nil {
+		t.Fatalf("Failed to start node: %v", err)
+	}
+	if err := node.listener.Close(); err != nil {
+		t.Errorf("close the listener of the node: %v", err)
+	}
+	// Stop must find a server that has failed: a shutdown that comes first ends it without an error.
+	<-node.served
+
+	err := node.Stop()
+	if !errors.Is(err, net.ErrClosed) || !strings.Contains(err.Error(), "node 2: serve: ") {
+		t.Errorf("Expected the serve error of the closed listener, got: %v", err)
 	}
 }
 
