@@ -46,8 +46,8 @@ Results go to standard output as text and errors to standard error. Usage text g
 
 Every output file is JSON, created with mode `0600`. The mode applies only when
 the file is created: a file that already exists keeps the mode it has, so write to
-new paths. The nonces file is always a new file: `commit` refuses a path that
-already exists.
+new paths. The nonces and commitment files are always new files: `commit` refuses
+a path that already exists.
 
 | File | Written by | Secret |
 |---|---|---|
@@ -155,7 +155,7 @@ Round 1. Creates one participant's nonces and the commitment to them.
 |---|---|---|---|---|
 | `--keys` | string | `frost-keys.json` | No | File with this participant's key package |
 | `--id` | unsigned integer | none | Yes | Participant identifier, 1 to 65535 |
-| `--output` | string | `commitment-<id>.json` | No | Commitment file to write |
+| `--output` | string | `commitment-<id>.json` | No | Commitment file to create; the path must not exist, unless it is a pipe or a device such as `/dev/stdout` |
 | `--nonces` | string | `nonces-<id>.json` | No | Nonces file to create; the path must not exist |
 | `--ciphersuite` | string | see [above](#--ciphersuite) | No | Ciphersuite |
 
@@ -166,21 +166,26 @@ frost commit --keys participant-1.json --id 1
 Send the commitment file to the coordinator. It holds `identifier`,
 `hiding_commitment` and `binding_commitment`.
 
-`commit` replaces an existing commitment file only once the new one and its nonces
-are written, so a failed write leaves the old one as it was. It needs write access
-to the directory of the commitment file. It never overwrites a nonces file. If the
-`--nonces` path exists, it exits 1 and changes nothing: delete the old file once its
-signing round is finished or abandoned, or choose another path. `--output` and
-`--nonces` must be different files. If the commitment cannot be written, `commit`
-removes the nonces file it created. If another process replaces either file while
-`commit` runs, it exits 1; do not share a commitment from a run that failed.
+`commit` creates both files and never replaces, changes or deletes one that exists.
+If either path exists, even as a symbolic link, it exits 1 and creates nothing.
+`--output` and `--nonces` must be different files. Before you run `commit` for
+another signature in the same directory, delete both files of the earlier one once
+it is finished or abandoned, or choose other paths.
+
+`--output` may also name a pipe, a terminal or a device such as `/dev/stdout`. When
+the shell redirects standard output to a file, `/dev/stdout` is an existing file and
+is refused.
+
+The nonces are written first. If a later step fails, `commit` exits 1 and names the
+files it created. Do not share the commitment: delete those files and run `commit`
+again.
 
 **The nonces file is secret.** The participant must:
 
 - keep it private, and never send it to the coordinator or another participant;
 - use it for one signature only;
 - delete it afterwards. If the signing session is abandoned or `sign-share` fails,
-  delete it as well and run `commit` again for the next attempt.
+  delete it and the commitment file, and run `commit` again for the next attempt.
 
 ## collect-commitments
 
@@ -229,7 +234,7 @@ frost sign-share --keys participant-1.json --id 1 \
 ```
 
 Send the share file, which holds `identifier` and `share`, to the coordinator.
-Then delete the nonces file.
+Then delete the nonces file and your commitment file.
 
 ## collect-shares
 
@@ -344,18 +349,19 @@ frost commit --keys participant-3.json --id 3
 # Coordinator: send commitments.json to participants 1 and 3
 frost collect-commitments
 
-# Participant 1: send share-1.json to the coordinator, then delete the nonces
+# Participant 1: send share-1.json to the coordinator, then delete the round 1 files
 frost sign-share --keys participant-1.json --id 1 --message "Hello FROST"
-rm nonces-1.json
+rm nonces-1.json commitment-1.json
 
-# Participant 3: send share-3.json to the coordinator, then delete the nonces
+# Participant 3: send share-3.json to the coordinator, then delete the round 1 files
 frost sign-share --keys participant-3.json --id 3 --message "Hello FROST"
-rm nonces-3.json
+rm nonces-3.json commitment-3.json
 
-# Coordinator
+# Coordinator: create and check the signature, then delete the collected files
 frost collect-shares
 frost aggregate --keys group.json --message "Hello FROST" --output sig.json
 frost verify --signature sig.json
+rm commitment-*.json share-*.json
 ```
 
 Use an authenticated channel for the commitments and the shares, so that nobody
