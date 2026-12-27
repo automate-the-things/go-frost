@@ -22,21 +22,13 @@ var p256N = new(big.Int).SetBytes([]byte{
 	0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51,
 })
 
-// bigIntToCtScalar converts a big.Int to ctScalar (for testing)
-func bigIntToCtScalar(x *big.Int) *ctScalar {
-	// Ensure x is reduced modulo n
-	x = new(big.Int).Mod(x, p256N)
-
-	// Convert to 32-byte big-endian
-	b := make([]byte, 32)
-	xBytes := x.Bytes()
-	copy(b[32-len(xBytes):], xBytes)
-
-	return newCTScalarFromBytesWide(b)
+// bigIntToScalar converts a big.Int, reduced modulo n, to a scalar (for testing)
+func bigIntToScalar(x *big.Int) group.Scalar {
+	return NewScalarFromBigInt(new(big.Int).Mod(x, p256N))
 }
 
-// ctScalarToBigInt converts a ctScalar to big.Int (for testing)
-func ctScalarToBigInt(s *ctScalar) *big.Int {
+// scalarToBigInt converts a scalar to big.Int (for testing)
+func scalarToBigInt(s group.Scalar) *big.Int {
 	return new(big.Int).SetBytes(s.Bytes())
 }
 
@@ -55,24 +47,24 @@ func randomBigInt() *big.Int {
 // TestSimpleMul tests a simple multiplication case
 func TestSimpleMul(t *testing.T) {
 	// Test 3 * 5 = 15
-	three := bigIntToCtScalar(big.NewInt(3))
-	five := bigIntToCtScalar(big.NewInt(5))
+	three := bigIntToScalar(big.NewInt(3))
+	five := bigIntToScalar(big.NewInt(5))
 	result := three.Mul(five)
 	expected := big.NewInt(15)
-	got := ctScalarToBigInt(result)
+	got := scalarToBigInt(result)
 	if got.Cmp(expected) != 0 {
 		t.Errorf("3 * 5 = %v, want 15", got)
 	}
 
 	// Test (n-1) * 2 = n - 2 (mod n)
 	nMinus1 := new(big.Int).Sub(p256N, big.NewInt(1))
-	snMinus1 := bigIntToCtScalar(nMinus1)
-	two := bigIntToCtScalar(big.NewInt(2))
+	snMinus1 := bigIntToScalar(nMinus1)
+	two := bigIntToScalar(big.NewInt(2))
 	result = snMinus1.Mul(two)
 
 	expectedBig := new(big.Int).Mul(nMinus1, big.NewInt(2))
 	expectedBig.Mod(expectedBig, p256N)
-	got = ctScalarToBigInt(result)
+	got = scalarToBigInt(result)
 	if got.Cmp(expectedBig) != 0 {
 		t.Errorf("(n-1) * 2 = %v, want %v", got, expectedBig)
 	}
@@ -93,13 +85,13 @@ func TestSimpleMul(t *testing.T) {
 	a.Mod(a, p256N)
 	b.Mod(b, p256N)
 
-	sa := bigIntToCtScalar(a)
-	sb := bigIntToCtScalar(b)
+	sa := bigIntToScalar(a)
+	sb := bigIntToScalar(b)
 	result = sa.Mul(sb)
 
 	expectedBig = new(big.Int).Mul(a, b)
 	expectedBig.Mod(expectedBig, p256N)
-	got = ctScalarToBigInt(result)
+	got = scalarToBigInt(result)
 	if got.Cmp(expectedBig) != 0 {
 		t.Errorf("large * large failed")
 		t.Errorf("a = %x", a)
@@ -109,68 +101,24 @@ func TestSimpleMul(t *testing.T) {
 	}
 }
 
-// TestCTScalarFromBytes tests scalar creation from bytes
-func TestCTScalarFromBytes(t *testing.T) {
-	tests := []struct {
-		name    string
-		bytes   []byte
-		wantNil bool
-	}{
-		{
-			name:    "zero",
-			bytes:   make([]byte, 32),
-			wantNil: false, // zero is valid (0 < n)
-		},
-		{
-			name:    "one",
-			bytes:   append(make([]byte, 31), 1),
-			wantNil: false,
-		},
-		{
-			name:    "max valid (n-1)",
-			bytes:   new(big.Int).Sub(p256N, big.NewInt(1)).FillBytes(make([]byte, 32)),
-			wantNil: false,
-		},
-		{
-			name:    "equal to n (invalid)",
-			bytes:   p256N.FillBytes(make([]byte, 32)),
-			wantNil: true, // n itself is >= n, so invalid
-		},
-		{
-			name:    "wrong length",
-			bytes:   make([]byte, 16),
-			wantNil: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s := newCTScalarFromBytes(tt.bytes)
-			if (s == nil) != tt.wantNil {
-				t.Errorf("newCTScalarFromBytes() nil = %v, want nil = %v", s == nil, tt.wantNil)
-			}
-		})
-	}
-}
-
-// TestCTScalarBytes tests scalar serialization roundtrip
-func TestCTScalarBytes(t *testing.T) {
+// TestScalarBytesAgainstBigInt tests scalar serialization roundtrip
+func TestScalarBytesAgainstBigInt(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		x := randomBigInt()
-		s := bigIntToCtScalar(x)
+		s := bigIntToScalar(x)
 		if s == nil {
-			t.Fatal("bigIntToCtScalar returned nil")
+			t.Fatal("bigIntToScalar returned nil")
 		}
 
-		got := ctScalarToBigInt(s)
+		got := scalarToBigInt(s)
 		if got.Cmp(x) != 0 {
 			t.Errorf("roundtrip failed: got %v, want %v", got, x)
 		}
 	}
 }
 
-// TestCTScalarAdd tests constant-time addition
-func TestCTScalarAdd(t *testing.T) {
+// TestScalarAddAgainstBigInt tests addition
+func TestScalarAddAgainstBigInt(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		a := randomBigInt()
 		b := randomBigInt()
@@ -179,20 +127,20 @@ func TestCTScalarAdd(t *testing.T) {
 		expected := new(big.Int).Add(a, b)
 		expected.Mod(expected, p256N)
 
-		// Compute using ctScalar
-		sa := bigIntToCtScalar(a)
-		sb := bigIntToCtScalar(b)
+		// Compute using Scalar
+		sa := bigIntToScalar(a)
+		sb := bigIntToScalar(b)
 		result := sa.Add(sb)
 
-		got := ctScalarToBigInt(result)
+		got := scalarToBigInt(result)
 		if got.Cmp(expected) != 0 {
 			t.Errorf("Add(%v, %v) = %v, want %v", a, b, got, expected)
 		}
 	}
 }
 
-// TestCTScalarSub tests constant-time subtraction
-func TestCTScalarSub(t *testing.T) {
+// TestScalarSubAgainstBigInt tests subtraction
+func TestScalarSubAgainstBigInt(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		a := randomBigInt()
 		b := randomBigInt()
@@ -201,20 +149,20 @@ func TestCTScalarSub(t *testing.T) {
 		expected := new(big.Int).Sub(a, b)
 		expected.Mod(expected, p256N)
 
-		// Compute using ctScalar
-		sa := bigIntToCtScalar(a)
-		sb := bigIntToCtScalar(b)
+		// Compute using Scalar
+		sa := bigIntToScalar(a)
+		sb := bigIntToScalar(b)
 		result := sa.Sub(sb)
 
-		got := ctScalarToBigInt(result)
+		got := scalarToBigInt(result)
 		if got.Cmp(expected) != 0 {
 			t.Errorf("Sub(%v, %v) = %v, want %v", a, b, got, expected)
 		}
 	}
 }
 
-// TestCTScalarNegate tests constant-time negation
-func TestCTScalarNegate(t *testing.T) {
+// TestScalarNegateAgainstBigInt tests negation
+func TestScalarNegateAgainstBigInt(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		a := randomBigInt()
 
@@ -222,11 +170,11 @@ func TestCTScalarNegate(t *testing.T) {
 		expected := new(big.Int).Neg(a)
 		expected.Mod(expected, p256N)
 
-		// Compute using ctScalar
-		sa := bigIntToCtScalar(a)
+		// Compute using Scalar
+		sa := bigIntToScalar(a)
 		result := sa.Negate()
 
-		got := ctScalarToBigInt(result)
+		got := scalarToBigInt(result)
 		if got.Cmp(expected) != 0 {
 			t.Errorf("Negate(%v) = %v, want %v", a, got, expected)
 		}
@@ -234,16 +182,16 @@ func TestCTScalarNegate(t *testing.T) {
 
 	// Test negate zero
 	t.Run("negate zero", func(t *testing.T) {
-		zero := newCTScalar()
+		zero := NewGroup().NewScalar()
 		result := zero.Negate()
-		if result.IsZero() != 1 {
+		if !result.IsZero() {
 			t.Error("Negate(0) should be 0")
 		}
 	})
 }
 
-// TestCTScalarMul tests constant-time multiplication
-func TestCTScalarMul(t *testing.T) {
+// TestScalarMulAgainstBigInt tests multiplication
+func TestScalarMulAgainstBigInt(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		a := randomBigInt()
 		b := randomBigInt()
@@ -252,32 +200,32 @@ func TestCTScalarMul(t *testing.T) {
 		expected := new(big.Int).Mul(a, b)
 		expected.Mod(expected, p256N)
 
-		// Compute using ctScalar
-		sa := bigIntToCtScalar(a)
-		sb := bigIntToCtScalar(b)
+		// Compute using Scalar
+		sa := bigIntToScalar(a)
+		sb := bigIntToScalar(b)
 		result := sa.Mul(sb)
 
-		got := ctScalarToBigInt(result)
+		got := scalarToBigInt(result)
 		if got.Cmp(expected) != 0 {
 			t.Errorf("Mul(%v, %v) = %v, want %v", a, b, got, expected)
 		}
 	}
 }
 
-// TestCTScalarMulEdgeCases tests multiplication with edge cases
-func TestCTScalarMulEdgeCases(t *testing.T) {
-	one := bigIntToCtScalar(big.NewInt(1))
-	two := bigIntToCtScalar(big.NewInt(2))
+// TestScalarMulEdgeCases tests multiplication with edge cases
+func TestScalarMulEdgeCases(t *testing.T) {
+	one := bigIntToScalar(big.NewInt(1))
+	two := bigIntToScalar(big.NewInt(2))
 
 	// n-1 * n-1 should reduce correctly
 	nMinus1 := new(big.Int).Sub(p256N, big.NewInt(1))
-	snMinus1 := bigIntToCtScalar(nMinus1)
+	snMinus1 := bigIntToScalar(nMinus1)
 
 	result := snMinus1.Mul(snMinus1)
 	expected := new(big.Int).Mul(nMinus1, nMinus1)
 	expected.Mod(expected, p256N)
 
-	got := ctScalarToBigInt(result)
+	got := scalarToBigInt(result)
 	if got.Cmp(expected) != 0 {
 		t.Errorf("Mul(n-1, n-1) = %v, want %v", got, expected)
 	}
@@ -285,9 +233,9 @@ func TestCTScalarMulEdgeCases(t *testing.T) {
 	// 1 * x = x
 	for i := 0; i < 10; i++ {
 		x := randomBigInt()
-		sx := bigIntToCtScalar(x)
+		sx := bigIntToScalar(x)
 		result := one.Mul(sx)
-		got := ctScalarToBigInt(result)
+		got := scalarToBigInt(result)
 		if got.Cmp(x) != 0 {
 			t.Errorf("Mul(1, %v) = %v, want %v", x, got, x)
 		}
@@ -296,19 +244,19 @@ func TestCTScalarMulEdgeCases(t *testing.T) {
 	// 2 * x = x + x
 	for i := 0; i < 10; i++ {
 		x := randomBigInt()
-		sx := bigIntToCtScalar(x)
+		sx := bigIntToScalar(x)
 
 		mul2 := two.Mul(sx)
 		addX := sx.Add(sx)
 
-		if mul2.Equal(addX) != 1 {
+		if !mul2.Equal(addX) {
 			t.Errorf("2*x != x+x for x=%v", x)
 		}
 	}
 }
 
-// TestCTScalarInv tests constant-time inversion
-func TestCTScalarInv(t *testing.T) {
+// TestScalarInvAgainstBigInt tests inversion
+func TestScalarInvAgainstBigInt(t *testing.T) {
 	// Test with a few random values (inversion is slow due to Fermat's method)
 	for i := 0; i < 5; i++ {
 		a := randomBigInt()
@@ -316,82 +264,84 @@ func TestCTScalarInv(t *testing.T) {
 		// Compute using big.Int
 		expected := new(big.Int).ModInverse(a, p256N)
 
-		// Compute using ctScalar
-		sa := bigIntToCtScalar(a)
-		result := sa.Inv()
+		// Compute using Scalar
+		sa := bigIntToScalar(a)
+		result, err := sa.Inv()
+		if err != nil {
+			t.Fatalf("Inv(%v) failed: %v", a, err)
+		}
 
-		got := ctScalarToBigInt(result)
+		got := scalarToBigInt(result)
 		if got.Cmp(expected) != 0 {
 			t.Errorf("Inv(%v) = %v, want %v", a, got, expected)
 		}
 
 		// Verify a * a^(-1) = 1
 		product := sa.Mul(result)
-		if ctScalarToBigInt(product).Cmp(big.NewInt(1)) != 0 {
+		if scalarToBigInt(product).Cmp(big.NewInt(1)) != 0 {
 			t.Errorf("a * a^(-1) != 1 for a=%v", a)
 		}
 	}
 }
 
-// TestCTScalarEqual tests constant-time equality
-func TestCTScalarEqual(t *testing.T) {
+// TestScalarEqualAgainstBigInt tests equality
+func TestScalarEqualAgainstBigInt(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		a := randomBigInt()
 		b := randomBigInt()
 
-		sa := bigIntToCtScalar(a)
-		sb := bigIntToCtScalar(b)
-		saCopy := bigIntToCtScalar(a)
+		sa := bigIntToScalar(a)
+		sb := bigIntToScalar(b)
+		saCopy := bigIntToScalar(a)
 
 		// Same values should be equal
-		if sa.Equal(saCopy) != 1 {
-			t.Errorf("Equal(%v, %v) = 0, want 1", a, a)
+		if !sa.Equal(saCopy) {
+			t.Errorf("Equal(%v, %v) = false, want true", a, a)
 		}
 
 		// Different values should not be equal
-		if a.Cmp(b) != 0 && sa.Equal(sb) != 0 {
-			t.Errorf("Equal(%v, %v) = 1, want 0", a, b)
+		if a.Cmp(b) != 0 && sa.Equal(sb) {
+			t.Errorf("Equal(%v, %v) = true, want false", a, b)
 		}
 	}
 }
 
-// TestCTScalarIsZero tests constant-time zero check
-func TestCTScalarIsZero(t *testing.T) {
-	zero := newCTScalar()
-	if zero.IsZero() != 1 {
-		t.Error("IsZero(0) should be 1")
+// TestScalarIsZeroAgainstBigInt tests zero check
+func TestScalarIsZeroAgainstBigInt(t *testing.T) {
+	zero := NewGroup().NewScalar()
+	if !zero.IsZero() {
+		t.Error("IsZero(0) should be true")
 	}
 
-	one := bigIntToCtScalar(big.NewInt(1))
-	if one.IsZero() != 0 {
-		t.Error("IsZero(1) should be 0")
+	one := bigIntToScalar(big.NewInt(1))
+	if one.IsZero() {
+		t.Error("IsZero(1) should be false")
 	}
 
 	for i := 0; i < 50; i++ {
 		x := randomBigInt()
-		sx := bigIntToCtScalar(x)
-		if sx.IsZero() != 0 {
-			t.Errorf("IsZero(%v) should be 0", x)
+		sx := bigIntToScalar(x)
+		if sx.IsZero() {
+			t.Errorf("IsZero(%v) should be false", x)
 		}
 	}
 }
 
-// TestCTScalarCopy tests scalar copying
-func TestCTScalarCopy(t *testing.T) {
+// TestScalarCopyAgainstBigInt tests scalar copying
+func TestScalarCopyAgainstBigInt(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		a := randomBigInt()
-		sa := bigIntToCtScalar(a)
-		saCopy := sa.copy()
+		sa := bigIntToScalar(a)
+		saCopy := sa.Copy()
 
-		if sa.Equal(saCopy) != 1 {
+		if !sa.Equal(saCopy) {
 			t.Error("copy should produce equal scalar")
 		}
 
-		// Modify original, copy should be unchanged
-		one := bigIntToCtScalar(big.NewInt(1))
-		sa.Set(one)
+		// Overwrite the original, copy should be unchanged
+		sa.(*Scalar).Zeroize()
 
-		if sa.Equal(saCopy) == 1 && ctScalarToBigInt(sa).Cmp(big.NewInt(1)) == 0 {
+		if !sa.IsZero() || scalarToBigInt(saCopy).Cmp(a) != 0 {
 			t.Error("copy should be independent of original")
 		}
 	}
@@ -408,8 +358,8 @@ func TestTimingConstancy(t *testing.T) {
 	const threshold = 5.0 // t-statistic threshold
 
 	// Generate test values: some with many 1 bits, some with few
-	highWeight := make([]*ctScalar, iterations)
-	lowWeight := make([]*ctScalar, iterations)
+	highWeight := make([]group.Scalar, iterations)
+	lowWeight := make([]group.Scalar, iterations)
 
 	for i := 0; i < iterations; i++ {
 		// High Hamming weight: all 0xFF bytes
@@ -420,12 +370,12 @@ func TestTimingConstancy(t *testing.T) {
 		if highInt.Sign() == 0 {
 			highInt = big.NewInt(1)
 		}
-		highWeight[i] = bigIntToCtScalar(highInt)
+		highWeight[i] = bigIntToScalar(highInt)
 
 		// Low Hamming weight: only a few bits set
 		lowBytes := make([]byte, 32)
 		lowBytes[31] = byte(i%255 + 1) // Ensure non-zero
-		lowWeight[i] = bigIntToCtScalar(new(big.Int).SetBytes(lowBytes))
+		lowWeight[i] = bigIntToScalar(new(big.Int).SetBytes(lowBytes))
 	}
 
 	// Test multiplication timing
@@ -480,7 +430,7 @@ func TestTimingConstancy(t *testing.T) {
 
 		for i := 0; i < iterations; i++ {
 			// Equal values
-			copy1 := highWeight[i].copy()
+			copy1 := highWeight[i].Copy()
 			start := time.Now()
 			_ = highWeight[i].Equal(copy1)
 			equalTimes = append(equalTimes, time.Since(start).Nanoseconds())
@@ -550,164 +500,6 @@ func sqrt(x float64) float64 {
 		z = 0.5 * (z + x/z)
 	}
 	return z
-}
-
-// BenchmarkCTScalarMul benchmarks constant-time multiplication
-func BenchmarkCTScalarMul(b *testing.B) {
-	x := randomBigInt()
-	y := randomBigInt()
-	sx := bigIntToCtScalar(x)
-	sy := bigIntToCtScalar(y)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = sx.Mul(sy)
-	}
-}
-
-// BenchmarkCTScalarInv benchmarks constant-time inversion
-func BenchmarkCTScalarInv(b *testing.B) {
-	x := randomBigInt()
-	sx := bigIntToCtScalar(x)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = sx.Inv()
-	}
-}
-
-// BenchmarkCTScalarAdd benchmarks constant-time addition
-func BenchmarkCTScalarAdd(b *testing.B) {
-	x := randomBigInt()
-	y := randomBigInt()
-	sx := bigIntToCtScalar(x)
-	sy := bigIntToCtScalar(y)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = sx.Add(sy)
-	}
-}
-
-// TestCTScalarSetOne tests the SetOne method
-func TestCTScalarSetOne(t *testing.T) {
-	s := newCTScalar()
-	if s.IsZero() != 1 {
-		t.Fatal("new scalar should be zero")
-	}
-
-	s.SetOne()
-
-	// Verify scalar is now 1
-	got := ctScalarToBigInt(s)
-	if got.Cmp(big.NewInt(1)) != 0 {
-		t.Errorf("SetOne: got %v, want 1", got)
-	}
-
-	// Verify by multiplication: 1 * x = x
-	x := randomBigInt()
-	sx := bigIntToCtScalar(x)
-	result := s.Mul(sx)
-	if result.Equal(sx) != 1 {
-		t.Error("1 * x should equal x")
-	}
-}
-
-// TestCTScalarSetZero tests the SetZero method
-func TestCTScalarSetZero(t *testing.T) {
-	// Start with non-zero scalar
-	s := bigIntToCtScalar(big.NewInt(42))
-	if s.IsZero() != 0 {
-		t.Fatal("scalar 42 should not be zero")
-	}
-
-	s.SetZero()
-
-	// Verify scalar is now 0
-	if s.IsZero() != 1 {
-		t.Error("SetZero: scalar should be zero after SetZero")
-	}
-
-	got := ctScalarToBigInt(s)
-	if got.Cmp(big.NewInt(0)) != 0 {
-		t.Errorf("SetZero: got %v, want 0", got)
-	}
-}
-
-// TestCTScalarSelectConditional tests the selectConditional method
-func TestCTScalarSelectConditional(t *testing.T) {
-	a := bigIntToCtScalar(big.NewInt(42))
-	b := bigIntToCtScalar(big.NewInt(100))
-
-	// Test with cond = 0 (should leave a unchanged)
-	aCopy := a.copy()
-	aCopy.selectConditional(b, 0)
-	if aCopy.Equal(a) != 1 {
-		t.Error("selectConditional with cond=0 should leave scalar unchanged")
-	}
-
-	// Test with cond = 1 (should set to b)
-	aCopy2 := a.copy()
-	aCopy2.selectConditional(b, 1)
-	if aCopy2.Equal(b) != 1 {
-		t.Error("selectConditional with cond=1 should set scalar to new value")
-	}
-}
-
-// TestCTScalarIsLessThanOrder tests the isLessThanOrder method
-func TestCTScalarIsLessThanOrder(t *testing.T) {
-	// All valid scalars are < order (they're always reduced)
-	for i := 0; i < 10; i++ {
-		x := randomBigInt()
-		sx := bigIntToCtScalar(x)
-		if !sx.isLessThanOrder() {
-			t.Errorf("scalar %v should be less than order", x)
-		}
-	}
-
-	// Zero is < order
-	zero := newCTScalar()
-	if !zero.isLessThanOrder() {
-		t.Error("zero should be less than order")
-	}
-
-	// n-1 is < order
-	nMinus1 := new(big.Int).Sub(p256N, big.NewInt(1))
-	snMinus1 := bigIntToCtScalar(nMinus1)
-	if !snMinus1.isLessThanOrder() {
-		t.Error("n-1 should be less than order")
-	}
-}
-
-// TestCTScalarFromBytesWide tests newCTScalarFromBytesWide
-func TestCTScalarFromBytesWide(t *testing.T) {
-	// Test with value that's exactly n (should reduce to 0)
-	nBytes := p256N.FillBytes(make([]byte, 32))
-	s := newCTScalarFromBytesWide(nBytes)
-	if s == nil {
-		t.Fatal("newCTScalarFromBytesWide returned nil")
-	}
-	if s.IsZero() != 1 {
-		t.Error("n mod n should be 0")
-	}
-
-	// Test with value > n (should reduce)
-	nPlus1 := new(big.Int).Add(p256N, big.NewInt(1))
-	nPlus1Bytes := nPlus1.FillBytes(make([]byte, 32))
-	s = newCTScalarFromBytesWide(nPlus1Bytes)
-	if s == nil {
-		t.Fatal("newCTScalarFromBytesWide returned nil")
-	}
-	got := ctScalarToBigInt(s)
-	if got.Cmp(big.NewInt(1)) != 0 {
-		t.Errorf("(n+1) mod n = %v, want 1", got)
-	}
-
-	// Test with wrong length
-	s = newCTScalarFromBytesWide(make([]byte, 16))
-	if s != nil {
-		t.Error("newCTScalarFromBytesWide with wrong length should return nil")
-	}
 }
 
 // Literal 32-byte encodings used to pin the scalar arithmetic.
