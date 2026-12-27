@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
 	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
@@ -339,6 +340,333 @@ func TestFrostNonceTracker_OtherStore(t *testing.T) {
 			if tc.count > 0 {
 				err = tracker.RecordSigningCommitments(context.Background(), sessionID, participantID, commitments)
 				requireRefused(t, err, "hiding", ErrCommitmentReused)
+			}
+		})
+	}
+}
+
+// blockingStore is a store without a pair write that counts its calls for each
+// session. The first call for the session blocked waits until release is closed.
+type blockingStore struct {
+	CommitmentTracker
+	blocked          string
+	entered, release chan struct{}
+
+	mu    sync.Mutex
+	calls map[string]int
+}
+
+func newBlockingStore(blocked string) *blockingStore {
+	return &blockingStore{
+		CommitmentTracker: NewInMemoryCommitmentTracker(),
+		blocked:           blocked,
+		entered:           make(chan struct{}),
+		release:           make(chan struct{}),
+		calls:             make(map[string]int),
+	}
+}
+
+func (s *blockingStore) called(sessionID string) {
+	s.mu.Lock()
+	s.calls[sessionID]++
+	first := s.calls[sessionID] == 1
+	s.mu.Unlock()
+
+	if first && sessionID == s.blocked {
+		close(s.entered)
+		<-s.release
+	}
+}
+
+func (s *blockingStore) callCount(sessionID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls[sessionID]
+}
+
+func (s *blockingStore) CheckCommitment(ctx context.Context, commitment CommitmentIdentifier) error {
+	s.called(commitment.SessionID)
+	return s.CommitmentTracker.CheckCommitment(ctx, commitment)
+}
+
+func (s *blockingStore) RecordCommitment(ctx context.Context, commitment CommitmentIdentifier) error {
+	s.called(commitment.SessionID)
+	return s.CommitmentTracker.RecordCommitment(ctx, commitment)
+}
+
+// observedContext closes observed when Done is called for the first time.
+type observedContext struct {
+	context.Context
+	once     sync.Once
+	observed chan struct{}
+}
+
+func (c *observedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.observed) })
+	return c.Context.Done()
+}
+
+// receive returns the next value of ch, or stops a test that would block for ever.
+func receive[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(30 * time.Second):
+		t.Fatalf("no result: %s", what)
+		panic("unreachable")
+	}
+}
+
+// TestFrostNonceTracker_WaitEndsWithContext tests that a call which waits for
+// another one returns when its context ends, and does not use the store.
+func TestFrostNonceTracker_WaitEndsWithContext(t *testing.T) {
+	const participantID = frost.Identifier(1)
+	const blocked, waiting = "test-session-blocked", "test-session-waiting"
+	commitments := frost.SigningCommitments{
+		HidingNonceCommitment:  randomNonceCommitment(t),
+		BindingNonceCommitment: randomNonceCommitment(t),
+	}
+
+	for trackerName, newTracker := range map[string]func(CommitmentTracker) *FrostNonceTracker{
+		"constructor": NewFrostNonceTracker,
+		"literal":     func(store CommitmentTracker) *FrostNonceTracker { return &FrostNonceTracker{tracker: store} },
+	} {
+		for _, tc := range []struct {
+			name    string
+			timeout time.Duration
+			// cancelBefore and cancelWaiting tell when the context is canceled
+			cancelBefore, cancelWaiting bool
+			want                        error
+		}{
+			{name: "canceled before the call", timeout: time.Hour, cancelBefore: true, want: context.Canceled},
+			{name: "canceled during the wait", timeout: time.Hour, cancelWaiting: true, want: context.Canceled},
+			{name: "deadline before the call", timeout: -time.Second, want: context.DeadlineExceeded},
+			{name: "deadline during the wait", timeout: 50 * time.Millisecond, want: context.DeadlineExceeded},
+		} {
+			t.Run(trackerName+"/"+tc.name, func(t *testing.T) {
+				store := newBlockingStore(blocked)
+				release := sync.OnceFunc(func() { close(store.release) })
+				t.Cleanup(release)
+				tracker := newTracker(store)
+				record := func(ctx context.Context, sessionID string) <-chan error {
+					result := make(chan error, 1)
+					go func() {
+						result <- tracker.RecordSigningCommitments(ctx, sessionID, participantID, commitments)
+					}()
+					return result
+				}
+
+				first := record(context.Background(), blocked)
+				receive(t, store.entered, "first call of the store")
+
+				ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
+				defer cancel()
+				if tc.cancelBefore {
+					cancel()
+				}
+				observed := &observedContext{Context: ctx, observed: make(chan struct{})}
+				second := record(observed, waiting)
+				if tc.cancelWaiting {
+					receive(t, observed.observed, "wait of the second call")
+					cancel()
+				}
+
+				// The first call is still in the store
+				if err := receive(t, second, "second call"); !errors.Is(err, tc.want) {
+					t.Errorf("expected %v, got: %v", tc.want, err)
+				}
+				if calls := store.callCount(waiting); calls != 0 {
+					t.Errorf("the store got %d calls of the second call, want 0", calls)
+				}
+
+				release()
+				if err := receive(t, first, "first call"); err != nil {
+					t.Errorf("first call failed: %v", err)
+				}
+				if err := receive(t, record(context.Background(), waiting), "third call"); err != nil {
+					t.Errorf("third call failed: %v", err)
+				}
+				requireSessionCount(t, tracker, blocked, 2)
+				requireSessionCount(t, tracker, waiting, 2)
+			})
+		}
+	}
+}
+
+// TestFrostNonceTracker_EndedContext tests that a call with an ended context
+// does not use the store, also if no other call is active.
+func TestFrostNonceTracker_EndedContext(t *testing.T) {
+	const sessionID = "test-session-ended"
+	const participantID = frost.Identifier(1)
+	commitments := frost.SigningCommitments{
+		HidingNonceCommitment:  randomNonceCommitment(t),
+		BindingNonceCommitment: randomNonceCommitment(t),
+	}
+	store := newBlockingStore("")
+	tracker := NewFrostNonceTracker(store)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// A select with two ready cases takes a random one, so one call is not enough
+	for range 100 {
+		err := tracker.RecordSigningCommitments(ctx, sessionID, participantID, commitments)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got: %v", err)
+		}
+	}
+	if calls := store.callCount(sessionID); calls != 0 {
+		t.Errorf("the store got %d calls, want 0", calls)
+	}
+
+	// The refused calls do not keep a later one waiting
+	ctx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := tracker.RecordSigningCommitments(ctx, sessionID, participantID, commitments); err != nil {
+		t.Errorf("RecordSigningCommitments failed: %v", err)
+	}
+	requireSessionCount(t, tracker, sessionID, 2)
+}
+
+// storeError is an error type of a store.
+type storeError struct{ call int }
+
+func (e *storeError) Error() string { return fmt.Sprintf("store call %d failed", e.call) }
+
+// erroringStore is a store without a pair write. It returns a storeError at the
+// check or write with the number failAt.
+type erroringStore struct {
+	CommitmentTracker
+	failAt, calls int
+}
+
+func (s *erroringStore) next() error {
+	s.calls++
+	if s.calls == s.failAt {
+		return &storeError{call: s.calls}
+	}
+	return nil
+}
+
+func (s *erroringStore) CheckCommitment(ctx context.Context, commitment CommitmentIdentifier) error {
+	if err := s.next(); err != nil {
+		return err
+	}
+	return s.CommitmentTracker.CheckCommitment(ctx, commitment)
+}
+
+func (s *erroringStore) RecordCommitment(ctx context.Context, commitment CommitmentIdentifier) error {
+	if err := s.next(); err != nil {
+		return err
+	}
+	return s.CommitmentTracker.RecordCommitment(ctx, commitment)
+}
+
+// TestFrostNonceTracker_ErrorText tests that the errors of the tracker name the
+// session and the participant only as the global sanitizer allows it.
+func TestFrostNonceTracker_ErrorText(t *testing.T) {
+	const sessionID = "test-session-text"
+	const participantID = frost.Identifier(4711)
+	ctx := context.Background()
+	recorded := frost.SigningCommitments{
+		HidingNonceCommitment:  randomNonceCommitment(t),
+		BindingNonceCommitment: randomNonceCommitment(t),
+	}
+	fresh := frost.SigningCommitments{
+		HidingNonceCommitment:  randomNonceCommitment(t),
+		BindingNonceCommitment: randomNonceCommitment(t),
+	}
+
+	for _, tc := range []struct {
+		name                 string
+		config               ErrorSanitizerConfig
+		participant, session bool
+		identifiers          string
+	}{
+		{"production", DefaultProductionErrorConfig(), true, false, " for participant 4711"},
+		{"development", DefaultDevelopmentErrorConfig(), true, true, " for participant 4711 in session test-session-text"},
+		{"no identifiers", ErrorSanitizerConfig{}, false, false, ""},
+		{"session only", ErrorSanitizerConfig{AllowSessionID: true}, false, true, " in session test-session-text"},
+		{"disabled", ErrorSanitizerConfig{Mode: ErrorSanitizationDisabled}, true, true,
+			" for participant 4711 in session test-session-text"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := globalSanitizer
+			t.Cleanup(func() { SetGlobalSanitizer(original) })
+			SetGlobalSanitizer(NewErrorSanitizer(tc.config))
+
+			requireText := func(err error, step string) {
+				t.Helper()
+				cause := errors.Unwrap(err)
+				if cause == nil {
+					t.Errorf("%s: expected an error with a cause, got: %v", step, err)
+					return
+				}
+				if want := step + " failed" + tc.identifiers + ": " + cause.Error(); err.Error() != want {
+					t.Errorf("expected the text %q, got %q", want, err.Error())
+				}
+				if got := strings.Contains(err.Error(), sessionID); got != tc.session {
+					t.Errorf("%s: session ID in the text: %t, want %t: %v", step, got, tc.session, err)
+				}
+				if got := strings.Contains(err.Error(), "4711"); got != tc.participant {
+					t.Errorf("%s: participant ID in the text: %t, want %t: %v", step, got, tc.participant, err)
+				}
+			}
+
+			// The in-memory store refuses the recorded commitment of the pair
+			tracker := NewDefaultFrostNonceTracker()
+			if err := tracker.RecordSigningCommitments(ctx, sessionID, participantID, recorded); err != nil {
+				t.Fatalf("RecordSigningCommitments failed: %v", err)
+			}
+			for refused, commitments := range map[string]frost.SigningCommitments{
+				"hiding": {
+					HidingNonceCommitment: recorded.HidingNonceCommitment, BindingNonceCommitment: fresh.BindingNonceCommitment,
+				},
+				"binding": {
+					HidingNonceCommitment: fresh.HidingNonceCommitment, BindingNonceCommitment: recorded.BindingNonceCommitment,
+				},
+			} {
+				for step, err := range map[string]error{
+					"check":     tracker.CheckSigningCommitments(ctx, sessionID, participantID, commitments),
+					"recording": tracker.RecordSigningCommitments(ctx, sessionID, participantID, commitments),
+				} {
+					requireText(err, refused+" commitment "+step)
+					if !errors.Is(err, ErrCommitmentReused) {
+						t.Errorf("%s %s: expected ErrCommitmentReused, got: %v", refused, step, err)
+					}
+				}
+			}
+
+			// Another store fails in each of its calls
+			for _, call := range []struct {
+				step   string
+				method func(*FrostNonceTracker, context.Context, string, frost.Identifier, frost.SigningCommitments) error
+				failAt int
+			}{
+				{"hiding commitment check", (*FrostNonceTracker).CheckSigningCommitments, 1},
+				{"binding commitment check", (*FrostNonceTracker).CheckSigningCommitments, 2},
+				{"hiding commitment recording", (*FrostNonceTracker).RecordSigningCommitments, 1},
+				{"binding commitment recording", (*FrostNonceTracker).RecordSigningCommitments, 2},
+				{"hiding commitment recording", (*FrostNonceTracker).RecordSigningCommitments, 3},
+				{"binding commitment recording", (*FrostNonceTracker).RecordSigningCommitments, 4},
+			} {
+				store := &erroringStore{CommitmentTracker: NewInMemoryCommitmentTracker(), failAt: call.failAt}
+				err := call.method(NewFrostNonceTracker(store), ctx, sessionID, participantID, fresh)
+				requireText(err, call.step)
+				var cause *storeError
+				if !errors.As(err, &cause) || cause.call != call.failAt {
+					t.Errorf("%s: expected the error of store call %d, got: %v", call.step, call.failAt, err)
+				}
+			}
+
+			// The context ends before the call uses the store
+			ended, cancel := context.WithCancel(ctx)
+			cancel()
+			store := &erroringStore{CommitmentTracker: NewInMemoryCommitmentTracker()}
+			err := NewFrostNonceTracker(store).RecordSigningCommitments(ended, sessionID, participantID, fresh)
+			requireText(err, "commitment recording")
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("expected context.Canceled, got: %v", err)
 			}
 		})
 	}
