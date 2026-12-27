@@ -1,6 +1,6 @@
 # FROST Architecture Overview
 
-> **Status: REFERENCE** · Last verified: 2026-12-23
+> **Status: REFERENCE** · Last verified: 2026-12-27
 > As-built layering of go-frost. Package paths are relative to the repository root.
 
 go-frost is a library in six layers. [Components](components.md) describes each layer, the errors, the build targets and the file tree. [Two-round signing: architecture](../two-round-signing/architecture.md) covers the protocol's trust model, cost and size limits.
