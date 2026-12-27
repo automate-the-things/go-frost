@@ -1004,10 +1004,10 @@ func TestAggregateWithStrategy_CheckOrder(t *testing.T) {
 	identityNonce[0].HidingNonceCommitment = grp.Identity()
 
 	// With binding factors of one, the four commitments add up to the identity.
-	cancelling := slices.Clone(valid.commitments)
-	cancelling[1].HidingNonceCommitment = cancelling[0].HidingNonceCommitment.
-		Add(cancelling[0].BindingNonceCommitment).
-		Add(cancelling[1].BindingNonceCommitment).
+	canceling := slices.Clone(valid.commitments)
+	canceling[1].HidingNonceCommitment = canceling[0].HidingNonceCommitment.
+		Add(canceling[0].BindingNonceCommitment).
+		Add(canceling[1].BindingNonceCommitment).
 		Negate()
 
 	empty := wantAggregate{text: frost.ErrEmptyCommitmentList.Error(), target: frost.ErrEmptyCommitmentList}
@@ -1053,7 +1053,7 @@ func TestAggregateWithStrategy_CheckOrder(t *testing.T) {
 			},
 		},
 		{"nonce commitment", func() { in.keys = valid.keys }, nonce, nonce, nonce},
-		{"group commitment", func() { in.commitments = cancelling }, sum, sum, sum},
+		{"group commitment", func() { in.commitments = canceling }, sum, sum, sum},
 		{"challenge", func() { in.commitments = valid.commitments }, wantAggregate{}, challenge, challenge},
 	}
 	for _, step := range steps {
