@@ -416,10 +416,13 @@ func TestSection7_4_HistoryCleanup(t *testing.T) {
 		t.Errorf("Expected 1 record removed, got %d", removed)
 	}
 
-	// Verify history was cleared
-	_, err = tracker.GetMisbehaviorHistory(participantID, 0)
-	if err != security.ErrParticipantNotFound {
-		t.Error("Expected ErrParticipantNotFound after cleanup, history should be gone")
+	// Verify history was cleared; the participant itself is still tracked
+	history, err = tracker.GetMisbehaviorHistory(participantID, 0)
+	if err != nil {
+		t.Errorf("GetMisbehaviorHistory after cleanup failed: %v", err)
+	}
+	if history == nil || len(history) != 0 {
+		t.Errorf("Expected an empty history after cleanup, got %#v", history)
 	}
 }
 
