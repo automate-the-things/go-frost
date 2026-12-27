@@ -1,6 +1,8 @@
 package dkg
 
 import (
+	"errors"
+	"slices"
 	"testing"
 
 	"github.com/jeremyhahn/go-frost/pkg/frost"
@@ -276,10 +278,13 @@ func TestDKGRound3_InvalidShare(t *testing.T) {
 	corruptedShare, _ := grp.RandomScalar()
 	round2ForP1[frost.Identifier(2)].SigningShare = corruptedShare
 
-	// Part3 should fail due to invalid share
+	// Part3 should fail due to invalid share, and blame its sender
 	_, _, err := Part3(round2SecretPackages[id1], round1ForP1, round2ForP1, suite)
-	if err == nil {
-		t.Error("expected error for invalid share")
+	if !errors.Is(err, frost.ErrInvalidKeyShare) {
+		t.Fatalf("Part3 error = %v, want one that wraps %v", err, frost.ErrInvalidKeyShare)
+	}
+	if got, want := frost.GetCulprits(err), []frost.Identifier{2}; !slices.Equal(got, want) {
+		t.Errorf("Part3 error culprits = %v, want %v", got, want)
 	}
 }
 

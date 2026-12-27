@@ -232,8 +232,12 @@ func TestDKG_PinnedOutputs(t *testing.T) {
 					if peer == id {
 						continue
 					}
-					addScalar(round2, "share for", peer, shares[peer].SigningShare)
-					received[peer][id] = shares[peer]
+					share := shares[peer]
+					if share == nil || share.SigningShare == nil {
+						t.Fatalf("Part2(%d) returned no signing share for %d", id, peer)
+					}
+					addScalar(round2, "share for", peer, share.SigningShare)
+					received[peer][id] = share
 				}
 				round2Secrets[id] = secret
 			}
