@@ -203,8 +203,8 @@ type CulpritError interface {
 func GetCulprits(err error) []Identifier
 ```
 
-`GetCulprits` returns the participants an error names, also when the error is
-wrapped, and nil when it names none. `ParticipantError`, `SignatureShareError`,
+`GetCulprits` returns the participants that the first `CulpritError` in the chain
+names, and nil when the chain has none. `ParticipantError`, `SignatureShareError`,
 `ProofOfKnowledgeError` and `SecretShareError` implement `CulpritError`;
 `ParameterError` and `VerificationError` do not. See
 [Identifiable abort](../identifiable-abort/engineering.md).
@@ -626,6 +626,9 @@ func NewVSS(grp group.Group) VSS
 ```
 
 Feldman verifiable secret sharing, for code that builds its own key generation.
+`CreateCommitments` returns one commitment per coefficient, and its `Identifier` is
+the position of the coefficient, starting at 0. `CombineShares` returns the sum of
+the shares; to rebuild a secret, use [`Reconstruct`](#reconstruction).
 
 ### Distributed Key Generation
 
@@ -671,13 +674,16 @@ The caller must:
 | Error | Cause |
 |---|---|
 | `ErrInvalidThreshold`, `ErrInvalidParticipant` | Bad input to `Part1` |
-| `ErrInsufficientParticipants` | `Part2` did not get one package from each other participant |
+| `ErrInvalidParameters` | The secret package is nil, or the two maps passed to `Part3` have different keys |
+| `ErrInsufficientParticipants` | A map passed to `Part2` or `Part3` does not have `MaxSigners - 1` packages |
 | `ErrInvalidCommitment` | A commitment has the wrong length |
 | `*frost.ProofOfKnowledgeError` | A proof of knowledge failed; names the sender |
 | `*frost.SecretShareError` | A round 2 share failed; names the sender |
 
 `VerifyProofOfKnowledge(identifier, pkg, suite)` and
 `VerifyShare(identifier, share, commitment, suite)` run the two checks separately.
+`VerifyShare` takes the identifier of the recipient, and its error names the
+recipient, not the sender.
 
 ### Refreshing Shares
 
@@ -766,6 +772,10 @@ One signer. Before `RoundTwo`, the signer must check that its own entry in the
 commitment list equals the commitments it sent, and that it agrees to sign the
 message.
 
+`VerifySignatureShare` needs a key package from `FrostService.GenerateKeys` or
+`Dealer.GenerateShares`. With packages from `TrustedDealerKeygen` or distributed
+key generation, use [`AggregateWithVerification`](#aggregator).
+
 ### Aggregator
 
 ```go
@@ -810,7 +820,8 @@ func AggregateWithStrategy(
 `FirstCheater` or `AllCheaters`, and `Unknown` for any other value.
 
 An invalid share gives a `*frost.SignatureShareError`. The verification keys are
-the same as for `AggregateWithVerification`. See
+the same as for `AggregateWithVerification`; `CheaterDetectionDisabled` does not use
+them. An unknown strategy gives `ErrInvalidParameters`. See
 [Identifiable abort](../identifiable-abort/engineering.md).
 
 ### Coordinator
@@ -1403,7 +1414,8 @@ func NewMemoryBackend() Backend
 func DefaultOptions() *Options
 ```
 
-`Options` has `Permissions`, `Metadata` and `TTL` in seconds. Errors:
+`Options` has `Permissions`, `Metadata` and `TTL` in seconds. The file backend uses
+only `Permissions`, and the memory backend uses only `TTL` and `Metadata`. Errors:
 `ErrNotFound`, `ErrAlreadyExists`, `ErrInvalidKey`, `ErrPermissionDenied` and
 `ErrStorageClosed`.
 
