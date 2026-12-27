@@ -1,0 +1,302 @@
+package dkg
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	mathrand "math/rand/v2"
+	"slices"
+	"testing"
+
+	"github.com/jeremyhahn/go-frost/pkg/frost"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ed25519_sha512"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ed448_shake256"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/p256_sha256"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/ristretto255_sha512"
+	"github.com/jeremyhahn/go-frost/pkg/frost/ciphersuite/secp256k1_sha256"
+	"github.com/jeremyhahn/go-frost/pkg/frost/group"
+)
+
+const pinnedMinSigners = uint32(3)
+
+// pinnedIDs covers identifiers that fill one, two and four bytes.
+var pinnedIDs = []frost.Identifier{1, 2, 0x0203, 0x01020304}
+
+// recordingReader is a fixed random source that records the size of each read.
+type recordingReader struct {
+	src   io.Reader
+	reads []int
+}
+
+func (r *recordingReader) Read(p []byte) (int, error) {
+	r.reads = append(r.reads, len(p))
+	return r.src.Read(p)
+}
+
+// useFixedRandom replaces rand.Reader with a fixed source until the test ends.
+func useFixedRandom(t *testing.T) *recordingReader {
+	t.Helper()
+	fixed := &recordingReader{src: mathrand.NewChaCha8([32]byte{1, 2, 3})}
+	previous := rand.Reader
+	rand.Reader = fixed
+	t.Cleanup(func() { rand.Reader = previous })
+	return fixed
+}
+
+func addScalar(h hash.Hash, label string, id frost.Identifier, s group.Scalar) {
+	fmt.Fprintf(h, "%s %d %x\n", label, id, s.Bytes())
+}
+
+func addElement(h hash.Hash, label string, id frost.Identifier, e group.Element) {
+	fmt.Fprintf(h, "%s %d %x\n", label, id, e.Bytes())
+}
+
+func checkDigest(t *testing.T, name string, h hash.Hash, want string) {
+	t.Helper()
+	if got := hex.EncodeToString(h.Sum(nil)); got != want {
+		t.Errorf("%s digest = %s, want %s", name, got, want)
+	}
+}
+
+func othersRound1(packages map[frost.Identifier]*Round1Package, self frost.Identifier) map[frost.Identifier]*Round1Package {
+	others := make(map[frost.Identifier]*Round1Package)
+	for id, pkg := range packages {
+		if id != self {
+			others[id] = pkg
+		}
+	}
+	return others
+}
+
+// TestDKG_PinnedOutputs pins the outputs of every round, and the reads from the random source, for a fixed random source.
+func TestDKG_PinnedOutputs(t *testing.T) {
+	testCases := []struct {
+		suite                  ciphersuite.Ciphersuite
+		readSize               int
+		round1, round2, round3 string
+	}{
+		{
+			suite:    ed25519_sha512.New(),
+			readSize: 64,
+			round1:   "2dd9fef4a3dbc0095f2337b47efc8e919d5e2eb2540d0797d64c07a34e5896f2",
+			round2:   "30d17422a40d54c8da9c3dda3afcf4c352aab1d7139cd453366f4bb6ed1b8004",
+			round3:   "64289a02445632071c4bc64c1a78d72905db2a858b49e2814acd74b9c7e73917",
+		},
+		{
+			suite:    ed448_shake256.New(),
+			readSize: 64,
+			round1:   "66bedccd2247291d0013b92a4b1bb1aa05f20ef901c4ac3bb728de1ad1b22231",
+			round2:   "a44637b8bb0ce59f3f1ab74f16b9b8bd04fd382e94622db5dd00dd622b47eab0",
+			round3:   "26212ba8d925af255496852560f8b0c301a58085cc13b607914182df1e16bffc",
+		},
+		{
+			suite:    p256_sha256.New(),
+			readSize: 32,
+			round1:   "61661e89397f5701a0787da73e8ec5342b4fa98a6f809bbac3047ea2e84844b8",
+			round2:   "3e10f578fe48bddc2c24d4c47feadc9c65cb492555ec8eadc9c077b3fd132054",
+			round3:   "b818c938f4bda5ec8a90512bfc8a2e761cbae739a4c6031bab5fcaeeac223050",
+		},
+		{
+			suite:    ristretto255_sha512.New(),
+			readSize: 64,
+			round1:   "42c06003b11e48396df3619483434ca68c6e9150720b684063272736c7435b1d",
+			round2:   "30d17422a40d54c8da9c3dda3afcf4c352aab1d7139cd453366f4bb6ed1b8004",
+			round3:   "65e3b6cd431a133c7266587f112fc88c183163dbe26e595268e9447164168522",
+		},
+		{
+			suite:    secp256k1_sha256.New(),
+			readSize: 32,
+			round1:   "81e40fdc8e6abd30d2d9d5811ccd569d2a744ecc5cb2f3bcaf2aa1eb6cfcb320",
+			round2:   "47a92d95fc9827da3615e7360e81a13cf624c53e0992b3636a47d66b55bbbc09",
+			round3:   "04edbf07663e00c5a8ba92ea94bddbf36f9b4c76e90252c79aa1dbb477f06d37",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.suite.ID(), func(t *testing.T) {
+			random := useFixedRandom(t)
+			maxSigners := uint32(len(pinnedIDs))
+
+			round1 := sha256.New()
+			secrets := make(map[frost.Identifier]*Round1SecretPackage)
+			packages := make(map[frost.Identifier]*Round1Package)
+			for _, id := range pinnedIDs {
+				secret, pkg, err := Part1(id, maxSigners, pinnedMinSigners, tc.suite)
+				if err != nil {
+					t.Fatalf("Part1(%d) error = %v", id, err)
+				}
+				for _, c := range secret.Coefficients {
+					addScalar(round1, "coefficient", id, c)
+				}
+				for _, c := range secret.Commitment {
+					addElement(round1, "secret commitment", id, c)
+				}
+				for _, c := range pkg.Commitment {
+					addElement(round1, "commitment", id, c)
+				}
+				addElement(round1, "R", id, pkg.ProofOfKnowledge.R)
+				addScalar(round1, "z", id, pkg.ProofOfKnowledge.Z)
+				addScalar(round1, "challenge", id, computeChallenge(id, pkg.Commitment[0], pkg.ProofOfKnowledge.R, tc.suite))
+				secrets[id], packages[id] = secret, pkg
+			}
+			checkDigest(t, "round 1", round1, tc.round1)
+			// Each participant draws one scalar per coefficient and one nonce.
+			wantReads := slices.Repeat([]int{tc.readSize}, len(pinnedIDs)*int(pinnedMinSigners+1))
+			if !slices.Equal(random.reads, wantReads) {
+				t.Errorf("round 1 reads = %v, want %v", random.reads, wantReads)
+			}
+			round1Reads := len(random.reads)
+
+			round2 := sha256.New()
+			round2Secrets := make(map[frost.Identifier]*Round2SecretPackage)
+			received := make(map[frost.Identifier]map[frost.Identifier]*Round2Package)
+			for _, id := range pinnedIDs {
+				received[id] = make(map[frost.Identifier]*Round2Package)
+			}
+			for _, id := range pinnedIDs {
+				secret, shares, err := Part2(secrets[id], othersRound1(packages, id), tc.suite)
+				if err != nil {
+					t.Fatalf("Part2(%d) error = %v", id, err)
+				}
+				addScalar(round2, "own share", id, secret.SecretShare)
+				for _, peer := range pinnedIDs {
+					if peer == id {
+						continue
+					}
+					addScalar(round2, "share for", peer, shares[peer].SigningShare)
+					received[peer][id] = shares[peer]
+				}
+				round2Secrets[id] = secret
+			}
+			checkDigest(t, "round 2", round2, tc.round2)
+
+			round3 := sha256.New()
+			for _, id := range pinnedIDs {
+				key, public, err := Part3(round2Secrets[id], othersRound1(packages, id), received[id], tc.suite)
+				if err != nil {
+					t.Fatalf("Part3(%d) error = %v", id, err)
+				}
+				addScalar(round3, "signing share", id, key.SecretShare)
+				addElement(round3, "group key", id, public.VerifyingKey)
+				for _, peer := range pinnedIDs {
+					addElement(round3, "verifying share", peer, public.VerifyingShares[peer])
+				}
+			}
+			checkDigest(t, "round 3", round3, tc.round3)
+			if len(random.reads) != round1Reads {
+				t.Errorf("rounds 2 and 3 read the random source %d times, want 0", len(random.reads)-round1Reads)
+			}
+		})
+	}
+}
+
+var errRandomSource = errors.New("random source failed")
+
+// failingGroup returns errRandomSource from RandomScalar call number failAt, counted from 1.
+type failingGroup struct {
+	group.Group
+	failAt, calls int
+}
+
+func (g *failingGroup) RandomScalar() (group.Scalar, error) {
+	g.calls++
+	if g.calls == g.failAt {
+		return nil, errRandomSource
+	}
+	return g.Group.RandomScalar()
+}
+
+type failingSuite struct {
+	ciphersuite.Ciphersuite
+	grp *failingGroup
+}
+
+func (s *failingSuite) Group() group.Group { return s.grp }
+
+// TestPart1_PinnedRandomErrors pins the error for a failure of each random scalar Part1 asks for.
+func TestPart1_PinnedRandomErrors(t *testing.T) {
+	coefficient := frost.ParameterError{Parameter: "coefficients", Reason: "failed to generate random coefficient", Err: errRandomSource}
+	nonce := frost.ParameterError{Parameter: "nonce", Reason: "failed to generate random nonce", Err: errRandomSource}
+
+	for i, want := range []frost.ParameterError{coefficient, coefficient, coefficient, nonce} {
+		t.Run(fmt.Sprintf("call_%d", i+1), func(t *testing.T) {
+			base := p256_sha256.New()
+			grp := &failingGroup{Group: base.Group(), failAt: i + 1}
+			secret, pkg, err := Part1(1, 4, pinnedMinSigners, &failingSuite{Ciphersuite: base, grp: grp})
+			if secret != nil || pkg != nil {
+				t.Error("Part1 returned a package with an error")
+			}
+			var got *frost.ParameterError
+			if !errors.As(err, &got) || *got != want {
+				t.Errorf("Part1 error = %#v, want %#v", err, want)
+			}
+			if grp.calls != i+1 {
+				t.Errorf("RandomScalar calls = %d, want %d", grp.calls, i+1)
+			}
+		})
+	}
+}
+
+// TestVerifyShare_PinnedErrors pins the error text and the order of the checks.
+func TestVerifyShare_PinnedErrors(t *testing.T) {
+	suite := p256_sha256.New()
+	_, pkg, err := Part1(1, 4, pinnedMinSigners, suite)
+	if err != nil {
+		t.Fatalf("Part1 error = %v", err)
+	}
+
+	testCases := []struct {
+		name       string
+		share      group.Scalar
+		commitment []group.Element
+		wrapped    error
+		want       string
+	}{
+		{"empty commitment and nil share", nil, nil, frost.ErrInvalidCommitment, "parameter commitment is invalid: cannot be empty: invalid commitment"},
+		{"nil share", nil, pkg.Commitment, frost.ErrInvalidParameters, "parameter share is invalid: cannot be nil: invalid parameters"},
+		{"wrong share", suite.Group().NewScalar(), pkg.Commitment, frost.ErrInvalidKeyShare, "participant 16909060: invalid share: invalid key share"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := VerifyShare(0x01020304, tc.share, tc.commitment, suite)
+			if !errors.Is(err, tc.wrapped) {
+				t.Fatalf("VerifyShare error = %v, want one that wraps %v", err, tc.wrapped)
+			}
+			if err.Error() != tc.want {
+				t.Errorf("VerifyShare error text = %q, want %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+// TestEvaluateCommitmentPolynomial_MatchesScalarEvaluation compares the evaluation with g^f(x) for each length up to the threshold.
+func TestEvaluateCommitmentPolynomial_MatchesScalarEvaluation(t *testing.T) {
+	for _, suite := range []ciphersuite.Ciphersuite{
+		ed25519_sha512.New(), ed448_shake256.New(), p256_sha256.New(), ristretto255_sha512.New(), secp256k1_sha256.New(),
+	} {
+		t.Run(suite.ID(), func(t *testing.T) {
+			grp := suite.Group()
+			secret, _, err := Part1(1, 4, pinnedMinSigners, suite)
+			if err != nil {
+				t.Fatalf("Part1 error = %v", err)
+			}
+			x := slices.MaxFunc(secret.Coefficients, group.Scalar.Compare)
+
+			if !evaluateCommitmentPolynomial(nil, x, grp).IsIdentity() {
+				t.Error("an empty commitment does not evaluate to the identity")
+			}
+			for n := 1; n <= len(secret.Commitment); n++ {
+				got := evaluateCommitmentPolynomial(secret.Commitment[:n], x, grp)
+				want := grp.ScalarBaseMult(evaluatePolynomial(secret.Coefficients[:n], x, grp))
+				if !got.Equal(want) {
+					t.Errorf("%d coefficients: evaluation differs from g^f(x)", n)
+				}
+			}
+		})
+	}
+}
