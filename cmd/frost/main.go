@@ -122,10 +122,10 @@ func parseSigners(list string) ([]uint16, error) {
 // writeOutputFile writes data to path with owner-only permissions and reports
 // whether it created the file. A file it created is removed when the write fails.
 func writeOutputFile(path string, data []byte) (created bool, err error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600) //nolint:gosec // CLI intentionally writes user-specified files
 	created = err == nil
 	if errors.Is(err, fs.ErrExist) {
-		f, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+		f, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600) //nolint:gosec // CLI intentionally writes user-specified files
 	}
 	if err != nil {
 		return false, err
