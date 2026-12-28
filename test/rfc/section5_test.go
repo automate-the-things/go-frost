@@ -2,6 +2,7 @@ package rfc
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"slices"
 	"testing"
@@ -178,11 +179,63 @@ func TestSection5_1_RoundOneCommitment(t *testing.T) {
 	})
 }
 
+// countingParticipant counts the calls of RoundTwo.
+type countingParticipant struct {
+	signing.Participant
+	roundTwoCalls int
+}
+
+func (p *countingParticipant) RoundTwo(nonces frost.SigningNonces, msg []byte, commitments frost.CommitmentList) (frost.SignatureShare, error) {
+	p.roundTwoCalls++
+	return p.Participant.RoundTwo(nonces, msg, commitments)
+}
+
 func TestSection5_2_RoundTwoSignatureShareGeneration(t *testing.T) {
 	suite := ristretto255_sha512.New()
 	grp := suite.Group()
 	g := newSigningGroup(t, suite, 2, 3)
 	message := []byte("Test message for FROST signing")
+
+	t.Run("OwnCommitmentListEntry", func(t *testing.T) {
+		// Section 5.2: each participant MUST ensure that its identifier and
+		// commitments (from the first round) appear in commitment_list
+		for _, id := range []frost.Identifier{1, 2} {
+			for _, tc := range []struct {
+				name   string
+				change func(own *frost.SigningCommitments)
+				want   error
+			}{
+				{"unchanged", func(*frost.SigningCommitments) {}, nil},
+				{"other hiding commitment", func(own *frost.SigningCommitments) {
+					own.HidingNonceCommitment = randomElement(t, grp)
+				}, errOwnCommitments},
+				{"other binding commitment", func(own *frost.SigningCommitments) {
+					own.BindingNonceCommitment = randomElement(t, grp)
+				}, errOwnCommitments},
+				{"exchanged commitments", func(own *frost.SigningCommitments) {
+					own.HidingNonceCommitment, own.BindingNonceCommitment = own.BindingNonceCommitment, own.HidingNonceCommitment
+				}, errOwnCommitments},
+				{"other identifier", func(own *frost.SigningCommitments) { own.Identifier = 3 }, errOwnCommitments},
+			} {
+				nonces, commitments := g.roundOne(t, 1, 2)
+				tc.change(&commitments[id-1])
+				slices.SortFunc(commitments, func(a, b frost.SigningCommitments) int { return cmp.Compare(a.Identifier, b.Identifier) })
+				participant := &countingParticipant{Participant: g.participants[id]}
+
+				share, err := signShare(participant, nonces[id], message, commitments)
+				if !errors.Is(err, tc.want) {
+					t.Errorf("%s: participant %d returned %v, want %v", tc.name, id, err, tc.want)
+				}
+				if tc.want == nil {
+					if participant.roundTwoCalls != 1 || share.SignatureShare == nil {
+						t.Errorf("%s: participant %d made no share", tc.name, id)
+					}
+				} else if participant.roundTwoCalls != 0 || share.SignatureShare != nil {
+					t.Errorf("%s: participant %d made a share", tc.name, id)
+				}
+			}
+		}
+	})
 
 	t.Run("SignatureShareGeneration", func(t *testing.T) {
 		// Section 5.2: each signer produces its own signature share, a Scalar

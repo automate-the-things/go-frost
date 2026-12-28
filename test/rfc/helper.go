@@ -157,13 +157,43 @@ func (g *signingGroup) roundOne(t testing.TB, ids ...frost.Identifier) (map[fros
 	return nonces, commitments
 }
 
-// roundTwo runs RoundTwo for each participant in the commitment list.
+// errOwnCommitments reports a commitment list without the commitments of the signer.
+var errOwnCommitments = errors.New("the commitment list does not have the commitments of this signer")
+
+// checkOwnCommitments is the check of Section 5.2 that RoundTwo leaves to its
+// caller: the list has the identifier of the signer and both commitments from the
+// first round. It does the same as checkOwnEntry in docs/two-round-signing/user.md.
+func checkOwnCommitments(own frost.SigningCommitments, commitments frost.CommitmentList) error {
+	for _, c := range commitments {
+		if c.Identifier != own.Identifier {
+			continue
+		}
+		if c.HidingNonceCommitment == nil || c.BindingNonceCommitment == nil ||
+			!c.HidingNonceCommitment.Equal(own.HidingNonceCommitment) ||
+			!c.BindingNonceCommitment.Equal(own.BindingNonceCommitment) {
+			return errOwnCommitments
+		}
+		return nil
+	}
+	return errOwnCommitments
+}
+
+// signShare is the second round of one signer. It checks the received list
+// before it calls RoundTwo.
+func signShare(participant signing.Participant, nonces frost.SigningNonces, msg []byte, commitments frost.CommitmentList) (frost.SignatureShare, error) {
+	if err := checkOwnCommitments(nonces.Commitments, commitments); err != nil {
+		return frost.SignatureShare{}, err
+	}
+	return participant.RoundTwo(nonces, msg, commitments)
+}
+
+// roundTwo runs signShare for each participant in the commitment list.
 func (g *signingGroup) roundTwo(t testing.TB, nonces map[frost.Identifier]frost.SigningNonces, msg []byte, commitments frost.CommitmentList) []frost.SignatureShare {
 	t.Helper()
 	shares := make([]frost.SignatureShare, len(commitments))
 	for i, c := range commitments {
 		var err error
-		shares[i], err = g.participants[c.Identifier].RoundTwo(nonces[c.Identifier], msg, commitments)
+		shares[i], err = signShare(g.participants[c.Identifier], nonces[c.Identifier], msg, commitments)
 		if err != nil {
 			t.Fatalf("RoundTwo failed for participant %d: %v", c.Identifier, err)
 		}
