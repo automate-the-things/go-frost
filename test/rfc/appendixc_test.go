@@ -30,8 +30,9 @@ func secretShares(packages []frost.KeyPackage) map[frost.Identifier]group.Scalar
 	return shares
 }
 
-// recoverSecret combines the shares of at least MIN_PARTICIPANTS key packages
-// and stops the test if that fails.
+// recoverSecret interpolates the shares of the key packages at zero and stops the
+// test if that fails. RecoverSecret does not know MIN_PARTICIPANTS, so it accepts
+// each number of shares that is not zero.
 func recoverSecret(t testing.TB, dealer keygen.Dealer, packages ...frost.KeyPackage) group.Scalar {
 	t.Helper()
 	secret, err := dealer.RecoverSecret(secretShares(packages))
@@ -46,10 +47,7 @@ func recoverSecret(t testing.TB, dealer keygen.Dealer, packages ...frost.KeyPack
 // shares does not determine the polynomial.
 func requireNotInterpolated(t testing.TB, grp group.Group, dealer keygen.Dealer, secret group.Scalar, packages ...frost.KeyPackage) {
 	t.Helper()
-	recovered, err := dealer.RecoverSecret(secretShares(packages))
-	if err != nil {
-		return
-	}
+	recovered := recoverSecret(t, dealer, packages...)
 	if recovered.Equal(secret) {
 		t.Errorf("%d shares give the secret", len(packages))
 	}
