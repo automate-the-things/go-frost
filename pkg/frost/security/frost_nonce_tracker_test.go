@@ -207,6 +207,12 @@ func TestFrostNonceTracker_RefusedCallRecordsNothing(t *testing.T) {
 	}
 }
 
+// uncomparableStore is a store without a pair write that is not a valid map key.
+type uncomparableStore struct {
+	CommitmentTracker
+	_ []int
+}
+
 // TestFrostNonceTracker_ConcurrentRecording tests that one of several
 // concurrent calls with a common commitment succeeds, and that the other calls
 // record nothing.
@@ -230,11 +236,20 @@ func TestFrostNonceTracker_ConcurrentRecording(t *testing.T) {
 	}
 
 	config := DefaultProductionConfig()
+	otherConfig := DefaultProductionConfig()
+	otherConfig.NonceTracker = struct{ CommitmentTracker }{NewInMemoryCommitmentTracker()}
+	uncomparable := uncomparableStore{CommitmentTracker: NewInMemoryCommitmentTracker()}
 	for trackersName, trackers := range map[string][]*FrostNonceTracker{
 		"one tracker":                       {NewDefaultFrostNonceTracker()},
 		"two trackers of one configuration": {config.GetOrCreateNonceTracker(), config.GetOrCreateNonceTracker()},
 		// The struct has the methods of the interface only, so no pair write
 		"one tracker of another store": {NewFrostNonceTracker(struct{ CommitmentTracker }{NewInMemoryCommitmentTracker()})},
+		"two trackers of another store": {
+			otherConfig.GetOrCreateNonceTracker(), otherConfig.GetOrCreateNonceTracker(),
+		},
+		"two trackers of an uncomparable store": {
+			NewFrostNonceTracker(uncomparable), NewFrostNonceTracker(uncomparable),
+		},
 	} {
 		for _, tc := range []struct {
 			name, refused string
@@ -494,6 +509,89 @@ func TestFrostNonceTracker_WaitEndsWithContext(t *testing.T) {
 	}
 }
 
+// TestFrostNonceTracker_SharedStoreWaits tests that a call waits for a call of
+// another tracker over the same store with a common binding commitment, and then
+// records nothing.
+func TestFrostNonceTracker_SharedStoreWaits(t *testing.T) {
+	const sessionID = "test-session-shared"
+	const participantID = frost.Identifier(1)
+	binding := randomNonceCommitment(t)
+	store := newBlockingStore(sessionID)
+	release := sync.OnceFunc(func() { close(store.release) })
+	t.Cleanup(release)
+	config := DefaultProductionConfig()
+	config.NonceTracker = store
+	record := func(ctx context.Context) <-chan error {
+		tracker := config.GetOrCreateNonceTracker()
+		commitments := frost.SigningCommitments{
+			HidingNonceCommitment: randomNonceCommitment(t), BindingNonceCommitment: binding,
+		}
+		result := make(chan error, 1)
+		go func() { result <- tracker.RecordSigningCommitments(ctx, sessionID, participantID, commitments) }()
+		return result
+	}
+
+	first := record(context.Background())
+	receive(t, store.entered, "first call of the store")
+	observed := &observedContext{Context: context.Background(), observed: make(chan struct{})}
+	second := record(observed)
+	receive(t, observed.observed, "wait of the second call")
+	if calls := store.callCount(sessionID); calls != 1 {
+		t.Errorf("the store got %d calls, want 1", calls)
+	}
+
+	release()
+	if err := receive(t, first, "first call"); err != nil {
+		t.Errorf("first call failed: %v", err)
+	}
+	requireRefused(t, receive(t, second, "second call"), "binding", ErrCommitmentReused)
+	requireSessionCount(t, config.GetOrCreateNonceTracker(), sessionID, 2)
+}
+
+// TestFrostNonceTracker_UnrelatedCallsDoNotWait tests that a slow call of the
+// store does not delay a call with other commitments, or a call with the same
+// commitments for another store.
+func TestFrostNonceTracker_UnrelatedCallsDoNotWait(t *testing.T) {
+	const blocked, unrelated = "test-session-blocked", "test-session-unrelated"
+	const participantID = frost.Identifier(1)
+	newCommitments := func() frost.SigningCommitments {
+		return frost.SigningCommitments{
+			HidingNonceCommitment: randomNonceCommitment(t), BindingNonceCommitment: randomNonceCommitment(t),
+		}
+	}
+	store := newBlockingStore(blocked)
+	release := sync.OnceFunc(func() { close(store.release) })
+	t.Cleanup(release)
+	tracker := NewFrostNonceTracker(store)
+	otherStore := NewFrostNonceTracker(newBlockingStore(""))
+	record := func(tracker *FrostNonceTracker, sessionID string, commitments frost.SigningCommitments) <-chan error {
+		result := make(chan error, 1)
+		go func() {
+			result <- tracker.RecordSigningCommitments(context.Background(), sessionID, participantID, commitments)
+		}()
+		return result
+	}
+
+	commitments := newCommitments()
+	first := record(tracker, blocked, commitments)
+	receive(t, store.entered, "first call of the store")
+
+	// The first call is still in the store
+	if err := receive(t, record(tracker, unrelated, newCommitments()), "call with other commitments"); err != nil {
+		t.Errorf("call with other commitments failed: %v", err)
+	}
+	if err := receive(t, record(otherStore, blocked, commitments), "call for another store"); err != nil {
+		t.Errorf("call for another store failed: %v", err)
+	}
+
+	release()
+	if err := receive(t, first, "first call"); err != nil {
+		t.Errorf("first call failed: %v", err)
+	}
+	requireSessionCount(t, tracker, blocked, 2)
+	requireSessionCount(t, tracker, unrelated, 2)
+}
+
 // TestFrostNonceTracker_EndedContext tests that a call with an ended context
 // does not use the store, also if no other call is active.
 func TestFrostNonceTracker_EndedContext(t *testing.T) {
@@ -508,7 +606,7 @@ func TestFrostNonceTracker_EndedContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	// A select with two ready cases takes a random one, so one call is not enough
+	// Each call finds the ended context, not only some of them
 	for range 100 {
 		err := tracker.RecordSigningCommitments(ctx, sessionID, participantID, commitments)
 		if !errors.Is(err, context.Canceled) {
@@ -528,10 +626,15 @@ func TestFrostNonceTracker_EndedContext(t *testing.T) {
 	requireSessionCount(t, tracker, sessionID, 2)
 }
 
-// storeError is an error type of a store.
-type storeError struct{ call int }
+// storeError is an error type of a store. Its text names the commitment.
+type storeError struct {
+	call       int
+	commitment CommitmentIdentifier
+}
 
-func (e *storeError) Error() string { return fmt.Sprintf("store call %d failed", e.call) }
+func (e *storeError) Error() string {
+	return fmt.Sprintf("store call %d failed for %s of %s", e.call, e.commitment.ParticipantID, e.commitment.SessionID)
+}
 
 // erroringStore is a store without a pair write. It returns a storeError at the
 // check or write with the number failAt.
@@ -540,23 +643,23 @@ type erroringStore struct {
 	failAt, calls int
 }
 
-func (s *erroringStore) next() error {
+func (s *erroringStore) next(commitment CommitmentIdentifier) error {
 	s.calls++
 	if s.calls == s.failAt {
-		return &storeError{call: s.calls}
+		return &storeError{call: s.calls, commitment: commitment}
 	}
 	return nil
 }
 
 func (s *erroringStore) CheckCommitment(ctx context.Context, commitment CommitmentIdentifier) error {
-	if err := s.next(); err != nil {
+	if err := s.next(commitment); err != nil {
 		return err
 	}
 	return s.CommitmentTracker.CheckCommitment(ctx, commitment)
 }
 
 func (s *erroringStore) RecordCommitment(ctx context.Context, commitment CommitmentIdentifier) error {
-	if err := s.next(); err != nil {
+	if err := s.next(commitment); err != nil {
 		return err
 	}
 	return s.CommitmentTracker.RecordCommitment(ctx, commitment)
@@ -587,6 +690,8 @@ func TestFrostNonceTracker_ErrorText(t *testing.T) {
 		{"development", DefaultDevelopmentErrorConfig(), true, true, " for participant 4711 in session test-session-text"},
 		{"no identifiers", ErrorSanitizerConfig{}, false, false, ""},
 		{"session only", ErrorSanitizerConfig{AllowSessionID: true}, false, true, " in session test-session-text"},
+		{"production with all identifiers", ErrorSanitizerConfig{AllowParticipantID: true, AllowSessionID: true}, true, true,
+			" for participant 4711 in session test-session-text"},
 		{"disabled", ErrorSanitizerConfig{Mode: ErrorSanitizationDisabled}, true, true,
 			" for participant 4711 in session test-session-text"},
 	} {
@@ -602,7 +707,16 @@ func TestFrostNonceTracker_ErrorText(t *testing.T) {
 					t.Errorf("%s: expected an error with a cause, got: %v", step, err)
 					return
 				}
-				if want := step + " failed" + tc.identifiers + ": " + cause.Error(); err.Error() != want {
+				// The text of the cause is safe only if all identifiers are allowed
+				causeText := "commitment store error"
+				if tc.participant && tc.session {
+					causeText = cause.Error()
+				} else if errors.Is(cause, ErrCommitmentReused) {
+					causeText = ErrCommitmentReused.Error()
+				} else if errors.Is(cause, context.Canceled) {
+					causeText = context.Canceled.Error()
+				}
+				if want := step + " failed" + tc.identifiers + ": " + causeText; err.Error() != want {
 					t.Errorf("expected the text %q, got %q", want, err.Error())
 				}
 				if got := strings.Contains(err.Error(), sessionID); got != tc.session {

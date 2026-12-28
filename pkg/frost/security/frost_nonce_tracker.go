@@ -7,7 +7,9 @@ package security
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
@@ -25,14 +27,26 @@ import (
 //   - Sessions should be cleared after successful completion to free memory
 type FrostNonceTracker struct {
 	tracker CommitmentTracker
-
-	// recordSlot makes the checks and records of RecordSigningCommitments one
-	// step for the calls through this wrapper, if the store has no pair write.
-	// The call that has its value in the channel has the slot. The first use
-	// creates the channel, so a tracker without a constructor call has one too.
-	recordSlot     chan struct{}
-	recordSlotInit sync.Once
 }
+
+// recordingKey names a commitment that a call records in a store.
+type recordingKey struct {
+	// store is nil for a store that is not comparable, so all such stores share
+	// the keys of a commitment.
+	store CommitmentTracker
+	// The key has no session or participant, because a store can also refuse a
+	// commitment that another session or participant used.
+	commitment string
+}
+
+// activeRecordings holds the commitments that calls of RecordSigningCommitments
+// are recording, for all trackers of the process. Trackers over one store do not
+// know each other, so the coordination is by store and not by tracker. The
+// channel of a commitment is closed when its call ends.
+var activeRecordings = struct {
+	sync.Mutex
+	ended map[recordingKey]chan struct{}
+}{ended: make(map[recordingKey]chan struct{})}
 
 // commitmentPairRecorder is a store that records two commitments in one step.
 type commitmentPairRecorder interface {
@@ -59,8 +73,11 @@ func NewDefaultFrostNonceTracker() *FrostNonceTracker {
 // The in-memory store checks and records both commitments in one step, or records
 // neither. Another store gets a separate write for each one, so the hiding
 // commitment stays recorded when the write of the binding commitment fails. Calls
-// with such a store run one after the other. A call whose context ends before its
-// turn returns an error that wraps ctx.Err() and does not use the store.
+// with such a store and a common commitment run one after the other, also if they
+// use different trackers over the store. Other calls do not wait. This applies to
+// one process and one store value: the store itself must handle calls from other
+// processes. A call whose context ends before its turn returns an error that wraps
+// ctx.Err() and does not use the store.
 // Returns error if any commitment was already recorded (nonce reuse detected).
 func (t *FrostNonceTracker) RecordSigningCommitments(
 	ctx context.Context,
@@ -114,10 +131,11 @@ func (t *FrostNonceTracker) RecordSigningCommitments(
 		return nil
 	}
 
-	if err := t.acquireRecordSlot(ctx); err != nil {
+	endRecording, err := beginRecording(ctx, t.tracker, hidingCommitment, bindingCommitment)
+	if err != nil {
 		return signingCommitmentError("commitment recording", sessionID, participantID, err)
 	}
-	defer t.releaseRecordSlot()
+	defer endRecording()
 
 	// Check both commitments before the first one is recorded
 	if err := t.tracker.CheckCommitment(ctx, hidingCommitment); err != nil {
@@ -173,42 +191,110 @@ func (t *FrostNonceTracker) CheckSigningCommitments(
 	return nil
 }
 
-// acquireRecordSlot waits for the slot of recordSlot. It returns ctx.Err(), and
-// does not keep the slot, if the context ends first.
-func (t *FrostNonceTracker) acquireRecordSlot(ctx context.Context) error {
-	t.recordSlotInit.Do(func() { t.recordSlot = make(chan struct{}, 1) })
+// beginRecording waits until no other call records one of the commitments in the
+// store, and reserves all of them in one step. The caller must call the returned
+// function when it is done. If the context ends first, beginRecording returns
+// ctx.Err() and reserves nothing.
+func beginRecording(ctx context.Context, store CommitmentTracker, commitments ...CommitmentIdentifier) (func(), error) {
+	// A map key that is not comparable panics
+	if !reflect.ValueOf(store).Comparable() {
+		store = nil
+	}
+	keys := make([]recordingKey, len(commitments))
+	for i, c := range commitments {
+		keys[i] = recordingKey{store: store, commitment: string(c.CommitmentData)}
+	}
 
-	select {
-	case t.recordSlot <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		other, end := reserveRecording(keys)
+		if other == nil {
+			return end, nil
+		}
+		select {
+		case <-other:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	// With a free slot and an ended context, select takes either case
-	if err := ctx.Err(); err != nil {
-		t.releaseRecordSlot()
-		return err
-	}
-	return nil
 }
 
-func (t *FrostNonceTracker) releaseRecordSlot() {
-	<-t.recordSlot
+// reserveRecording reserves all keys and returns the function that frees them. If
+// another call has one of the keys, it reserves none and returns the channel that
+// is closed when that call ends.
+func reserveRecording(keys []recordingKey) (other <-chan struct{}, end func()) {
+	activeRecordings.Lock()
+	defer activeRecordings.Unlock()
+
+	for _, key := range keys {
+		if ended, active := activeRecordings.ended[key]; active {
+			return ended, nil
+		}
+	}
+	ended := make(chan struct{})
+	for _, key := range keys {
+		activeRecordings.ended[key] = ended
+	}
+
+	return nil, func() {
+		activeRecordings.Lock()
+		defer activeRecordings.Unlock()
+		for _, key := range keys {
+			delete(activeRecordings.ended, key)
+		}
+		close(ended)
+	}
 }
+
+// commitmentStepError has a text that is safe to show. The cause, which can have
+// any text, is available to errors.Is and errors.As only.
+type commitmentStepError struct {
+	text  string
+	cause error
+}
+
+func (e *commitmentStepError) Error() string { return e.text }
+
+func (e *commitmentStepError) Unwrap() error { return e.cause }
 
 // signingCommitmentError reports that a step failed and wraps err unchanged. The
 // text names the participant and the session if the global sanitizer allows it.
 func signingCommitmentError(step, sessionID string, participantID frost.Identifier, err error) error {
-	config := globalSanitizer.config
-	unsanitized := config.Mode == ErrorSanitizationDisabled
+	sanitizer := globalSanitizer
+	unsanitized := sanitizer.config.Mode == ErrorSanitizationDisabled
 
-	msg := step + " failed"
-	if unsanitized || config.AllowParticipantID {
-		msg += fmt.Sprintf(" for participant %d", participantID)
+	text := step + " failed"
+	if unsanitized || sanitizer.config.AllowParticipantID {
+		text += fmt.Sprintf(" for participant %d", participantID)
 	}
-	if unsanitized || config.AllowSessionID {
-		msg += " in session " + sessionID
+	if unsanitized || sanitizer.config.AllowSessionID {
+		text += " in session " + sessionID
 	}
-	return fmt.Errorf("%s: %w", msg, err)
+	return &commitmentStepError{text: text + ": " + commitmentCauseText(sanitizer, err), cause: err}
+}
+
+// commitmentCauseText describes the error of a store. The store chooses the text
+// of its error, so an identifier in it cannot be found reliably. The text is used
+// only if the sanitizer allows all identifiers.
+func commitmentCauseText(sanitizer *ErrorSanitizer, err error) string {
+	config := sanitizer.config
+	switch {
+	case config.Mode == ErrorSanitizationDisabled:
+		return err.Error()
+	case config.AllowParticipantID && config.AllowSessionID:
+		if config.Mode == ErrorSanitizationProduction {
+			return sanitizer.sanitizeProduction(err.Error())
+		}
+		return sanitizer.sanitizeDevelopment(err.Error())
+	}
+	for _, known := range []error{ErrCommitmentReused, context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(err, known) {
+			return known.Error()
+		}
+	}
+	return "commitment store error"
 }
 
 // ClearSession removes all commitments for a completed session.
